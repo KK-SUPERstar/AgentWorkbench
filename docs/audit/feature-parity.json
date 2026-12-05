@@ -1170,6 +1170,27 @@
    "kind": "status",
    "ui": "web/src/features/canvas/CodeGraphView.tsx",
    "via": "canvasSource"
+  },
+  {
+   "method": "POST",
+   "path": "/sessions/{}/canvas/documents/{}/expand",
+   "kind": "user_action",
+   "ui": "web/src/features/canvas/CodeGraphView.tsx",
+   "via": "canvasExpand"
+  },
+  {
+   "method": "GET",
+   "path": "/sessions/{}/canvas/search",
+   "kind": "user_action",
+   "ui": "web/src/features/canvas/CanvasPanel.tsx",
+   "via": "canvasSearch"
+  },
+  {
+   "method": "GET",
+   "path": "/sessions/{}/canvas/documents/{}/relations",
+   "kind": "user_action",
+   "ui": "web/src/features/canvas/CodeGraphView.tsx",
+   "via": "canvasRelations"
   }
  ],
  "exemptions": [],
