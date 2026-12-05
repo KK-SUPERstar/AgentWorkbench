@@ -26,6 +26,19 @@ from agent_workbench.providers.retry import (
 from agent_workbench.runtime.agent_builder import build_agent
 from agent_workbench.tools.context import SessionDeps
 
+# 缺陷 10 修复：后端模型服务入口真实请求计数（手动操作零 Token 验收依据）。
+_model_request_count = 0
+
+
+def backend_model_request_count() -> int:
+    """后端模型请求总数（每次 agent.run_stream_events 调用 +1）。"""
+    return _model_request_count
+
+
+def reset_backend_model_request_count() -> None:
+    global _model_request_count
+    _model_request_count = 0
+
 
 class _LiveSideEffects:
     """Mutable proxy read by ``should_retry`` on every retry decision.
@@ -198,6 +211,8 @@ class PydanticAIAdapter(AgentAdapter):
         )
 
     async def _run_inner(self, message: str) -> None:
+        global _model_request_count
+        _model_request_count += 1  # 缺陷 10：后端模型请求计数
         agent = build_agent(self.session, self.model_config, self.api_key, self.deps)
         self._emit("status", status="running")
         async with agent.run_stream_events(

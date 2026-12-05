@@ -139,15 +139,34 @@ def build_agent(
     #   canvas_open），不要逐个 read_file 轮询；
     # - codegraph_index 受理即返回 job_id（索引后台执行），随后 canvas_open 绑定该
     #   job 秒级返回 loading；不要循环轮询索引状态。
-    canvas_policy = (
-        "\nCanvas tool policy: for ordinary chat, do NOT run codegraph_index or open "
-        "a canvas — answer directly. When the user asks to view code structure, call "
-        "relations, or impact scope, use the canvas tools: call codegraph_index once "
-        "(it returns a job_id immediately while indexing runs in the background), then "
-        "canvas_open with that job_id (returns a loading canvas at once), then "
-        "canvas_expand / codegraph_search / codegraph_relations for details. Never "
-        "poll index status in a loop."
+    # 缺陷 5 修复：Canvas Tool Policy 按实际授权工具动态注入——
+    # 只有 registry 真正暴露的画布工具才写入策略；无画布工具时不注入。
+    # 同时处理已有索引/过期索引/索引失败/正在执行的作业状态。
+    authorized = {spec.name for spec in specs}
+    canvas_tools = sorted(
+        n for n in (
+            "codegraph_index", "codegraph_search", "codegraph_relations",
+            "canvas_open", "canvas_expand", "canvas_get",
+        ) if n in authorized
     )
+    canvas_policy = ""
+    if canvas_tools:
+        has_index = "codegraph_index" in canvas_tools
+        has_open = "canvas_open" in canvas_tools
+        canvas_policy = (
+            "\nCanvas tool policy: for ordinary chat, do NOT run codegraph_index or open "
+            "a canvas — answer directly. When the user asks to view code structure, call "
+            "relations, or impact scope, use the canvas tools"
+            + (f": call {has_index and 'codegraph_index' or 'canvas_open'} once "
+               if has_index and has_open else ": call canvas_open")
+            + " (it returns a job_id / loading canvas immediately while indexing runs "
+              "in the background), then canvas_expand / codegraph_search / "
+              "codegraph_relations for details. Index states: if a canvas shows "
+              "'loading', the index is running in the background — do NOT poll; it "
+              "auto-updates. If it shows 'stale', the workspace changed — call "
+              "codegraph_index again (force). If it shows 'failed', the index "
+              "failed — report the error, do not retry in a loop."
+        )
     instructions = (
         "You are a session in AgentWorkbench, a Windows 11 desktop multi-session agent workbench.\n"
         f"Session: {session.name}. Workspace: {workspace_text}. Enabled permissions: {permission_text}.\n"
