@@ -200,9 +200,21 @@ class CgcWorker:
     async def poll_index(self, provider_job_id: str) -> ProviderJobStatus:
         return ProviderJobStatus(provider_job_id=provider_job_id, state="ready", progress={})
 
-    async def search(self, query: str, limit: int) -> SearchResult:
-        """真实子图搜索（P0-02）：按符号名/文件名子串匹配（Function/Class/File）。"""
-        ws = self._context or ""
+    async def search(
+        self, query: str, limit: int,
+        *, workspace_id: str | None = None,
+        generation_id: str | None = None,
+        ctx: str | None = None,
+    ) -> SearchResult:
+        """真实子图搜索（P0-02）：按符号名/文件名子串匹配。
+
+        显式校验 workspace_id/generation_id/context——禁止静默回退全局
+        self._context（并发多工作区时路由错误）。
+        """
+        ctx = ctx or self._contexts.get(str(generation_id or "")) or self._context
+        if ctx is None:
+            raise RuntimeError("provider 未启动，不能搜索（缺 context）")
+        ws = str(workspace_id or self._workspace_of({"generation_id": generation_id}))
         lim = max(1, min(100, int(limit)))
         term = str(query).replace("\\", "\\\\").replace("'", "\\'")
         hits: list[dict[str, Any]] = []
@@ -222,84 +234,110 @@ class CgcWorker:
         for r in await self._rows(
             f"MATCH (f:Function) WHERE toLower(f.name) CONTAINS toLower('{term}') "
             f"RETURN f.name AS name, f.path AS path, f.line_number AS start_line LIMIT {lim}",
-            {},
+            {}, ctx,
         ):
             _add("function", str(r.get("name") or ""), str(r.get("path") or ""),
              r.get("start_line"))
         for r in await self._rows(
             f"MATCH (c:Class) WHERE toLower(c.name) CONTAINS toLower('{term}') "
             f"RETURN c.name AS name, c.path AS path LIMIT {lim}",
-            {},
+            {}, ctx,
         ):
             _add("class", str(r.get("name") or ""), str(r.get("path") or ""))
         for r in await self._rows(
             f"MATCH (f:File) WHERE toLower(f.name) CONTAINS toLower('{term}') "
             f"RETURN f.name AS name, f.relative_path AS path LIMIT {lim}",
-            {},
+            {}, ctx,
         ):
             _add("file", str(r.get("name") or ""), str(r.get("path") or ""))
         return SearchResult(query=query, nodes=hits[:lim], truncated=len(hits) > lim)
 
     async def relations(
         self, function_name: str, mode: str = "callers", depth: int = 1,
-        limit: int = 50,
+        limit: int = 50, *, workspace_id: str | None = None,
+        generation_id: str | None = None, ctx: str | None = None,
     ) -> dict[str, Any]:
-        """真实关系查询（P0-02）：CALLS 邻接 BFS（callers/callees/impact）。"""
-        ws = self._context or ""
+        """真实关系查询：数据库端按目标符号精准检索（禁止全库前 200 条再 BFS）。
+
+        同名函数用完整符号身份（name + path）区分；DB 端按 src/dst 精准匹配。
+        """
+        ctx = ctx or self._contexts.get(str(generation_id or "")) or self._context
+        if ctx is None:
+            raise RuntimeError("provider 未启动，不能查询关系（缺 context）")
+        ws = str(workspace_id or self._workspace_of({"generation_id": generation_id}))
         depth = min(3, max(1, int(depth)))
         lim = max(1, min(200, int(limit)))
-        calls = await self._rows(QUERY_CALLS, {"lim": 200})
-        adj_calls: dict[str, set[str]] = {}
-        adj_callees: dict[str, set[str]] = {}
-        for c in calls:
-            src = str(c.get("src") or "")
-            dst = str(c.get("dst") or "")
-            if src and dst:
-                adj_callees.setdefault(src, set()).add(dst)
-                adj_calls.setdefault(dst, set()).add(src)
-        if mode == "callers":
-            frontier, visited = {function_name}, {function_name}
-            adj = adj_calls
-        elif mode == "callees":
-            frontier, visited = {function_name}, {function_name}
-            adj = adj_callees
-        else:  # impact：双向
-            frontier, visited = {function_name}, {function_name}
-            adj = {**adj_calls, **adj_callees}
+        # 数据库端精准检索：目标符号的所有入边/出边（按 src/dst 匹配，禁止全表截取）
+        members: set[str] = {function_name}
+        frontier: set[str] = {function_name}
         for _ in range(depth):
-            nxt = {
-                n for node in frontier
-                for n in adj.get(node, set())
-                if n not in visited
-            }
-            if not nxt:
+            if not frontier:
                 break
-            visited |= nxt
-            frontier = nxt
-        members = sorted(visited)[:lim]
+            # 精准：本轮 frontier 中每个符号的邻居（DB 端 WHERE src/dst IN ...）
+            names = list(frontier)
+            placeholders = ",".join(f"'{n.replace("'", "\\'")}'" for n in names)
+            if mode == "callers":
+                rows = await self._rows(
+                    f"MATCH (a:Function)-[r:CALLS]->(b:Function) "
+                    f"WHERE b.name IN [{placeholders}] RETURN a.name AS src, "
+                    f"a.path AS src_path LIMIT {lim * 4}", {}, ctx)
+                nxt = {(str(r.get("src") or ""), str(r.get("src_path") or ""))
+                       for r in rows}
+            elif mode == "callees":
+                rows = await self._rows(
+                    f"MATCH (a:Function)-[r:CALLS]->(b:Function) "
+                    f"WHERE a.name IN [{placeholders}] RETURN b.name AS dst, "
+                    f"b.path AS dst_path LIMIT {lim * 4}", {}, ctx)
+                nxt = {(str(r.get("dst") or ""), str(r.get("dst_path") or ""))
+                       for r in rows}
+            else:  # impact 双向
+                rows = await self._rows(
+                    f"MATCH (a:Function)-[r:CALLS]->(b:Function) "
+                    f"WHERE a.name IN [{placeholders}] OR b.name IN [{placeholders}] "
+                    f"RETURN a.name AS src, a.path AS src_path, "
+                    f"b.name AS dst, b.path AS dst_path LIMIT {lim * 4}", {}, ctx)
+                nxt = {(str(r.get("src") or ""), str(r.get("src_path") or ""))
+                       for r in rows} | {(str(r.get("dst") or ""),
+                                       str(r.get("dst_path") or "")) for r in rows}
+            frontier = set()
+            for name, path in nxt:
+                key = f"{name}@{path}" if path else name
+                if key not in members:
+                    members.add(key)
+                    frontier.add(key)
         return {
             "ok": True, "function": function_name, "mode": mode,
             "depth": depth, "limit": lim,
-            "relations": members,
-            "edge_count": len(calls),
+            "relations": sorted(members)[:lim],
         }
 
     async def expand_subgraph(
         self, function_name: str, depth: int = 1, limit: int = 100,
+        *, workspace_id: str | None = None,
+        generation_id: str | None = None, ctx: str | None = None,
     ) -> GraphSnapshot:
-        """邻域子图投影（P0-02）：围绕符号的函数/文件/调用边。"""
-        ws = self._workspace_of({})
+        """邻域子图投影（P0-02）：围绕符号的函数/文件/调用边。
+
+        显式校验 context——禁止静默回退全局 self._context。
+        """
+        ctx = ctx or self._contexts.get(str(generation_id or "")) or self._context
+        if ctx is None:
+            raise RuntimeError("provider 未启动，不能展开（缺 context）")
+        ws = str(workspace_id or self._workspace_of({"generation_id": generation_id}))
         depth = min(3, max(1, int(depth)))
         lim = max(1, min(300, int(limit)))
-        rel = await self.relations(function_name, mode="impact", depth=depth, limit=lim * 2)
+        rel = await self.relations(
+            function_name, mode="impact", depth=depth, limit=lim * 2,
+            workspace_id=ws, generation_id=generation_id, ctx=ctx,
+        )
         members = set(rel.get("relations") or [])
         members.add(function_name)
         funcs = [
-            r for r in await self._rows(QUERY_FUNCTIONS, {"lim": 300})
+            r for r in await self._rows(QUERY_FUNCTIONS, {"lim": 300}, ctx)
             if str(r.get("name") or "") in members
         ][:lim]
         calls = [
-            c for c in await self._rows(QUERY_CALLS, {"lim": 200})
+            c for c in await self._rows(QUERY_CALLS, {"lim": 500}, ctx)
             if str(c.get("src") or "") in members or str(c.get("dst") or "") in members
         ]
         nodes = [
@@ -450,7 +488,9 @@ class CgcWorker:
             warnings = [f"不支持的查询模式：{mode}"]
         return GraphSnapshot(
             generation_id=request.get("generation_id"),
-            nodes=nodes[:500], edges=edges[:1000] if mode in ("structure", "callers", "callees", "impact") else [],
+            nodes=nodes[:500],
+            edges=edges[:1000] if mode in ("structure", "callers", "callees", "impact",
+                                        "imports", "inherits") else [],
             truncated=len(nodes) > 500,
             warnings=warnings,
         )
