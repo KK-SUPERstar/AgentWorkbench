@@ -11,6 +11,8 @@ interface CanvasState {
   highlightedIds: Record<string, string[]>
   selectedNodeId: string | null
   openIntentByCanvas: Record<string, boolean>
+  /** 缺陷 6：canvas.opened 可强制显示右侧容器（inspectorVisible=false 时）。 */
+  canvasForcedBySession: Record<string, boolean>
   setTab: (sessionId: string, tab: DockTab) => void
   setCanvasWidth: (sessionId: string, width: number) => void
   setActiveCanvas: (sessionId: string, canvasId: string | null) => void
@@ -31,6 +33,7 @@ export const useCanvasStore = create<CanvasState>((set) => ({
   highlightedIds: {},
   selectedNodeId: null,
   openIntentByCanvas: {},
+  canvasForcedBySession: {},
   setTab: (sessionId, tab) =>
     set((state) => ({ tabBySession: { ...state.tabBySession, [sessionId]: tab } })),
   setCanvasWidth: (sessionId, width) =>

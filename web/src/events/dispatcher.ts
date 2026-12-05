@@ -276,6 +276,11 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
         if (kind === 'canvas.opened' && data.open_intent === true && sessionId === store().selectedSessionId) {
           const canvasId = asString(data.canvas_id)
           if (canvasId) {
+            // 缺陷 6：canvas.opened 强制显示右侧容器（inspectorVisible=false 时也显示）
+            useCanvasStore.getState().canvasForcedBySession[sessionId] = true
+            useCanvasStore.setState({
+              canvasForcedBySession: { ...useCanvasStore.getState().canvasForcedBySession, [sessionId]: true },
+            })
             useCanvasStore.getState().setTab(sessionId, 'canvas')
             useCanvasStore.getState().setActiveCanvas(sessionId, canvasId)
             useCanvasStore.getState().markOpened(canvasId, false)

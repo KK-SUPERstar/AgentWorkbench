@@ -13,6 +13,7 @@ import type { UnifiedMessage } from '../../api/types'
 import { useT } from '../../lib/i18n'
 import { copyText, isRunningStatus } from '../../lib/utils'
 import { useAppStore } from '../../stores/app'
+import { useCanvasStore } from '../../stores/canvas'
 import { useEventsStore } from '../../stores/events'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -33,6 +34,9 @@ export function WorkbenchPage() {
   const selectedId = useAppStore((state) => state.selectedSessionId)
   const selectSession = useAppStore((state) => state.selectSession)
   const inspectorVisible = useAppStore((state) => state.prefs.inspectorVisible)
+  const canvasForced = useCanvasStore((state) =>
+    selectedId ? Boolean(state.canvasForcedBySession[selectedId]) : false,
+  )
   const live = useAppStore((state) => (selectedId ? state.live[selectedId] : undefined))
   const storedError = useAppStore((state) => (selectedId ? state.errors[selectedId] : undefined))
   const workspacePrompt = useAppStore((state) => state.workspacePrompt)
@@ -214,7 +218,7 @@ export function WorkbenchPage() {
         <Composer sessionId={activeId} running={running} />
       </div>
 
-      {inspectorVisible ? (
+      {inspectorVisible || canvasForced ? (
         <RightDock
           sessionId={activeId}
           inspector={<InspectorPanel sessionId={activeId} live={live} />}
