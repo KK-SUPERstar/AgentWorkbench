@@ -201,6 +201,8 @@ class CanvasService:
                 "codegraph.index.finished", None,
                 workspace_id=ws_id, job_id=job_id, status="failed",
             )
+            # 缺陷 7 修复：索引失败 → 绑定该 job 的 loading 文档同步 failed（禁止无限 loading）
+            self._fail_pending_docs(job_id)
             return
         repo.update_job(job_id, "validating",
                         progress={"indexed_files": evidence.get("indexed_files")})
@@ -219,6 +221,17 @@ class CanvasService:
         # V1 §2.3：索引完成后自动投影 loading 文档（不产生新 AI turn）。
         await self._materialize_pending(job_id, ws_id, generation_id)
 
+    def _fail_pending_docs(self, job_id: str) -> None:
+        """缺陷 7：索引失败/取消 → 绑定该 job 的 loading 文档同步 failed。"""
+        for row in self.repo.pending_documents_for_job(job_id):
+            doc = self.repo.get_document(row["id"])
+            if doc and doc.get("status") == "loading":
+                self.repo.update_document(row["id"], status="failed")
+                self.event_bus.emit(
+                    "canvas.updated", doc.get("conversation_id"),
+                    canvas_id=row["id"], status="failed",
+                )
+
     async def _materialize_pending(self, job_id: str, ws_id: str,
                                  generation_id: str) -> int:
         """投影绑定该 job 的 loading 文档（真实事实查询 + 落库）。
@@ -236,9 +249,13 @@ class CanvasService:
             if doc.get("status") != "loading":
                 continue
             try:
+                # 缺陷 3 修复：按文档原始 kind 恢复投影模式（dependency→imports，
+                # structure→structure），禁止所有文档统一投影 structure。
+                kind = str(doc.get("kind") or "structure")
                 snapshot = await self.provider.project({
                     "generation_id": generation_id, "workspace_id": ws_id,
-                    "mode": "structure", "limit": 100,
+                    "mode": "imports" if kind == "dependency" else "structure",
+                    "limit": 100,
                 })
                 graph = self._materialize(ws_id, snapshot)
                 self.repo.update_document(
