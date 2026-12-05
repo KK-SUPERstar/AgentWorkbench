@@ -251,20 +251,28 @@ class GroupOpsMixin(GroupReadMixin):
                 # 真人用户不是 Agent：员工的 user 角色一律归一为 speaker，
                 # 真人通过群组会话发言（消息作者用真人身份）。
                 role = "speaker"
-            session = Session(
-                id=new_id("sess"),
+            # G1 统一执行上下文创建：群组成员会话必须走 SessionService.create_session
+            # （模型快照/路线校验/workspace 解析/权限提升闸门/worker 注册/事件），
+            # 禁止直接构造 Session 绕过统一业务服务。
+            from agent_workbench.application.services.model import ModelService
+            from agent_workbench.application.services.session import SessionService
+
+            member_service = SessionService(
+                repo=self.repo, models=ModelService(
+                    repo=self.repo, event_bus=self.event_bus),
+                event_bus=self.event_bus,
+                runtime=self,
+            )
+            session = member_service.create_session(
                 name=f"{agent.name} · {group_session.title}",
-                model_config_id=agent.model_config_id,
-                model_snapshot={},
-                workspace_path=workspace_path or agent.default_workspace,
+                agent_id=agent_id,
+                workspace_path=workspace_path,
+                system_prompt=agent.system_prompt,
+                permissions=None,  # 按 agent 默认 + 提权闸门统一计算
                 context_kind="group_member",
                 parent_group_session_id=group_session.id,
-                agent_id=agent_id,
-                system_prompt=agent.system_prompt,
-                permissions=dict(agent.permissions),
                 adapter_type=agent.adapter_type,
             )
-            self.repo.sessions.create(session)
             self.repo.groups.add_member(group.id, session.id, role, index, agent_id=agent_id)
             contexts.append(session.id)
             member_rows.append({
@@ -611,10 +619,40 @@ class GroupOpsMixin(GroupReadMixin):
         self.event_bus.emit("group", None, status="reordered", group_id=group_id)
 
     def set_group_workspace(self, group_id: str, workspace_path: str | None) -> AgentGroup:
+        """G2：群组工作区切换——一致性下发成员（禁止只改群组展示字段）。
+
+        - 解析 + 校验目录（复用 SessionService 的 resolve_workspace）；
+        - 成员会话工作区、write/terminal 授权同步切换；
+        - 运行中任务（成员繁忙）拒绝切换（先完成或取消）。
+        """
         group = self.repo.groups.get(group_id)
         if group is None:
             raise KeyError("群组不存在")
+        # 运行中保护：任一成员会话繁忙 → 拒绝切换
+        for session_id in self.repo.groups.member_session_ids(group_id):
+            session = self.repo.sessions.get(session_id)
+            if session is not None and session.status in ("running", "waiting"):
+                raise ValueError("存在运行中的成员任务，禁止切换群组工作区（先完成或取消）")
+        from agent_workbench.application.services.model import ModelService
+        from agent_workbench.application.services.session import SessionService
+
+        service = SessionService(
+            repo=self.repo,
+            models=ModelService(repo=self.repo, event_bus=self.event_bus),
+            event_bus=self.event_bus,
+            runtime=self,
+        )
         group.workspace_path = workspace_path
+        # 成员会话工作区同步（各自 revoke 旧工作区授权、绑定新工作区）
+        for session_id in self.repo.groups.member_session_ids(group_id):
+            session = self.repo.sessions.get(session_id)
+            if session is None:
+                continue
+            if workspace_path:
+                service.set_session_workspace(session_id, workspace_path)
+            else:
+                session.workspace_path = None
+                self.repo.sessions.update(session)
         self.repo.groups.update(group)
         self.event_bus.emit("group", None, status="workspace_changed", group_id=group_id,
                             workspace_path=workspace_path)
@@ -1196,12 +1234,17 @@ class GroupOpsMixin(GroupReadMixin):
         sender_name = sender.name if sender else turn.session_id
         round_no = int(group.round_no or 0)
         if group.handoff == "message":
+            # G6：原始任务上下文与当前接力消息逻辑分离——原始指令只投给首位
+            # 成员一次，后续成员只收上一位公开输出 + 任务上下文引用，
+            # 不得把原始指令反复当新真人消息投递。
             return "\n".join([
                 f"【群组对话接力】群组：{group.name}",
                 f"当前轮次：第 {round_no} 轮" if round_no else "当前轮次：第 0 轮（首轮）",
                 f"上一发言者：{sender_name}",
                 "这是持续对话，不是验收任务。请直接围绕上一条消息的真实意图自然回应；",
                 "除非消息明确要求工程操作，否则不要检查工作区、Git 或代码索引。",
+                "【任务上下文】当前任务目标已持久化保存（见群组任务记录），按需引用即可；",
+                "不要把用户原始指令再复述或当作你收到的消息——你收到的只有上一位的公开输出。",
                 "",
                 "上一条公开消息：",
                 "",
@@ -1421,6 +1464,15 @@ class GroupOpsMixin(GroupReadMixin):
         )
         # A02：重试正文必须携带失败轮次的原始输入（原文 / 任务修订 / 来源投递 /
         # 失败 turn / 最近有效交接），与恢复共用同一构造器。
+        # G5：重试前过不确定副作用人工核验闸门——存在未核验外部副作用时
+        # 禁止自动重试（避免危险重放），转人工核验。
+        blocked = self._recovery_blocked_reason(group, collab)
+        if blocked:
+            self.event_bus.emit(
+                "group", None, status="retry_blocked", group_id=group.id,
+                reason=blocked, target_session_id=turn.session_id,
+            )
+            return f"blocked:{blocked}"
         body = self._retry_contexts.build(group, row, exc, attempt=group.retry_count).render()
         # 指数退避：给上游限流/瞬时故障留恢复窗口，避免失败即重试的死循环。
         delay = min(

@@ -40,6 +40,10 @@ class TaskService(ServiceBase):
         participants = list(session_ids or [])
         if owner_session_id:
             participants.insert(0, owner_session_id)
+        # 参与者必须是真实会话：否则 SQLite 外键错误会以 500 泄漏到 API 层。
+        unknown = [sid for sid in dict.fromkeys(participants) if self.repo.sessions.get(sid) is None]
+        if unknown:
+            raise KeyError(f"会话不存在：{', '.join(unknown)}")
         return self.repo.tasks.create(task, participants)
 
     def get_task(self, task_id: str) -> Task | None:

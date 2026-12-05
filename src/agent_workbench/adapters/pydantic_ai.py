@@ -18,11 +18,13 @@ from agent_workbench.domain.entities import ModelConfig, Session
 from agent_workbench.providers.errors import AgentError, classify
 from agent_workbench.providers.retry import (
     ProviderLimiters,
+    RequestInterrupted,
     RetryExhausted,
     RetryPolicy,
     SideEffectState,
-    run_with_retry,
+    should_retry,
 )
+
 from agent_workbench.runtime.agent_builder import build_agent
 from agent_workbench.tools.context import SessionDeps
 
@@ -164,6 +166,10 @@ class PydanticAIAdapter(AgentAdapter):
             self._status = "cancelled"
             self._emit("cancelled", message="用户取消")
             raise
+        except RequestInterrupted:
+            # G4：可恢复 interrupted 直传 turn 生命周期（映射 INTERRUPTED），
+            # 不当作 failed 重复发事件。
+            raise
         except RetryExhausted as exc:
             self._last_error = exc.last_error
             self._status = "failed"
@@ -185,30 +191,46 @@ class PydanticAIAdapter(AgentAdapter):
             raise
 
     async def _run_with_retry(self, message: str) -> None:
+        """G4/L1：模型请求级重试的诚实边界。
+
+        pydantic-ai 的 conversation 对象跨 attempt 复用，且 UserPromptNode 每次
+        run 都会把用户 prompt 追加进历史——SDK 无法"只重试当前模型请求"而不
+        重复注入原话。按指令 §4.1：不得伪装成请求级重试。可恢复请求失败
+        （无副作用、瞬时类）→ 明确进入可恢复 interrupted 状态（人工续跑），
+        不自动重发；确定性/不可恢复错误 → 直接 failed。
+        """
         policy = RetryPolicy.from_params(self.model_config.params)
         limiter = ProviderLimiters.instance().for_key(
             self.model_config.provider,
             self.model_config.base_url,
             self.model_config.params,
         )
-
-        def on_retry(error: AgentError, attempt: int, delay: float) -> None:
+        try:
+            await limiter.acquire()
+            await self._run_inner(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            error = self._classify(exc)
+            side_effects = _LiveSideEffects(self._read_side_effects)
+            if should_retry(error, side_effects=side_effects):
+                # G4：无副作用 + 可恢复 → interrupted（人工续跑），不重复注入原话
+                self._emit(
+                    "adapter_interrupted",
+                    category=error.category,
+                    message_zh=error.title_zh,
+                    reason="模型请求可恢复失败（SDK 无法安全重试单请求），"
+                           "已进入可恢复状态，用户可续跑",
+                )
+                raise RequestInterrupted(error) from exc
+            self._last_error = error
+            self._status = "failed"
             self._emit(
-                "adapter_retry",
-                attempt=attempt,
-                delay_s=delay,
-                category=error.category,
-                message_zh=error.title_zh,
+                "failed",
+                error=self._human_message(error),
+                error_payload=error.to_dict(),
             )
-
-        await run_with_retry(
-            lambda: self._run_inner(message),
-            policy=policy,
-            limiter=limiter,
-            classifier=self._classify,
-            on_retry=on_retry,
-            side_effects=_LiveSideEffects(self._read_side_effects),
-        )
+            raise
 
     async def _run_inner(self, message: str) -> None:
         global _model_request_count

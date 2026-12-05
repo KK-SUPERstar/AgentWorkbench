@@ -79,6 +79,7 @@ def _service(task=None, collabs=(), budget_report=None):
         collaborations=SimpleNamespace(by_task=lambda tid: list(collabs)),
         budget=SimpleNamespace(list=lambda tid: [{"kind": "turn"}]),
         deliveries=SimpleNamespace(list_by_task=lambda tid: ["d1"]),
+        sessions=SimpleNamespace(get=lambda sid: SimpleNamespace(id=sid)),
     )
     runtime = SimpleNamespace(
         paused=[], resumed=[], stopped=[], extended=[], removed=[],

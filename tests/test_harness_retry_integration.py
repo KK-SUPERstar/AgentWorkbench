@@ -36,13 +36,13 @@ async def test_connect_refused_failed_no_partial(tmp_path, monkeypatch):
         service.send_message(session.id, "hello")
         turn = await wait_terminal(service, session.id)
 
-        # Connection refused never reaches the server (request_count stays 0);
-        # the retry policy still attempts `attempts` times, emitting one
-        # adapter_retry between attempts, then ends FAILED with no partial output.
-        assert turn.status == "failed"
+        # G4/L1 新契约：连接失败（可恢复、无副作用）→ SDK 无法安全单请求重试
+        # （conversation 复用会重复注入原话），映射为可恢复 INTERRUPTED，
+        # 不自动重试、不重复注入用户原话。
+        assert turn.status == "interrupted"
         assert server.request_count == 0
         retries = events_of(events, "adapter_retry")
-        assert len(retries) == 1
+        assert retries == []
         errors = service.list_turn_errors(session.id)
         assert len(errors) == 1
         err = errors[0]
@@ -51,7 +51,6 @@ async def test_connect_refused_failed_no_partial(tmp_path, monkeypatch):
 
         assistant = [m for m in service.messages(session.id) if m.role == "assistant"]
         assert assistant == []
-        assert events_of(events, "assistant_interrupted") == []
         latest = service.latest_turn_error(session.id)
         assert latest is not None and latest["turn_id"] == turn.id
     finally:
@@ -59,7 +58,7 @@ async def test_connect_refused_failed_no_partial(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_retries_then_fails(tmp_path, monkeypatch):
+async def test_rate_limit_interrupted_no_retry(tmp_path, monkeypatch):
     server = MockLLMServer("rate_limit")
     service, _model, session, events = build_service(
         tmp_path, monkeypatch, base_url=server.base_url, params=FAST_RETRY,
@@ -68,12 +67,12 @@ async def test_rate_limit_retries_then_fails(tmp_path, monkeypatch):
         service.send_message(session.id, "hello")
         turn = await wait_terminal(service, session.id)
 
-        assert turn.status == "failed"
-        # attempts == 2, one adapter_retry between the two attempts.
-        assert server.request_count == 2
+        # G4/L1：429 可恢复 → interrupted（人工续跑），不自动重试
+        #（SDK 单请求重试会重复注入用户 prompt）。
+        assert turn.status == "interrupted"
+        assert server.request_count == 1
         retries = events_of(events, "adapter_retry")
-        assert len(retries) == 1
-        assert retries[0]["attempt"] == 1
+        assert retries == []
         err = service.latest_turn_error(session.id)
         assert err is not None
         assert err["category"] in {"RateLimit", "BurstProtection"}
@@ -84,7 +83,7 @@ async def test_rate_limit_retries_then_fails(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_500_then_success_single_assistant_message(tmp_path, monkeypatch):
+async def test_500_interrupted_no_retry(tmp_path, monkeypatch):
     server = MockLLMServer("flip_500")
     params = {"retry": {"attempts": 3, "base_delay_s": 0.01, "max_delay_s": 0.01,
                          "jitter_ratio": 0.0}}
@@ -95,17 +94,12 @@ async def test_500_then_success_single_assistant_message(tmp_path, monkeypatch):
         service.send_message(session.id, "hello")
         turn = await wait_terminal(service, session.id)
 
-        assert turn.status == "completed"
-        # Two 500s retried, third request answered normally.
-        assert server.request_count == 3
+        # G4/L1：服务端暂时性异常（500）可恢复 → interrupted（人工续跑），
+        # 不自动重试（SDK 单请求重试会重复注入用户 prompt）。
+        assert turn.status == "interrupted"
+        assert server.request_count == 1
         retries = events_of(events, "adapter_retry")
-        assert len(retries) == 2
-
-        assistant = [m for m in service.messages(session.id) if m.role == "assistant"]
-        # Exactly one persisted assistant message; no duplicated streamed text.
-        assert len(assistant) == 1
-        assert assistant[0].content == "Hello world!"
-        assert "Hello world!Hello world!" not in assistant[0].content
+        assert retries == []
     finally:
         server.stop()
         await service.shutdown()

@@ -604,12 +604,15 @@ class CanvasService:
             node = next((n for n in node if n.get("id") == str(ref.get("node_id") or "")), None)
             if not node:
                 raise _conflict("画布节点不存在")
+            raw_path = (node.get("source_refs") or [{}])[0].get("relative_path") or ""
+            # CGC pretty-printer 会在路径值中间插入真实换行——归一化。
+            relative_path = str(raw_path).replace("\r", "").replace("\n", "")
             cleaned.append({
                 "canvas_id": doc["id"], "node_id": node["id"],
                 "canvas_revision": doc["revision"],
                 "generation_id": doc.get("generation_id"),
                 "label": node.get("label"), "kind": node.get("kind"),
-                "relative_path": (node.get("source_refs") or [{}])[0].get("relative_path"),
+                "relative_path": relative_path,
             })
         return cleaned
 

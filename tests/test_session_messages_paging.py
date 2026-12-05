@@ -25,6 +25,9 @@ class _Service:
     def __init__(self, count: int) -> None:
         self._rows = [_Row(i) for i in range(count)]
 
+    def get_session(self, session_id: str):
+        return True  # 路由守卫：会话存在
+
     def messages(self, session_id: str):
         assert session_id == "s1"
         return list(self._rows)

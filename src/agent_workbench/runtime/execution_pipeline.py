@@ -14,6 +14,7 @@ R2.5 目的：把 ``SessionWorker`` 里「adapter 装配 → 模型调用 → �
 from __future__ import annotations
 
 import dataclasses
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -255,11 +256,19 @@ class ExecutionPipeline:
             group_tool_policy = self.repo.groups.get_member_policy(group.id, session.id)
             member_intent = (self.repo.groups.member_intents(group.id).get(session.id) or "")
 
+        # G3：执行层权限必须与 ToolRegistry 过滤同源（effective 权限）——
+        # 群组 group_tool_policy 放大过的权限此前只对工具清单生效，执行层
+        # 仍用原始 session.permissions，导致"注册了但执行 denied"。
+        effective_permissions = dict(session.permissions)
+        if group_tool_policy:
+            for key, value in (group_tool_policy.get("permissions") or {}).items():
+                effective_permissions[str(key)] = bool(value)
+
         deps = SessionDeps(
             session_id=session.id,
             session_name=session.name,
             workspace_root=workspace,
-            permissions=dict(session.permissions),
+            permissions=effective_permissions,
             attachments_dir=attachments_dir(),
             max_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
             default_command_timeout=DEFAULT_COMMAND_TIMEOUT,
@@ -347,13 +356,17 @@ class ExecutionPipeline:
 
         if self.usage_record_provider is not None and usage:
             try:
-                await self.usage_record_provider(
+                recorded = self.usage_record_provider(
                     session_id=self.session_id,
                     provider=model_config.provider,
                     model=model_config.model_id,
                     usage=usage,
                     task_id=turn.task_id,
                 )
+                # 提供商可以是同步实现（AppService.record_usage 是同步写库），
+                # 直接 await 会把返回的 None 当协程，导致每轮用量记录失败。
+                if inspect.isawaitable(recorded):
+                    await recorded
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit("error", self.session_id, message=f"用量记录失败：{redact(str(exc))}")
         if host._guard is not None:
@@ -567,6 +580,15 @@ class ExecutionPipeline:
         status = str(payload.get("status") or ("denied" if data.get("outcome") == "denied" else "success"))
         if status in ("failed", "failure"):
             status = ToolCallStatus.ERROR.value
+        # 适配器可能没有结构化 payload：工具不存在（模型幻觉工具）与参数校验失败
+        # 都由 pydantic-ai 以"文本结果"返回，不能因为拿不到 status 字段就记成成功。
+        # 未识别的工具名字形由运行时给出（见 pydantic-ai 的 Unknown tool 提示），
+        # 参数校验失败是 pydantic 的 ValidationError 列表（not {"type","loc","msg"}）。
+        if status == ToolCallStatus.SUCCESS.value and not payload:
+            if _is_unknown_tool_text(text):
+                status = ToolCallStatus.DENIED.value
+            elif _is_validation_error_text(text):
+                status = ToolCallStatus.ERROR.value
         if status not in {s.value for s in ToolCallStatus}:
             status = ToolCallStatus.SUCCESS.value
         error = payload.get("error")
@@ -705,3 +727,23 @@ def _parse_payload(text: str) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _is_unknown_tool_text(text: str) -> bool:
+    """模型请求了不存在的工具时，框架返回纯文本提示，应视为被拒绝而非成功。"""
+    head = text.strip().lower()
+    return head.startswith("unknown tool") or "unknown tool name" in head[:200]
+
+
+def _is_validation_error_text(text: str) -> bool:
+    """工具参数校验失败时，pydantic 返回 [{type, loc, msg}, ...]，应视为错误。"""
+    import json
+
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(value, list) or not value:
+        return False
+    markers = {"type", "loc", "msg"}
+    return all(isinstance(item, dict) and markers.issubset(item) for item in value)

@@ -240,6 +240,20 @@ class RetryExhausted(Exception):
         self.last_error = last_error
 
 
+class RequestInterrupted(Exception):
+    """G4/L1：模型请求可恢复失败（SDK 无法安全单请求重试）→ 可恢复 interrupted。
+
+    API 适配器（pydantic-ai）conversation 跨 attempt 复用且 UserPromptNode
+    每次把用户 prompt 追加进历史——自动重试会重复注入原话。按指令 §4.1
+    不得伪装成请求级重试：转可恢复 interrupted（人工续跑），由 turn 生命周期
+    映射为 INTERRUPTED（非 FAILED）。
+    """
+
+    def __init__(self, error: AgentError) -> None:
+        super().__init__(f"模型请求可恢复失败：{error.title_zh}")
+        self.error = error
+
+
 def should_retry(error: AgentError, *, side_effects: Any = None) -> bool:
     """Decide whether an automatic retry is allowed.
 

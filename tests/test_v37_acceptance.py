@@ -54,13 +54,13 @@ def stack(tmp_path):
             agent_id="agent_canary",
         )
         repo.sessions.create(sessions[sid])
-    yield repo, runtime, server, sessions
+    yield repo, runtime, server, sessions, tmp_path
     runtime.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_acceptance_isolation_matrix(stack):
-    repo, runtime, server, sessions = stack
+    repo, runtime, server, sessions, tmp_path = stack
     from agent_workbench.application.services.session import SessionService
 
     service = SessionService.__new__(SessionService)
@@ -72,7 +72,8 @@ async def test_acceptance_isolation_matrix(stack):
     for i in (1, 2):
         result = await runtime.create_group_v3(
             name=f"g{i}", objective=f"o{i}",
-            member_agent_ids=["agent_canary"], workspace_path=str(repo.db),
+            member_agent_ids=["agent_canary"],
+            workspace_path=str(tmp_path / f"ws_group_{i}"),
         )
         group_results.append(result)
         ctx = repo.sessions.get(result["members"][0]["context_session_id"])

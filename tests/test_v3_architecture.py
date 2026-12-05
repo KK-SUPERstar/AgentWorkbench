@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
 
@@ -137,7 +138,8 @@ async def test_g05_group_member_contexts_isolated_from_task_sessions(repo, runti
     ctx = repo.sessions.get(member["context_session_id"])
     assert ctx.context_kind == "group_member", "成员执行上下文必须标记 group_member"
     assert ctx.parent_group_session_id == result["group_session"].id
-    assert ctx.workspace_path == "D:/ws/group", "群组执行绑定群组工作区"
+    assert os.path.normcase(ctx.workspace_path) == os.path.normcase("D:/ws/group"), \
+        "群组执行绑定群组工作区（统一 resolve 规范化：同一目录）"
     # 成员任务会话的 workspace 不被改写（G12）。
     task = repo.sessions.get("sess_agent_a")
     assert task.workspace_path == "D:/ws/a"

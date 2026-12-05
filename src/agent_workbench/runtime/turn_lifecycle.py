@@ -25,7 +25,7 @@ from agent_workbench.domain.entities import Session, Turn
 from agent_workbench.domain.enums import MessageKind, MessageRole, SessionStatus, TurnStatus
 from agent_workbench.messaging.conversations import ConversationStore
 from agent_workbench.providers.errors import classify, is_cancellation
-from agent_workbench.providers.retry import RetryExhausted
+from agent_workbench.providers.retry import RequestInterrupted, RetryExhausted
 from agent_workbench.runtime.side_effects import SideEffectManager
 from agent_workbench.runtime.turn_errors import GuardBlockedError
 from agent_workbench.runtime.turn_finalizer import TurnFinalizer
@@ -258,22 +258,37 @@ class TurnLifecycle:
         self.finalize_error(turn, request, exc)
 
     def finalize_error(self, turn: Turn, request: Any, exc: BaseException) -> None:
+        import os
+
+        host = self.host
+        if turn.id in host._finalized_turn_ids:
+            return
+        host._finalized_turn_ids.add(turn.id)
+        self._finalize_body(turn, request, exc)
+
+    def _finalize_body(self, turn: Turn, request: Any, exc: BaseException) -> None:
         """Unified failure / interrupt finalization (H1 contract §1–§3, §7).
 
         Kept idempotent: a duplicated finalize call for the same turn does not
         write a second partial message or a second error row.
         """
         host = self.host
-        if turn.id in host._finalized_turn_ids:
-            return
-        host._finalized_turn_ids.add(turn.id)
+        interrupted = False
+        status = ""
 
         if is_cancellation(exc):
             self.finalize_cancelled(turn, request)
             return
 
         # 1. Resolve the structured error object.
-        if isinstance(exc, RetryExhausted):
+        if isinstance(exc, RequestInterrupted):
+            # G4/L1：模型请求可恢复失败（SDK 无法安全单请求重试）→ 可恢复
+            # interrupted（人工续跑），即使无流式部分输出。
+            error = exc.error
+            partial_text = "".join(host._partial_text)
+            interrupted = True
+            status = TurnStatus.INTERRUPTED.value
+        elif isinstance(exc, RetryExhausted):
             error = exc.last_error
         elif isinstance(exc, GuardBlockedError):
             error = exc.error
@@ -286,13 +301,19 @@ class TurnLifecycle:
                 session_id=self.session_id,
                 turn_id=turn.id,
             )
+            interrupted = False
+            status = ""
 
         # 2. INTERRUPTED vs FAILED: partial output plus a transient/retryable
         #    cause keeps the resumable INTERRUPTED state; everything else FAILED.
-        partial_text = "".join(host._partial_text)
-        transient = {"Connection", "Timeout", "RemoteProtocol", "IncompleteStream", "ServerError"}
-        interrupted = bool(partial_text.strip()) and (error.retryable or error.category in transient)
-        status = TurnStatus.INTERRUPTED.value if interrupted else TurnStatus.FAILED.value
+        # （RequestInterrupted 已在上面置 interrupted=True——不重算覆盖）
+        if not interrupted:
+            partial_text = "".join(host._partial_text)
+            transient = {"Connection", "Timeout", "RemoteProtocol", "IncompleteStream", "ServerError"}
+            interrupted = bool(partial_text.strip()) and (
+                error.retryable or error.category in transient
+            )
+            status = TurnStatus.INTERRUPTED.value if interrupted else TurnStatus.FAILED.value
 
         # 3. Persist partial output once, before any status/error write.
         partial_saved = False

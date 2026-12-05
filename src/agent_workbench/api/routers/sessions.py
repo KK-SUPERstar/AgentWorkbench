@@ -61,9 +61,25 @@ async def update_session(session_id: str, patch: SessionPatch, service: AppServi
     data = patch.model_dump(exclude_unset=True)
     for key, value in data.items():
         if key == "permissions" and value is not None:
-            merged = dict(current.permissions or {})
-            merged.update({k: bool(v) for k, v in value.items()})
-            current.permissions = merged
+            # G3：PATCH 权限必须走提权闸门（grant 落库），禁止只改
+            # session.permissions 而绕过授权审计——与授权端点同一口径。
+            current_perms = dict(current.permissions or {})
+            for perm_key, perm_value in value.items():
+                if bool(perm_value):
+                    current_perms[perm_key] = True
+                    if not bool(current_perms.get(perm_key, False)) and not bool(
+                        (current.permissions or {}).get(perm_key, False)
+                    ):
+                        # 相对 agent 默认的提升：必须落 grant 审计行
+                        base = current.agent_snapshot.get("permissions") if current.agent_snapshot else {}
+                        if not bool(base.get(perm_key, False)):
+                            service.repo.sessions.grant_permission(
+                                session_id, perm_key, granted_by="user",
+                                reason="PATCH 会话权限显式授权",
+                            )
+                else:
+                    current_perms.pop(perm_key, None)
+            current.permissions = current_perms
         elif key in ("session_overrides", "tool_policy") and value is not None:
             current_value = dict(getattr(current, key) or {})
             current_value.update(dict(value))
@@ -168,7 +184,7 @@ async def stop_session(session_id: str, service: AppService = Depends(get_servic
 @router.post("/contexts/{context_id}/cancel")
 async def cancel_context(context_id: str, service: AppService = Depends(get_service), log=Depends(get_log)) -> dict:
     """按执行上下文取消（G08：不按 agent_id 查找，不误取消同员工其他会话）。"""
-    accepted = service.cancel_context(context_id)
+    accepted = service.runtime.cancel_context(context_id)
     log.write("agent", "context_cancelled", context_id=context_id, accepted=accepted)
     return {"ok": True, "accepted": bool(accepted)}
 
@@ -216,6 +232,8 @@ async def messages(
     tail: bool = Query(default=False),
     service: AppService = Depends(get_service),
 ) -> dict:
+    if service.get_session(session_id) is None:
+        raise KeyError("会话不存在")
     rows = list(service.messages(session_id))
     total = len(rows)
     if before:
@@ -240,6 +258,8 @@ async def messages(
 
 @router.get("/sessions/{session_id}/tool-calls")
 async def tool_calls(session_id: str, service: AppService = Depends(get_service)) -> dict:
+    if service.get_session(session_id) is None:
+        raise KeyError("会话不存在")
     return items(service.tool_calls(session_id))
 
 
@@ -307,6 +327,8 @@ async def turn_errors(
     limit: int = Query(default=50, ge=1, le=500),
     service: AppService = Depends(get_service),
 ) -> dict:
+    if service.get_session(session_id) is None:
+        raise KeyError("会话不存在")
     return {
         "items": to_jsonable(service.list_turn_errors(session_id, limit=limit)),
         "latest": to_jsonable(service.latest_turn_error(session_id)),
