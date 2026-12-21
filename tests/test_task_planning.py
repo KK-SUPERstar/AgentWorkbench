@@ -21,7 +21,7 @@ from agent_workbench.storage.migrations import apply_migrations
 from agent_workbench.storage.repositories import Repository
 
 
-def _setup(tmp_path: Path, *, constraints: dict | None = None):
+def _setup(tmp_path: Path, *, constraints: dict | None = None, event_bus=None):
     db = Database(tmp_path / "plan.db")
     applied = apply_migrations(db)
     assert 31 in applied.applied
@@ -53,7 +53,8 @@ def _setup(tmp_path: Path, *, constraints: dict | None = None):
         completed.append(done)
 
     svc = TaskPlanningService(
-        repo, delivery_sink=sink, escalation_sink=esc_sink, task_complete_sink=done_sink,
+        repo, event_bus=event_bus,
+        delivery_sink=sink, escalation_sink=esc_sink, task_complete_sink=done_sink,
     )
     return repo, svc, deliveries, escalations, completed
 
@@ -516,3 +517,28 @@ async def test_http_api_plan_stage_contract_and_409(tmp_path: Path):
         assert r.status_code == 200 and r.json()["locked"] is True
         r = await client.get("/tasks/t1/stages")
         assert r.status_code == 200 and r.json()["stream_version"] >= 4
+
+@pytest.mark.asyncio
+async def test_real_event_bus_emit_handles_payload_kind_and_event_id(tmp_path: Path):
+    """回归：真实 EventBus.emit(kind, session_id, event_id, **data) 不能被事件字典里的同名字段撞参。"""
+    from agent_workbench.runtime.events import EventBus
+
+    bus = EventBus()
+    seen = []
+    bus.subscribe(lambda event: seen.append(event))
+    repo, svc, *_ = _setup(tmp_path, event_bus=bus)
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", summary="done",
+        actor_session_id="s1", request_review=True,
+    )
+    kinds = [event.kind for event in seen]
+    assert "plan.created" in kinds
+    assert "plan.baseline_locked" not in kinds
+    assert "stage.planned" in kinds and "stage.unlocked" in kinds
+    assert "artifact.submitted" in kinds and "review.requested" in kinds
+    created = next(event for event in seen if event.kind == "plan.created")
+    assert created.event_id
+    assert created.data.get("task_id") == "t1"
+    assert "kind" not in created.data

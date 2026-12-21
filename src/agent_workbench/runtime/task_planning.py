@@ -168,8 +168,16 @@ class TaskPlanningService:
             raise PlanningError(f"未登记的规划/阶段事件 kind：{kind}")
         if self.event_bus is None:
             return
-        fields = {k: v for k, v in payload.items() if k not in ("event_id", "payload")}
-        self.event_bus.emit(kind, session_id, **fields)
+        fields = {
+            k: v for k, v in payload.items()
+            if k not in ("kind", "session_id", "event_id", "payload")
+        }
+        self.event_bus.emit(
+            kind,
+            session_id if session_id is not None else payload.get("session_id"),
+            event_id=payload.get("event_id"),
+            **fields,
+        )
 
     def _require_task(self, task_id: str) -> Any:
         task = self.repo.tasks.get(task_id)
