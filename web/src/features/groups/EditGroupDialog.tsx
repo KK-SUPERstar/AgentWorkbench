@@ -36,7 +36,7 @@ type MemberRow = {
   stageRole: string
 }
 
-type IntentFieldKey = 'goal' | 'scope' | 'done_criteria' | 'handoff_rule'
+type IntentFieldKey = 'role' | 'goal' | 'scope' | 'done_criteria' | 'handoff_rule'
 
 /** 群组范围内人工定义的工具执行能力与成员分工（26 + 结构化意图）。 */
 function memberRows(group: Group): MemberRow[] {
@@ -193,6 +193,7 @@ export function EditGroupDialog({
   }
 
   const intentPlaceholder: Record<IntentFieldKey, string> = {
+    role: t('group.dialog.member.intent.role.placeholder'),
     goal: t('group.dialog.member.intent.placeholder'),
     scope: t('group.dialog.member.intent.scope.placeholder'),
     done_criteria: t('group.dialog.member.intent.done.placeholder'),
@@ -351,6 +352,20 @@ export function EditGroupDialog({
                         </Button>
                       </div>
                     </div>
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[10px] font-medium text-fg-subtle">
+                        {t('group.dialog.member.intent.role')}
+                      </span>
+                      <Input
+                        value={row.intent.role}
+                        onChange={(event) =>
+                          updateIntentField(row.session_id, 'role', event.target.value)
+                        }
+                        placeholder={intentPlaceholder.role}
+                        aria-label={t('group.dialog.member.intent.role')}
+                        data-testid={`member-intent-role-${row.session_id}`}
+                      />
+                    </label>
                     <label className="flex flex-col gap-1">
                       <span className="text-[10px] font-medium text-fg-subtle">
                         {t('group.dialog.member.intent.goal')}
