@@ -89,6 +89,8 @@ class GroupReadMixin:
             "group_sessions": group_sessions,
             "routes": self.repo.groups.routes(group_id),
             "progress": progress,
+            # 结构化意图：open 的成员意图信号（blocked / need_info / handoff）。
+            "intent_signals": self.repo.groups.list_intent_signals(group_id, limit=20),
         }
 
     def group_progress(self, group_id: str) -> dict[str, Any]:
@@ -277,4 +279,7 @@ class GroupReadMixin:
             "created_at": message.created_at,
             "status": message.status,
             "round_no": (message.metadata or {}).get("round"),
+            # 结构化意图：intent_ask（本轮结构化要求）/ intent 信号元数据
+            # （signal_id / signal_kind / session_id / reason）供前端渲染。
+            "metadata": message.metadata or {},
         }

@@ -1164,6 +1164,40 @@ MIGRATIONS: list[tuple[int, str]] = [
             PRIMARY KEY(canvas_id, revision)
         );
     """),
+    (28, """
+        -- 结构化意图（Structured Intent）：
+        -- 1) group_intent_signals：成员级显式意图状态 blocked / need_info / handoff；
+        --    blocked / need_info 会暂停接力等待人工处理，resume 时统一 resolve。
+        -- 2) context_manifests.intent_audit_json：每轮群组注入审计（总目标/成员意图/
+        --    本轮 ask/完成判据 是否齐全），用于审计「agent 这一轮到底看到了什么意图」。
+        CREATE TABLE IF NOT EXISTS group_intent_signals (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_id TEXT,
+            kind TEXT NOT NULL CHECK(kind IN ('blocked','need_info','handoff')),
+            reason TEXT NOT NULL DEFAULT '',
+            details_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved')),
+            created_at TEXT NOT NULL,
+            resolved_at TEXT,
+            resolved_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_gis_group
+            ON group_intent_signals(group_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_gis_turn
+            ON group_intent_signals(turn_id);
+        ALTER TABLE context_manifests ADD COLUMN intent_audit_json TEXT NOT NULL DEFAULT '{}';
+    """),
+    (29, """
+        -- 结构化意图信号覆盖非群组 relay 协作：
+        -- group_intent_signals 沿用 group_id 列作为目标 id（群组 id 或协作 id），
+        -- 新增 scope 区分来源（'group' 群组 / 'collab' 独立协作），避免两类查询互相污染。
+        ALTER TABLE group_intent_signals ADD COLUMN scope TEXT NOT NULL DEFAULT 'group';
+        DROP INDEX IF EXISTS idx_gis_group;
+        CREATE INDEX IF NOT EXISTS idx_gis_target
+            ON group_intent_signals(scope, group_id, status, created_at);
+    """),
 ]
 
 

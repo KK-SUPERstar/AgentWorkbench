@@ -111,6 +111,14 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
       retry_skipped: `失败重试被跳过：${asString(data.reason) ?? '未知原因'}`,
       relay_waiting: `人工线路已到末端：${asString(data.reason) ?? '等待人工处理'}`,
       routes_updated: '群组人工传递编排已更新',
+      retry_blocked: `失败重试被风控阻断：${asString(data.reason) ?? '需人工处理'}`,
+      budget_paused: '任务预算耗尽，群组已暂停等待处理',
+      intent_blocked: `成员受阻，接力已暂停：${asString(data.reason) ?? '等待人工处理'}`,
+      intent_need_info: `成员需要澄清，接力已暂停：${asString(data.reason) ?? '等待人工处理'}`,
+      intent_handoff: `成员声明交接：${asString(data.reason) ?? '已交接给下一位'}`,
+      intent_signals_resolved: '意图信号已处理，接力已恢复',
+      intent_audit_warning: '结构化意图缺少完成判据（done_criteria），请补全成员意图',
+      pause_timeout: `暂停已超时（${data.waited_s ?? '—'}s），仍等待人工处理`,
     }
     const text = notices[status]
     if (text) {
@@ -248,8 +256,7 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
       case 'session_created':
       case 'session_updated':
       case 'session_archived':
-      case 'session_deleted':
-      case 'session_restored': {
+      case 'session_deleted': {
         invalidate(['sessions'], 80)
         if (sessionId) {
           invalidate(qk.session(sessionId), 100)
@@ -316,16 +323,6 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
         invalidate(qk.recovery, 300)
         return
       }
-      case 'budget_blocked':
-      case 'budget_event': {
-        const taskId = asString(data.task_id)
-        if (taskId) {
-          invalidate(qk.taskBudget(taskId), 100)
-          invalidate(qk.taskBudgetEvents(taskId), 150)
-        }
-        invalidate(['tasks'], 150)
-        return
-      }
       case 'execution.checkpoint.created':
       case 'execution.paused_budget':
       case 'execution.recovering':
@@ -338,25 +335,6 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
         }
         return
       }
-      case 'budget.warning':
-      case 'budget.exhausted':
-      case 'budget.grant_approved':
-      case 'budget.grant_rejected': {
-        const taskId = asString(data.task_id)
-        if (taskId) {
-          invalidate(['execution-control', taskId], 100)
-          invalidate(['budget-requests', taskId], 100)
-          invalidate(['tasks'], 150)
-        }
-        return
-      }
-      case 'progress.updated':
-      case 'progress.stalled':
-      case 'progress.advanced': {
-        const taskId = asString(data.task_id)
-        if (taskId) invalidate(['execution-control', taskId], 100)
-        return
-      }
       case 'group.round_advanced':
       case 'group.round_completed':
       case 'group.task_completed': {
@@ -367,16 +345,24 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
         }
         return
       }
-      case 'supervisor.budget_request.created': {
-        const taskId = asString(data.task_id)
-        if (taskId) invalidate(['budget-requests', taskId], 100)
-        return
-      }
       case 'collaboration': {
         invalidate(qk.collaborations, 120)
         const collabId = asString(data.collaboration_id) ?? asString(data.id)
         if (collabId) invalidate(qk.edges(collabId), 150)
         if (sessionId) invalidate(qk.sessionCollaborations(sessionId), 200)
+        // P1：独立 relay 协作的结构化意图状态通知（与群组 intent_* 同语义）。
+        const collabStatus = asString(data.status)
+        if (collabId && collabStatus) {
+          const collabNotices: Record<string, string> = {
+            intent_blocked: `协作成员受阻，接力已暂停：${asString(data.reason) ?? '等待人工处理'}`,
+            intent_need_info: `协作成员需要澄清，接力已暂停：${asString(data.reason) ?? '等待人工处理'}`,
+            intent_handoff: `协作成员声明交接：${asString(data.reason) ?? '已交接给下一位'}`,
+            intent_signals_resolved: '协作意图信号已处理，接力已恢复',
+            pause_timeout: `协作暂停已超时（${data.waited_s ?? '—'}s），仍等待人工处理`,
+          }
+          const text = collabNotices[collabStatus]
+          if (text) useEventsStore.getState().addNotice(collabId, collabStatus, text)
+        }
         return
       }
       case 'subscription':
@@ -387,9 +373,7 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
         }
         return
       }
-      case 'verification':
-      case 'verification_pending':
-      case 'verification_resolved': {
+      case 'turn_verification': {
         invalidate(qk.verifications, 120)
         return
       }
@@ -454,13 +438,6 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
       case 'agent_deleted': {
         invalidate(qk.agents(false), 100)
         invalidate(qk.agents(true), 100)
-        return
-      }
-      case 'model_created':
-      case 'model_updated':
-      case 'model_deleted': {
-        invalidate(qk.models(false), 100)
-        invalidate(qk.models(true), 100)
         return
       }
       case 'error':

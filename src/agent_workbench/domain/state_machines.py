@@ -50,7 +50,7 @@ TRANSITIONS: Final[dict[str, dict[str, frozenset[str]]]] = {
         "failed": frozenset({"queued", "running"}),
     },
     "delivery": {
-        "queued": frozenset({"claimed", "cancelled", "failed"}),
+        "queued": frozenset({"claimed", "failed"}),
         "claimed": frozenset({"running", "failed", "uncertain"}),
         "running": frozenset({"completed", "failed", "uncertain"}),
         "completed": frozenset(),

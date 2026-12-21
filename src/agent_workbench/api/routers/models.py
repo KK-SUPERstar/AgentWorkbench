@@ -64,7 +64,13 @@ async def update_model(model_id: str, payload: ModelPayload, service: AppService
 
 @router.delete("/{model_id}")
 async def delete_model(model_id: str, service: AppService = Depends(get_service), log=Depends(get_log)) -> dict:
-    service.delete_model(model_id)
+    try:
+        service.delete_model(model_id)
+    except Exception as exc:  # noqa: BLE001
+        # 仍被会话/员工引用时必须 400/409，不能把 SQLite 外键错误漏成 500。
+        if "FOREIGN KEY" in str(exc):
+            raise ValueError("模型仍被会话或员工引用，请先解绑") from exc
+        raise
     log.write("audit", "model_deleted", level="warn", model_id=model_id)
     return {"ok": True, "model_id": model_id}
 

@@ -6,7 +6,6 @@ import asyncio
 import logging
 
 from agent_workbench.config import (
-    DEFAULT_IDLE_SCAN_INTERVAL,
     DEFAULT_MAX_CONCURRENT_INFERENCE,
     memory_dir,
 )
@@ -30,6 +29,7 @@ from agent_workbench.runtime.events import EventBus
 from agent_workbench.runtime.group_ops import GroupOpsMixin
 from agent_workbench.runtime.index_builder import IndexBuildCoordinator
 from agent_workbench.runtime.memory import MemoryService
+from agent_workbench.runtime.observability import ObservabilityMixin
 from agent_workbench.runtime.outbox import OutboxMixin
 from agent_workbench.runtime.signal_hub import CollaborationSignalHub
 from agent_workbench.runtime.subscriptions import SubscriptionRuntime
@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 class RuntimeManager(
     CollaborationOpsMixin, GroupOpsMixin, ControlPlaneMixin, OutboxMixin,
+    ObservabilityMixin,
 ):
     """Owns session workers, the global inference limit and collaboration relay.
 
@@ -85,7 +86,7 @@ class RuntimeManager(
         self.supervisor = SupervisorIntegration(
             repo, self.budget_accounts, self.progress, self.policy_engine,
         )
-        self.semaphore = asyncio.Semaphore(max(1, max_concurrent_inference))
+        self._init_observability(max_concurrent_inference)
         self.deleting_sessions = {
             row["session_id"] for row in repo.db.query(
                 "SELECT session_id FROM session_deletions WHERE completed_at IS NULL"
@@ -98,8 +99,6 @@ class RuntimeManager(
         self.subscriptions = SubscriptionRuntime(repo, event_bus, wake=self._wake_subscription)
         self.index_builder = IndexBuildCoordinator(event_bus)
         self._started = False
-        self._watchdog_task: asyncio.Task | None = None
-        self.idle_scan_interval = DEFAULT_IDLE_SCAN_INTERVAL
 
     async def start(self) -> None:
         if self._started:
@@ -144,47 +143,6 @@ class RuntimeManager(
         except Exception as exc:  # noqa: BLE001
             self.event_bus.emit("error", None, message=f"群组恢复失败：{redact(str(exc))}")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="runtime-idle-watchdog")
-
-    async def scan_pending(self) -> list[str]:
-        """Wake sessions with durable pending deliveries.
-
-        This is a safety net for lost asyncio wake-ups. SQLite remains the
-        source of truth; the scan itself never calls a model.
-        """
-        woken: list[str] = []
-        for session in self.repo.sessions.list(include_archived=True):
-            if session.archived or session.id in self.deleting_sessions:
-                continue
-            pending = self.repo.deliveries.pending_count(session.id)
-            inbox_pending = self.repo.inbox.pending_count(session.id)
-            collabs = self.repo.collaborations.active_for_session_all(session.id)
-            if pending or inbox_pending or collabs:
-                self.ensure_worker(session.id)
-            if pending:
-                await self.bus.notify_pending(session.id)
-                woken.append(session.id)
-            elif inbox_pending:
-                woken.append(session.id)
-        # 重启或丢失 asyncio wake 后重置唤醒订阅。
-        self.subscriptions.scan_pending()
-        return woken
-
-    async def _watchdog_loop(self) -> None:
-        while self._started:
-            try:
-                await asyncio.sleep(self.idle_scan_interval)
-            except asyncio.CancelledError:
-                return
-            if not self._started:
-                return
-            try:
-                woken = await self.scan_pending()
-                self.event_bus.emit(
-                    "runtime", None, status="idle_scan",
-                    interval_s=self.idle_scan_interval, woken_sessions=woken,
-                )
-            except Exception as exc:  # noqa: BLE001
-                self.event_bus.emit("error", None, message=f"空闲扫描失败：{redact(str(exc))}")
 
     def ensure_worker(self, session_id: str) -> SessionWorker:
         # worker 导入 Pydantic AI + harness，惰性加载。

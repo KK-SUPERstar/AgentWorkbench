@@ -20,12 +20,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from agent_workbench.config import DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_TOOL_TIMEOUT
+from agent_workbench.config import (
+    DEFAULT_MAX_PARALLEL_TOOLS,
+    DEFAULT_MAX_TOOL_RESULT_CHARS,
+    DEFAULT_TOOL_TIMEOUT,
+)
+from agent_workbench.runtime.metrics import InstrumentedSemaphore, RuntimeMetrics, semaphore_summary
+from agent_workbench.tools.truncation import cap_tool_output
 
 # A single process-wide cap. Tool calls from different sessions compete for it,
 # which is the point: without it, N sessions x M parallel tools can saturate the
 # disk and SQLite writer at once.
-_TOOL_SEMAPHORE = asyncio.Semaphore(max(1, DEFAULT_MAX_PARALLEL_TOOLS))
+_TOOL_METRICS = RuntimeMetrics()
+_TOOL_SEMAPHORE = InstrumentedSemaphore(max(1, DEFAULT_MAX_PARALLEL_TOOLS), _TOOL_METRICS, "tool")
+
+
+def tool_metrics_snapshot() -> dict[str, Any]:
+    """进程级工具并发与输出截断指标（供 /system/metrics 汇总）。"""
+    return {
+        "semaphore": semaphore_summary(_TOOL_METRICS, "tool"),
+        "output": {
+            "capped_total": int(_TOOL_METRICS.counters.get("tool_output.capped_total", 0)),
+            "max_result_chars": DEFAULT_MAX_TOOL_RESULT_CHARS,
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -54,25 +72,38 @@ class ToolSpec:
     def build_callable(self) -> Callable[..., Any]:
         """Return the callable pydantic-ai should receive.
 
-        The wrapper applies the process-wide concurrency cap and, when the spec
-        declares one, a hard timeout. ``functools.wraps`` preserves the name,
-        docstring and signature so pydantic-ai still derives the right schema.
+        The wrapper applies the process-wide concurrency cap, when the spec
+        declares one a hard timeout, and the P0-1 hard cap on tool output size
+        (truncated text carries a marker). ``functools.wraps`` preserves the
+        name, docstring and signature so pydantic-ai still derives the schema.
         """
         func = self.func
         timeout_s = self.timeout_s
         semaphore = _TOOL_SEMAPHORE if self.parallel_safe else None
 
+        def _note_capped() -> None:
+            _TOOL_METRICS.inc("tool_output.capped_total")
+
         if not inspect.iscoroutinefunction(func):
-            return func
+            @functools.wraps(func)
+            def guarded_sync(*args: Any, **kwargs: Any) -> Any:
+                return cap_tool_output(func(*args, **kwargs), on_truncate=_note_capped)
+
+            return guarded_sync
+
+        async def _invoke(*args: Any, **kwargs: Any) -> Any:
+            if timeout_s is None:
+                return await func(*args, **kwargs)
+            return await asyncio.wait_for(func(*args, **kwargs), timeout=timeout_s)
 
         @functools.wraps(func)
         async def guarded(*args: Any, **kwargs: Any) -> Any:
             if semaphore is None:
-                return await func(*args, **kwargs)
-            async with semaphore:
-                if timeout_s is None:
-                    return await func(*args, **kwargs)
-                return await asyncio.wait_for(func(*args, **kwargs), timeout=timeout_s)
+                result = await _invoke(*args, **kwargs)
+            else:
+                async with semaphore:
+                    result = await _invoke(*args, **kwargs)
+            return cap_tool_output(result, on_truncate=_note_capped)
 
         return guarded
 
@@ -210,7 +241,7 @@ def build_default_registry() -> ToolRegistry:
         send_message,
     )
     from agent_workbench.tools.git_tools import git_diff
-    from agent_workbench.tools.group_tools import report_verdict
+    from agent_workbench.tools.group_tools import report_intent, report_verdict
     from agent_workbench.tools.workspace_tools import (
         apply_patch,
         git_status,
@@ -298,6 +329,11 @@ def build_default_registry() -> ToolRegistry:
             name="report_verdict", func=report_verdict, requires_group=True,
             side_effect=True, capability="collaboration",
             summary="Submit the group's final acceptance verdict (last speaker only).",
+        ),
+        ToolSpec(
+            name="report_intent", func=report_intent, requires_group=True,
+            side_effect=True, capability="collaboration",
+            summary="Report your explicit intent status: blocked / need_info / handoff.",
         ),
         # ---- 画布 / 代码图谱（规格 §9）------------------------------------
         ToolSpec(

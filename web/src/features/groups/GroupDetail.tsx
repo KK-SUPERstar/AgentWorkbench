@@ -17,6 +17,7 @@ import { api } from '../../api/endpoints'
 import { qk, useGroup, useGroupMessages, useGroupProgress, useGroups } from '../../api/queries'
 import type { Group } from '../../api/types'
 import { useT } from '../../lib/i18n'
+import { cn } from '../../lib/utils'
 import { useAppStore } from '../../stores/app'
 import { useEventsStore } from '../../stores/events'
 import { Badge } from '../../components/ui/badge'
@@ -45,6 +46,8 @@ import {
   canStop,
   groupStatusTone,
   isTerminalStatus,
+  memberName,
+  openIntentSignals,
   orderedMembers,
   progressOf,
   verdictTone,
@@ -157,6 +160,14 @@ export function GroupDetail({
     return label === key ? reason : label
   }
 
+  // 结构化意图：成员 open 的意图信号（blocked / need_info 会暂停接力，handoff 仅声明交接）。
+  const signals = openIntentSignals(group?.intent_signals)
+  const signalLabel = (kind: string): string => {
+    const key = `group.intent.signal.${kind}`
+    const label = t(key)
+    return label === key ? kind : label
+  }
+
   if (!group) {
     if (detailQuery.isLoading || groupsQuery.isLoading) {
       return <LoadingBlock label={t('common.loading')} className="h-full" />
@@ -247,6 +258,32 @@ export function GroupDetail({
             {progress.verdict === 'rejected' && progress.verdict_reason ? (
               <p className="mt-1 text-[11px] text-danger">{progress.verdict_reason}</p>
             ) : null}
+            {signals.map((signal) => (
+              <div
+                key={signal.id}
+                data-intent-signal={signal.kind}
+                className={cn(
+                  'mt-1.5 rounded-md border px-2.5 py-1.5 text-[11px] leading-relaxed',
+                  signal.kind === 'blocked'
+                    ? 'border-danger/40 bg-danger-dim text-danger'
+                    : signal.kind === 'need_info'
+                      ? 'border-warning/40 bg-warning-dim text-warning'
+                      : 'border-[var(--accent-border)] bg-surface-2 text-fg-muted',
+                )}
+              >
+                <span className="font-medium">
+                  {memberName(signal.session_id, members, signal.session_id)}
+                </span>
+                {' · '}
+                {signalLabel(signal.kind)}
+                {signal.reason ? `：${signal.reason}` : ''}
+                {signal.kind !== 'handoff' ? (
+                  <span className="block text-[10px] text-fg-muted">
+                    {t('group.intent.signal.pausedHint')}
+                  </span>
+                ) : null}
+              </div>
+            ))}
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">

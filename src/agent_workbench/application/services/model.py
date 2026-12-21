@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from agent_workbench.application.service_base import ServiceBase
 from agent_workbench.domain.entities import ModelConfig
@@ -46,7 +47,31 @@ class ModelService(ServiceBase):
     def get_model(self, model_id: str) -> ModelConfig | None:
         return self.repo.models.get(model_id)
 
+    def validate_model_config(self, config: ModelConfig) -> None:
+        """D-08：保存前做语义校验（REST 与 Qt 共用同一套规则）。
+
+        路由占位模型（codex / web）不访问 API，允许空 base_url；其余模型
+        必须同时具备非空 model_id 与合法的 http(s) base_url，避免「保存成功
+        但运行时才发现请求地址为空」的配置错误。
+        """
+        provider = str(config.provider or "").strip().lower()
+        config.provider = provider or "openai-compatible"
+        if self.is_route_placeholder(config):
+            return
+        model_id = str(config.model_id or "").strip()
+        if not model_id:
+            raise ValueError("模型 ID 不能为空：请填写供应商侧的模型名称（如 deepseek-chat）")
+        config.model_id = model_id
+        base_url = str(config.base_url or "").strip()
+        if not base_url:
+            raise ValueError("Base URL 不能为空：请填写 http(s):// 开头的 API 地址")
+        parsed = urlsplit(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Base URL 必须是 http:// 或 https:// 开头的完整地址")
+        config.base_url = base_url
+
     def save_model(self, config: ModelConfig, api_key: str | None = None) -> ModelConfig:
+        self.validate_model_config(config)
         if config.id is None or not config.id:
             config.id = new_id("model")
         if api_key:

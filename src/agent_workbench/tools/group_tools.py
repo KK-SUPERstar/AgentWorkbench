@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai import RunContext
 
@@ -40,4 +40,29 @@ async def report_verdict(
             "error": "只有发言顺序最后一位成员可以提交最终验收",
         })
     result = await deps.group_verdict(bool(accepted), reason or "")
+    return _json(result)
+
+
+async def report_intent(
+    ctx: RunContext[SessionDeps],
+    status: Literal["blocked", "need_info", "handoff"],
+    reason: str = "",
+    details: str = "",
+) -> str:
+    """上报你在群组任务 / 自动接力协作中的显式意图状态（结构化意图）。
+
+    不要用普通文本代替这个工具调用：
+    - blocked：你受阻，无法推进自己的职责部分（接力/协作会暂停，等待人工处理）；
+    - need_info：你需要发起者/用户补充信息或澄清（接力/协作会暂停，等待人工处理）；
+    - handoff：你已按完成判据完成这一部分，显式声明交接给下一位（接力照常继续）。
+
+    Args:
+        status: blocked（受阻）| need_info（需要澄清）| handoff（声明交接）。
+        reason: 一句话说明原因 / 你需要什么 / 你交接了什么。
+        details: 可选补充说明（缺失的信息、阻塞点、交接物说明等）。
+    """
+    deps = ctx.deps
+    if deps.group_intent_signal is None:
+        return _json({"status": "denied", "error": "当前会话不在群组任务 / 自动接力协作中，不能上报意图状态"})
+    result = await deps.group_intent_signal(str(status), reason or "", details or "")
     return _json(result)

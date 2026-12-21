@@ -128,6 +128,8 @@ class MockLLMServer:
             self._sse_tool_then_close(handler)
         elif self.scenario == "repeat_tool":
             self._sse_repeat_tool(handler)
+        elif self.scenario == "report_intent_need_info":
+            self._sse_report_intent_need_info(handler)
         else:
             self._sse_ok(handler)
 
@@ -214,6 +216,22 @@ class MockLLMServer:
             handler.wfile.write(_chunk(finish="tool_calls"))
         else:
             handler.wfile.write(_chunk(content="done"))
+            handler.wfile.write(_chunk(finish="stop"))
+        handler.wfile.write(b"data: [DONE]\n\n")
+        handler.wfile.flush()
+
+    def _sse_report_intent_need_info(self, handler: BaseHTTPRequestHandler) -> None:
+        # 首次请求调用 report_intent(need_info)（触发群组暂停），
+        # 后续（同轮拿到工具结果后 / resume 后续跑的其他成员）返回普通文本。
+        self._sse_start(handler)
+        if self.request_count == 1:
+            handler.wfile.write(_chunk(tool_call=_tool_call(
+                0, "call-intent-1", "report_intent",
+                json.dumps({"status": "need_info", "reason": "请补充验收口径"}, ensure_ascii=False),
+            )))
+            handler.wfile.write(_chunk(finish="tool_calls"))
+        else:
+            handler.wfile.write(_chunk(content="已收到，按当前信息继续推进。"))
             handler.wfile.write(_chunk(finish="stop"))
         handler.wfile.write(b"data: [DONE]\n\n")
         handler.wfile.flush()

@@ -18,6 +18,7 @@ import { Badge, toneForStatus } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { EmptyState } from '../../components/ui/empty-state'
 import { ConfirmDialog } from '../groups/ConfirmDialog'
+import { intentSignalTone, openIntentSignals } from '../groups/group-utils'
 import { CollaborationDialog } from './CollaborationDialog'
 import {
   TopologyCanvas,
@@ -469,6 +470,8 @@ function CollaborationPanel({
   const status = collab.status ?? 'unknown'
   const running = status === 'running'
   const paused = status === 'paused'
+  const openSignals = openIntentSignals(collab.intent_signals)
+  const openSignal = collab.open_intent_signal ?? openSignals[0] ?? null
   return (
     <div className="flex flex-col gap-3">
       <div>
@@ -493,6 +496,28 @@ function CollaborationPanel({
         <Row label={t('topology.collab.endedReason')} value={String(collab.ended_reason ?? '—')} />
         <Row label={t('topology.collab.id')} value={collab.id} mono />
       </dl>
+
+      {openSignal ? (
+        <div
+          data-collab-intent-signal={openSignal.kind}
+          className="rounded-md border border-warning/40 bg-warning-dim px-2.5 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant={intentSignalTone(openSignal.kind)}>{openSignal.kind}</Badge>
+            <span className="font-medium text-fg">
+              {t('topology.collab.intentTitle')}
+            </span>
+          </div>
+          {openSignal.reason ? (
+            <p className="mt-1 break-words text-fg-muted">{openSignal.reason}</p>
+          ) : null}
+          <p className="mt-1 text-[10px] text-fg-subtle">
+            {openSignal.kind === 'handoff'
+              ? t('topology.collab.intentHandoffHint')
+              : t('topology.collab.intentPausedHint')}
+          </p>
+        </div>
+      ) : null}
 
       {actionNote ? (
         <p className="rounded-md border border-border bg-surface-2 px-2.5 py-2 text-xs text-fg-muted">

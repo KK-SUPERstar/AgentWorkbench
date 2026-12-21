@@ -28,8 +28,13 @@ def record_manifest(
     source_message_ids: list[str],
     native_session_id: str,
     adapter_id: str = "pydantic_ai",
+    intent_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """记录一次模型请求的清单；返回带隔离断言的清单。"""
+    """记录一次模型请求的清单；返回带隔离断言的清单。
+
+    ``intent_audit`` 仅群组会话传入：记录本轮 instructions 注入的总目标、
+    成员结构化意图、本轮 ask 与完成判据是否齐全（结构化意图审计）。
+    """
     conversation_ids = {context["session_id"]}
     manifest = {
         "manifest_id": new_id("cmf"),
@@ -41,6 +46,7 @@ def record_manifest(
         "adapter_id": adapter_id,
         "context_session_id": context["session_id"],
         "recorded_at": utc_now(),
+        "intent_audit": dict(intent_audit or {}),
     }
     # 隔离断言：清单只能来自本 context 所属会话（G06）。
     assert set(manifest["source_conversation_ids"]) <= conversation_ids, (
@@ -48,6 +54,22 @@ def record_manifest(
     )
     repo.harness.record_manifest(manifest)
     return manifest
+
+
+def record_group_intent_audit(
+    repo, *, turn_id: str, session_id: str, audit: dict[str, Any],
+) -> dict[str, Any]:
+    """把一次群组轮次的意图注入审计写入 context_manifests（step=0 表示装配审计）。"""
+    return record_manifest(
+        repo,
+        turn_id=turn_id,
+        context=build_context_ref(session_id=session_id),
+        step=0,
+        source_message_ids=[],
+        native_session_id="",
+        adapter_id="group_intent_audit",
+        intent_audit=audit,
+    )
 
 
 def bind_sdk_session(repo, *, context: dict[str, Any], adapter_id: str, native_session_id: str) -> dict:

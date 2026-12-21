@@ -72,6 +72,8 @@ async def task_deliveries(task_id: str, service: AppService = Depends(get_servic
 
 @router.get("/tasks/{task_id}/budget")
 async def task_budget(task_id: str, service: AppService = Depends(get_service)) -> dict:
+    if service.get_task(task_id) is None:
+        raise KeyError("任务不存在")
     report = service.task_budget(task_id)
     snapshot = service.task_budget_snapshot(task_id)
     return {**report, "account": snapshot} if snapshot else report

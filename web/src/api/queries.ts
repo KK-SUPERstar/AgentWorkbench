@@ -8,6 +8,7 @@ export const qk = {
   health: ['health'] as const,
   systemInfo: ['system-info'] as const,
   systemStats: ['system-stats'] as const,
+  systemMetrics: ['system-metrics'] as const,
   crash: ['crash'] as const,
   logs: (category: string) => ['logs', category] as const,
   trace: (id: string) => ['trace', id] as const,
@@ -415,6 +416,8 @@ export function useVerifications() {
     queryKey: qk.verifications,
     queryFn: () => api.pendingVerifications().then((r) => r.items),
     staleTime: 5_000,
+    // F-07：待核验计数 10s 轮询，避免只靠事件到达才刷新。
+    refetchInterval: 10_000,
   })
 }
 

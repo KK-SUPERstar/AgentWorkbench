@@ -1,5 +1,88 @@
-import type { Group, GroupMember, GroupMessage, GroupProgress } from '../../api/types'
+import type {
+  Group,
+  GroupMember,
+  GroupMessage,
+  GroupProgress,
+  IntentAsk,
+  IntentSignal,
+  MemberIntent,
+} from '../../api/types'
 import type { Tone } from '../../components/ui/badge'
+
+export interface NormalizedMemberIntent {
+  role: string
+  goal: string
+  scope: string
+  done_criteria: string
+  handoff_rule: string
+  text: string
+}
+
+/** 结构化意图：把 legacy 字符串或 {role, goal, scope, done_criteria, handoff_rule} 归一为字段。 */
+export function normalizeMemberIntent(raw: string | MemberIntent | null | undefined): NormalizedMemberIntent {
+  if (!raw) return { role: '', goal: '', scope: '', done_criteria: '', handoff_rule: '', text: '' }
+  if (typeof raw === 'string') {
+    return { role: '', goal: raw, scope: '', done_criteria: '', handoff_rule: '', text: '' }
+  }
+  return {
+    role: String(raw.role ?? ''),
+    goal: String(raw.goal ?? ''),
+    scope: String(raw.scope ?? ''),
+    done_criteria: String(raw.done_criteria ?? ''),
+    handoff_rule: String(raw.handoff_rule ?? ''),
+    text: String(raw.text ?? ''),
+  }
+}
+
+/** 结构化意图：提交给后端的值——只有 goal 时回退 legacy 字符串，其余提交对象。 */
+export function serializeMemberIntent(intent: NormalizedMemberIntent): string | MemberIntent | null {
+  const hasStructured =
+    Boolean(intent.role.trim()) ||
+    Boolean(intent.scope.trim()) ||
+    Boolean(intent.done_criteria.trim()) ||
+    Boolean(intent.handoff_rule.trim()) ||
+    Boolean(intent.text.trim())
+  if (!intent.goal.trim() && !hasStructured) return null
+  if (!hasStructured) return intent.goal.trim()
+  return {
+    role: intent.role.trim(),
+    goal: intent.goal.trim(),
+    scope: intent.scope.trim(),
+    done_criteria: intent.done_criteria.trim(),
+    handoff_rule: intent.handoff_rule.trim(),
+    text: intent.text.trim(),
+  }
+}
+
+export function validateMemberIntent(intent: NormalizedMemberIntent): 'goal' | 'done_criteria' | null {
+  const hasStructured =
+    Boolean(intent.role.trim()) ||
+    Boolean(intent.scope.trim()) ||
+    Boolean(intent.done_criteria.trim()) ||
+    Boolean(intent.handoff_rule.trim()) ||
+    Boolean(intent.text.trim())
+  // 空意图或只有 goal（回退 legacy 字符串）不强制对象 schema。
+  if (!hasStructured) return null
+  if (!intent.goal.trim()) return 'goal'
+  if (!intent.done_criteria.trim()) return 'done_criteria'
+  return null
+}
+
+export function intentAskOf(message: GroupMessage): IntentAsk | null {
+  const ask = message.metadata?.intent_ask
+  if (!ask || typeof ask !== 'object') return null
+  return ask as IntentAsk
+}
+
+export function openIntentSignals(signals?: IntentSignal[] | null): IntentSignal[] {
+  return (signals ?? []).filter((signal) => !signal.status || signal.status === 'open')
+}
+
+export function intentSignalTone(kind?: string | null): Tone {
+  if (kind === 'blocked') return 'danger'
+  if (kind === 'need_info') return 'warning'
+  return 'info'
+}
 
 export const DEFAULT_GROUP_HANDOFF = 'message' as const
 
@@ -123,7 +206,12 @@ export function canManageMembers(group?: Group | null): boolean {
 }
 
 export function isDivider(message: GroupMessage): boolean {
-  return message.kind === 'round' || message.kind === 'verdict' || message.kind === 'retry'
+  return (
+    message.kind === 'round' ||
+    message.kind === 'verdict' ||
+    message.kind === 'retry' ||
+    message.kind === 'intent'
+  )
 }
 
 export function dividerTone(message: GroupMessage): 'default' | 'success' | 'danger' | 'warning' {
@@ -131,6 +219,10 @@ export function dividerTone(message: GroupMessage): 'default' | 'success' | 'dan
     if (/通过|accepted/i.test(message.content)) return 'success'
     if (/驳回|rejected/i.test(message.content)) return 'danger'
     return 'default'
+  }
+  if (message.kind === 'intent') {
+    if (/blocked/i.test(message.content)) return 'danger'
+    return 'warning'
   }
   if (message.kind === 'retry') return 'warning'
   return 'default'

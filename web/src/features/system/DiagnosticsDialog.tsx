@@ -1,8 +1,11 @@
 import { Activity, Database, Gauge, RefreshCw, ScrollText, Server, Terminal, X } from 'lucide-react'
 import { useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { api } from '../../api/endpoints'
 import type { Json } from '../../api/types'
 import {
+  qk,
   useCrashLogs,
   useLogTail,
   useSystemInfo,
@@ -45,6 +48,12 @@ export function DiagnosticsDialog({
   const backend = useAppStore((state) => state.backend)
   const info = useSystemInfo(open)
   const stats = useSystemStats(open)
+  const runtime = useQuery({
+    queryKey: qk.systemMetrics,
+    queryFn: () => api.systemMetrics(),
+    enabled: open,
+    refetchInterval: open ? 5_000 : false,
+  })
   const crashes = useCrashLogs(open)
   const [category, setCategory] = useState<LogCategory>('process')
   const logs = useLogTail(category, open)
@@ -54,6 +63,11 @@ export function DiagnosticsDialog({
 
   const facts = (info.data ?? {}) as Json
   const counts = (stats.data ?? {}) as Json
+  const rt = runtime.data
+  const queues = rt?.queues
+  const inference = rt?.inference_semaphore
+  const deliveries = rt?.deliveries
+  const watchdog = rt?.watchdog
   const rows = (logs.data ?? []).slice().reverse()
   const traceRows = (trace.data?.items ?? []).slice(0, 100)
 
@@ -112,6 +126,50 @@ export function DiagnosticsDialog({
               icon={<ScrollText size={12} />}
               label={t('diagnostics.sessions')}
               value={`${counts.sessions ?? '—'} sessions · ${counts.tasks ?? '—'} tasks`}
+            />
+            <Fact
+              icon={<Activity size={12} />}
+              label={t('diagnostics.queue')}
+              value={
+                rt?.available
+                  ? `depth ${queues?.queue_depth ?? 0} · busy ${queues?.busy_workers ?? 0}/${
+                      queues?.workers ?? 0
+                    }`
+                  : '—'
+              }
+            />
+            <Fact
+              icon={<Gauge size={12} />}
+              label={t('diagnostics.semaphore')}
+              value={
+                inference
+                  ? `${inference.in_use}/${inference.limit} in use · wait ${inference.waiting} · avg ${
+                      inference.wait_ms?.avg ?? 0
+                    }ms`
+                  : '—'
+              }
+            />
+            <Fact
+              icon={<Database size={12} />}
+              label={t('diagnostics.deliveries')}
+              value={
+                deliveries
+                  ? `backlog ${deliveries.backlog ?? 0} (q${deliveries.queued ?? 0} / c${
+                      deliveries.claimed ?? 0
+                    } / r${deliveries.running ?? 0})`
+                  : '—'
+              }
+            />
+            <Fact
+              icon={<RefreshCw size={12} />}
+              label={t('diagnostics.watchdog')}
+              value={
+                watchdog
+                  ? `compensated ${watchdog.compensated_sessions_total ?? 0} · scans ${
+                      watchdog.scans_total ?? 0
+                    }`
+                  : '—'
+              }
             />
           </section>
 
@@ -240,7 +298,13 @@ export function DiagnosticsDialog({
           <Button
             variant="ghost"
             onClick={() =>
-              void Promise.all([info.refetch(), stats.refetch(), logs.refetch(), crashes.refetch()])
+              void Promise.all([
+                info.refetch(),
+                stats.refetch(),
+                runtime.refetch(),
+                logs.refetch(),
+                crashes.refetch(),
+              ])
             }
           >
             <RefreshCw /> {t('common.refresh')}

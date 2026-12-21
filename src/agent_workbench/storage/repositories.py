@@ -1288,6 +1288,11 @@ class DeliveryRepository:
             (recipient_session_id,),
         ) or 0)
 
+    def status_counts(self) -> dict[str, int]:
+        """按状态统计全部投递（P0-2 投递积压指标：queued/claimed/running）。"""
+        rows = self.db.query("SELECT status, COUNT(*) AS n FROM deliveries GROUP BY status")
+        return {str(row["status"]): int(row["n"]) for row in rows}
+
     def list_pending(self, recipient_session_id: str | None = None) -> list[Delivery]:
         if recipient_session_id:
             rows = self.db.query(
@@ -2685,8 +2690,8 @@ class HarnessRepository:
             INSERT INTO context_manifests(
                 id, turn_id, step, source_message_ids_json,
                 source_conversation_ids_json, native_session_id, adapter_id,
-                context_session_id, recorded_at
-            ) VALUES (?,?,?,?,?,?,?,?,?)
+                context_session_id, recorded_at, intent_audit_json
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 manifest["manifest_id"], manifest["turn_id"], int(manifest["step"]),
@@ -2694,6 +2699,7 @@ class HarnessRepository:
                 _json.dumps(manifest["source_conversation_ids"], ensure_ascii=False),
                 manifest["native_session_id"], manifest.get("adapter_id", "pydantic_ai"),
                 manifest["context_session_id"], manifest["recorded_at"],
+                _json.dumps(manifest.get("intent_audit") or {}, ensure_ascii=False),
             ),
         )
 
@@ -3257,8 +3263,8 @@ class AgentGroupRepository:
             )
         )
 
-    def member_intents(self, group_id: str) -> dict[str, str]:
-        """人工定义的成员分工（26）。"""
+    def member_intents(self, group_id: str) -> dict[str, Any]:
+        """人工定义的成员分工（26；支持 legacy 字符串与结构化意图对象）。"""
         row = self.db.query_one(
             "SELECT member_intents_json FROM agent_groups WHERE id=?", (group_id,)
         )
@@ -3266,13 +3272,86 @@ class AgentGroupRepository:
             return {}
         return _loads(row["member_intents_json"], {}) if "member_intents_json" in row.keys() else {}
 
-    def set_member_intents(self, group_id: str, intents: dict[str, str]) -> None:
+    def set_member_intents(self, group_id: str, intents: dict[str, Any]) -> None:
         self.db.run_transaction(
             lambda conn: conn.execute(
                 "UPDATE agent_groups SET member_intents_json=?, updated_at=? WHERE id=?",
-                (_dumps({str(k): str(v) for k, v in intents.items()}), utc_now(), group_id),
+                (_dumps({str(k): v for k, v in intents.items()}), utc_now(), group_id),
             )
         )
+
+    # ---- 结构化意图信号（Migration 28 / 29） ------------------------------
+    # scope='group'：群组成员（group_id 为群组 id）；scope='collab'：独立 relay
+    # 协作成员（group_id 列复用为协作 id）。两类信号查询严格按 scope 隔离。
+    def add_intent_signal(
+        self,
+        *,
+        group_id: str,
+        session_id: str,
+        turn_id: str | None,
+        kind: str,
+        reason: str = "",
+        details: Any = None,
+        scope: str = "group",
+    ) -> dict[str, Any]:
+        signal_id = new_id("gis")
+        created_at = utc_now()
+        details_payload = details if isinstance(details, dict) else ({"text": str(details)} if details else {})
+        self.db.run_transaction(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO group_intent_signals(
+                    id, group_id, session_id, turn_id, kind, reason,
+                    details_json, status, created_at, scope
+                ) VALUES (?,?,?,?,?,?,?,'open',?,?)
+                """,
+                (
+                    signal_id, group_id, session_id, turn_id, kind, reason or "",
+                    _dumps(details_payload), created_at, scope,
+                ),
+            )
+        )
+        return {
+            "id": signal_id, "group_id": group_id, "scope": scope,
+            "session_id": session_id, "turn_id": turn_id, "kind": kind,
+            "reason": reason or "", "details": details_payload, "status": "open",
+            "created_at": created_at, "resolved_at": None, "resolved_by": None,
+        }
+
+    def list_intent_signals(
+        self,
+        group_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        scope: str = "group",
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM group_intent_signals WHERE scope=? AND group_id=?"
+        params: list[Any] = [scope, group_id]
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return [_intent_signal_row(row) for row in self.db.query(sql, params)]
+
+    def open_intent_signal(self, group_id: str, *, scope: str = "group") -> dict[str, Any] | None:
+        rows = self.list_intent_signals(group_id, status="open", limit=1, scope=scope)
+        return rows[0] if rows else None
+
+    def resolve_intent_signals(
+        self, group_id: str, *, resolved_by: str = "user", scope: str = "group",
+    ) -> int:
+        now = utc_now()
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE group_intent_signals SET status='resolved', resolved_at=?, resolved_by=?
+                WHERE scope=? AND group_id=? AND status='open'
+                """,
+                (now, resolved_by, scope, group_id),
+            )
+            return int(cursor.rowcount or 0)
 
     def delete(self, group_id: str) -> None:
         with self.db.transaction() as conn:
@@ -3453,6 +3532,18 @@ class AgentGroupRepository:
             "UPDATE group_interjections SET status='handled', handled_at=? WHERE id=?",
             (utc_now(), interjection_id),
         )
+
+
+def _intent_signal_row(row) -> dict[str, Any]:
+    return {
+        "id": row["id"], "group_id": row["group_id"],
+        "scope": row["scope"] if "scope" in row.keys() else "group",
+        "session_id": row["session_id"],
+        "turn_id": row["turn_id"], "kind": row["kind"], "reason": row["reason"] or "",
+        "details": _loads(row["details_json"], {}), "status": row["status"],
+        "created_at": row["created_at"], "resolved_at": row["resolved_at"],
+        "resolved_by": row["resolved_by"],
+    }
 
 
 def _agent_group(row):

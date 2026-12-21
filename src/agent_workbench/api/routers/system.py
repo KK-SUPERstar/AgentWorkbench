@@ -26,8 +26,8 @@ async def info(state: RuntimeState = Depends(get_state)) -> dict:
 
 
 @router.post("/heartbeat")
-async def heartbeat(state: RuntimeState = Depends(get_state)) -> dict:
-    get_log(None).write("process", "heartbeat", pid=os.getpid(), uptime_ms=state.uptime_ms())
+async def heartbeat(state: RuntimeState = Depends(get_state), log=Depends(get_log)) -> dict:
+    log.write("process", "heartbeat", pid=os.getpid(), uptime_ms=state.uptime_ms())
     return {"ok": True, "backend_pid": os.getpid(), "uptime_ms": state.uptime_ms()}
 
 
@@ -76,6 +76,17 @@ async def stats(state: RuntimeState = Depends(get_state)) -> dict:
         "ws_backlog": state.hub.backlog,
         "ws_dropped": state.hub.dropped,
     }
+
+
+@router.get("/metrics")
+async def metrics(state: RuntimeState = Depends(get_state)) -> dict:
+    """P0-2：运行时关键指标（队列深度 / semaphore 等待 / 投递积压 / watchdog）。"""
+    runtime = getattr(state.service, "runtime", None)
+    if runtime is not None and hasattr(runtime, "metrics_snapshot"):
+        return runtime.metrics_snapshot()
+    from agent_workbench.tools.registry import tool_metrics_snapshot
+
+    return {"available": False, "tool_metrics": tool_metrics_snapshot()}
 
 
 @router.get("/fs/roots")

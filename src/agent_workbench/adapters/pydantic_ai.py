@@ -27,6 +27,7 @@ from agent_workbench.providers.retry import (
 
 from agent_workbench.runtime.agent_builder import build_agent
 from agent_workbench.tools.context import SessionDeps
+from agent_workbench.tools.truncation import cap_tool_output
 
 # 缺陷 10 修复：后端模型服务入口真实请求计数（手动操作零 Token 验收依据）。
 _model_request_count = 0
@@ -272,6 +273,9 @@ class PydanticAIAdapter(AgentAdapter):
                     self._emitted_output = True
                     part = event.part
                     content = event.content if event.content is not None else part.content
+                    # P0-1 兜底：Harness 内置文件工具 / 未来绕过 registry 的工具也
+                    # 不会把超大结果直接灌进事件流与模型上下文。
+                    content = cap_tool_output(content)
                     self._emit(
                         "tool_result",
                         call_id=part.tool_call_id,

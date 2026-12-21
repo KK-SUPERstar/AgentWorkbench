@@ -13,6 +13,7 @@ from agent_workbench.api.logging_setup import LogHub, span_var, trace_scope, tra
 from agent_workbench.api.routers import accounts, agents, canvas, collab, conversations, groups, memory, models, sessions, settings, supervisors, system, tasks, ws
 from agent_workbench.api.security import make_http_dependency
 from agent_workbench.api.state import RuntimeState
+from agent_workbench.codegraph.contracts import ProviderUnavailable
 
 TRACE_HEADER = "x-trace-id"
 
@@ -101,6 +102,12 @@ def create_app(state: RuntimeState, web_dist: str | None = None) -> FastAPI:
     @app.exception_handler(PermissionError)
     async def permission_error_handler(_request: Request, exc: PermissionError) -> JSONResponse:
         return _error(403, "forbidden", exc)
+
+    @app.exception_handler(ProviderUnavailable)
+    async def provider_unavailable_handler(_request: Request, exc: ProviderUnavailable) -> JSONResponse:
+        # 外部提供方（如 CGC）未安装/不可用是"依赖缺失"，必须 503，
+        # 否则前端无法区分"环境没装"与"后端 bug"。
+        return _error(503, "provider_unavailable", exc)
 
     guard = [Depends(make_http_dependency(state.token))]
     for module in (system, models, agents, accounts, sessions, collab, groups, tasks, supervisors, memory, settings, conversations, canvas):

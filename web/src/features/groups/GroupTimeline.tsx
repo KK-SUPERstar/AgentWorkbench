@@ -8,7 +8,7 @@ import { Button } from '../../components/ui/button'
 import { EmptyState } from '../../components/ui/empty-state'
 import { LoadingBlock } from '../../components/ui/spinner'
 import { MarkdownMessage } from '../workbench/MarkdownMessage'
-import { dividerTone, isDivider, messageAuthor } from './group-utils'
+import { dividerTone, intentAskOf, isDivider, messageAuthor } from './group-utils'
 
 export interface GroupLiveSpeaker {
   memberId: string
@@ -226,6 +226,7 @@ function MessageBubble({ message, members }: { message: GroupMessage; members: G
   const isUser = message.role === 'user'
   const author = messageAuthor(message, members, t('group.timeline.you'))
   const time = message.created_at ? formatTime(message.created_at, true) : ''
+  const ask = intentAskOf(message)
 
   return (
     <div className={cn('flex', isUser ? 'justify-end' : 'justify-start')}>
@@ -251,6 +252,33 @@ function MessageBubble({ message, members }: { message: GroupMessage; members: G
           ) : null}
           <span className="ml-auto shrink-0 text-[10px] tabular-nums text-fg-subtle">{time}</span>
         </div>
+        {ask && (ask.ask || ask.expected_action || ask.done_criteria || ask.intent_ref) ? (
+          <div
+            data-intent-ask="true"
+            className="mb-2 rounded-md border border-[var(--accent-border)] bg-surface-2/70 px-2.5 py-1.5 text-[10px] leading-relaxed text-fg-muted"
+          >
+            <div className="mb-0.5 flex flex-wrap items-center gap-1.5 font-medium text-fg-subtle">
+              <span>{t('group.intent.ask.title')}</span>
+              {ask.round_no ? <span>R{ask.round_no}</span> : null}
+              {ask.intent_ref ? <span className="font-mono">{ask.intent_ref}</span> : null}
+            </div>
+            {ask.ask ? (
+              <p>
+                {t('group.intent.ask.task')}：{ask.ask}
+              </p>
+            ) : null}
+            {ask.expected_action ? (
+              <p>
+                {t('group.intent.ask.expected')}：{ask.expected_action}
+              </p>
+            ) : null}
+            {ask.done_criteria ? (
+              <p>
+                {t('group.intent.ask.done')}：{ask.done_criteria}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         {message.content.trim() ? <MarkdownMessage text={message.content} /> : null}
       </article>
     </div>

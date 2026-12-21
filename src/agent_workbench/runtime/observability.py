@@ -1,0 +1,211 @@
+"""Runtime 可观测性与空闲扫描（P0-2）。
+
+从 ``RuntimeManager`` 拆出的独立 Mixin：唤醒安全网（``scan_pending`` /
+watchdog 循环）与运行时关键指标快照。拆分同时让 manager.py 保持在
+``check_boundaries.py --strict-size`` 的 R2 目标行数以内。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import time
+from typing import Any
+
+from agent_workbench.config import DEFAULT_IDLE_SCAN_INTERVAL, DEFAULT_PAUSE_TIMEOUT_SECONDS
+from agent_workbench.domain.entities import utc_now
+from agent_workbench.runtime.metrics import (
+    InstrumentedSemaphore,
+    RuntimeMetrics,
+    semaphore_summary,
+)
+from agent_workbench.utils.redact import redact
+
+
+class ObservabilityMixin:
+    """由 ``RuntimeManager`` 继承；依赖实例上的 repo / bus / workers 等属性。"""
+
+    def _init_observability(self, max_concurrent_inference: int) -> None:
+        self.metrics = RuntimeMetrics()
+        self.semaphore = InstrumentedSemaphore(
+            max(1, max_concurrent_inference), self.metrics, "inference",
+        )
+        self.idle_scan_interval = DEFAULT_IDLE_SCAN_INTERVAL
+        self.pause_timeout_s = DEFAULT_PAUSE_TIMEOUT_SECONDS
+        self._pause_timeout_notified: set[str] = set()
+        self._watchdog_task: asyncio.Task | None = None
+
+    def scan_pause_timeouts(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """D-2 最小闭环：暂停（blocked/need_info 或人工）/ 预算暂停超时提醒。
+
+        默认行为是**等待人工处理**（不自动降级、不自动重分配、不静默重放）；
+        当配置了 ``pause_timeout_s > 0`` 且 open 意图信号已等待超过阈值时，
+        只在超时后发一次提醒事件（``pause_timeout``），不自动 resume。
+        """
+        timeout = float(getattr(self, "pause_timeout_s", 0) or 0)
+        if timeout <= 0:
+            return []
+        epoch = time.time() if now is None else float(now)
+        notified: list[dict[str, Any]] = []
+        for group in self.repo.groups.list(status="paused"):
+            signal = self.repo.groups.open_intent_signal(group.id, scope="group")
+            waited = self._signal_age_seconds(signal, epoch) if signal else None
+            key = f"group:{group.id}"
+            if signal is not None and waited is not None and waited >= timeout:
+                if key in self._pause_timeout_notified:
+                    continue
+                self._pause_timeout_notified.add(key)
+                payload = {
+                    "scope": "group", "group_id": group.id,
+                    "signal_id": signal["id"], "signal_kind": signal["kind"],
+                    "waited_s": round(waited, 1), "timeout_s": timeout,
+                }
+                self.event_bus.emit("group", None, status="pause_timeout", **payload)
+                notified.append(payload)
+            elif signal is None:
+                self._pause_timeout_notified.discard(key)
+        for collab in self.repo.collaborations.list(statuses=["paused"]):
+            signal = self.repo.groups.open_intent_signal(collab.id, scope="collab")
+            waited = self._signal_age_seconds(signal, epoch) if signal else None
+            key = f"collab:{collab.id}"
+            if signal is not None and waited is not None and waited >= timeout:
+                if key in self._pause_timeout_notified:
+                    continue
+                self._pause_timeout_notified.add(key)
+                payload = {
+                    "scope": "collab", "collaboration_id": collab.id,
+                    "signal_id": signal["id"], "signal_kind": signal["kind"],
+                    "waited_s": round(waited, 1), "timeout_s": timeout,
+                }
+                self.event_bus.emit("collaboration", None, status="pause_timeout", **payload)
+                notified.append(payload)
+            elif signal is None:
+                self._pause_timeout_notified.discard(key)
+        if notified:
+            self.metrics.inc("pause_timeout.notified_total", len(notified))
+        return notified
+
+    @staticmethod
+    def _signal_age_seconds(signal: dict[str, Any], now_epoch: float) -> float | None:
+        raw = str(signal.get("created_at") or "").strip()
+        if not raw:
+            return None
+        try:
+            stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, now_epoch - stamp.timestamp())
+
+    async def scan_pending(self) -> list[str]:
+        """Wake sessions with durable pending deliveries.
+
+        This is a safety net for lost asyncio wake-ups. SQLite remains the
+        source of truth; the scan itself never calls a model.
+        """
+        woken: list[str] = []
+        for session in self.repo.sessions.list(include_archived=True):
+            if session.archived or session.id in self.deleting_sessions:
+                continue
+            pending = self.repo.deliveries.pending_count(session.id)
+            inbox_pending = self.repo.inbox.pending_count(session.id)
+            collabs = self.repo.collaborations.active_for_session_all(session.id)
+            if pending or inbox_pending or collabs:
+                self.ensure_worker(session.id)
+            if pending:
+                await self.bus.notify_pending(session.id)
+                woken.append(session.id)
+            elif inbox_pending:
+                woken.append(session.id)
+        # 重启或丢失 asyncio wake 后重置唤醒订阅。
+        self.subscriptions.scan_pending()
+        return woken
+
+    async def _watchdog_loop(self) -> None:
+        while self._started:
+            try:
+                await asyncio.sleep(self.idle_scan_interval)
+            except asyncio.CancelledError:
+                return
+            if not self._started:
+                return
+            try:
+                woken = await self.scan_pending()
+                paused_notified = self.scan_pause_timeouts()
+                self.metrics.inc("watchdog.scans_total")
+                self.metrics.inc("watchdog.compensated_sessions_total", len(woken))
+                self.metrics.set_gauge("watchdog.last_woken_sessions", len(woken))
+                self.metrics.set_meta("watchdog.last_run_at", utc_now())
+                self.event_bus.emit(
+                    "runtime", None, status="idle_scan",
+                    interval_s=self.idle_scan_interval, woken_sessions=woken,
+                    pause_timeouts=len(paused_notified),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.event_bus.emit("error", None, message=f"空闲扫描失败：{redact(str(exc))}")
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        """P0-2：运行时关键指标快照（只读，不触发执行）。
+
+        覆盖文档要求的四类：队列深度、semaphore 等待、投递积压、watchdog
+        补偿次数；另附工具并发/输出截断与静态注入预算计数。
+        """
+        from agent_workbench.tools.registry import tool_metrics_snapshot
+
+        workers = self.workers
+        pending_by_session = {
+            session_id: worker.pending_count
+            for session_id, worker in workers.items()
+            if worker.pending_count > 0
+        }
+        busy_workers = sum(1 for worker in workers.values() if worker.current_turn_id)
+        counts = self.repo.deliveries.status_counts()
+        queued = int(counts.get("queued", 0))
+        claimed = int(counts.get("claimed", 0))
+        running = int(counts.get("running", 0))
+        gauges = self.metrics.gauges
+        counters = self.metrics.counters
+        meta = self.metrics.snapshot()["meta"]
+        tools = tool_metrics_snapshot()
+        return {
+            "available": True,
+            "generated_at": utc_now(),
+            "uptime_ms": self.metrics.snapshot()["uptime_ms"],
+            "queues": {
+                "workers": len(workers),
+                "busy_workers": busy_workers,
+                "queue_depth": sum(pending_by_session.values()),
+                "max_worker_queue": max(pending_by_session.values(), default=0),
+                "pending_by_session": pending_by_session,
+            },
+            "inference_semaphore": semaphore_summary(self.metrics, "inference"),
+            "tool_semaphore": tools.get("semaphore", {}),
+            "tool_output": tools.get("output", {}),
+            "deliveries": {
+                "backlog": queued + claimed + running,
+                "queued": queued,
+                "claimed": claimed,
+                "running": running,
+                "uncertain": int(counts.get("uncertain", 0)),
+                "failed": int(counts.get("failed", 0)),
+                "completed": int(counts.get("completed", 0)),
+            },
+            "watchdog": {
+                "interval_s": self.idle_scan_interval,
+                "scans_total": int(counters.get("watchdog.scans_total", 0)),
+                "compensated_sessions_total": int(
+                    counters.get("watchdog.compensated_sessions_total", 0)
+                ),
+                "last_woken_sessions": int(gauges.get("watchdog.last_woken_sessions", 0)),
+                "last_run_at": meta.get("watchdog.last_run_at"),
+                "pause_timeout_s": float(getattr(self, "pause_timeout_s", 0) or 0),
+                "pause_timeout_notified_total": int(
+                    counters.get("pause_timeout.notified_total", 0)
+                ),
+            },
+            "context_budget": {
+                "truncated_total": int(counters.get("context_budget.truncated_total", 0)),
+                "last_audit": meta.get("context_budget.last_audit"),
+            },
+        }

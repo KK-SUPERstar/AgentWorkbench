@@ -19,9 +19,9 @@ class ModelPayload(BaseModel):
     provider: str = "openai-compatible"
     base_url: str = ""
     model_id: str = ""
-    context_limit: int = 128_000
-    max_output: int = 8_192
-    timeout_s: float = 180.0
+    context_limit: int = Field(default=128_000, ge=1_000, le=10_000_000)
+    max_output: int = Field(default=8_192, ge=1, le=1_000_000)
+    timeout_s: float = Field(default=180.0, gt=0, le=3_600)
     params: dict[str, Any] = Field(default_factory=dict)
     capabilities: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
@@ -168,9 +168,35 @@ class GroupMemberPolicyPayload(BaseModel):
     expires_at: str | None = None
 
 
+class StructuredMemberIntent(BaseModel):
+    """结构化成员意图（Structured Intent，Migration 28 语义层）。
+
+    对象形态收紧：``goal`` 与 ``done_criteria`` 必填（去空白后非空），
+    否则建组/更新成员意图 422；legacy 纯字符串仍兼容（审计只告警不阻断）。
+    """
+    role: str = Field(default="", max_length=2000)
+    goal: str = Field(..., max_length=2000)
+    scope: str = Field(default="", max_length=2000)
+    done_criteria: str = Field(..., max_length=2000)
+    handoff_rule: str = Field(default="", max_length=2000)
+    text: str = Field(default="", max_length=4000)
+
+    @model_validator(mode="after")
+    def _require_goal_and_done_criteria(self):
+        if not self.goal.strip():
+            raise ValueError("结构化意图对象必须填写 goal（成员目标）")
+        if not self.done_criteria.strip():
+            raise ValueError("结构化意图对象必须填写 done_criteria（完成判据）")
+        return self
+
+
 class GroupMemberIntentsPayload(BaseModel):
-    """群组人工定义的成员分工（session_id -> 职责/交付物）。"""
-    intents: dict[str, str] = Field(default_factory=dict)
+    """群组人工定义的成员分工（session_id -> 职责/交付物）。
+
+    值兼容 legacy 纯字符串与结构化对象（role / goal / scope / done_criteria /
+    handoff_rule）；纯字符串原样保存，结构化对象归一化后保存。
+    """
+    intents: dict[str, str | StructuredMemberIntent] = Field(default_factory=dict)
 
 
 class GroupRoutePayload(BaseModel):

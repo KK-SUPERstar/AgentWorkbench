@@ -19,6 +19,7 @@ from agent_workbench.api.schemas import (
     GroupReorderPayload,
     GroupUpdatePayload,
     GroupWorkspacePayload,
+    StructuredMemberIntent,
 )
 from agent_workbench.application.service import AppService
 
@@ -147,8 +148,16 @@ async def set_member_intents(
     service: AppService = Depends(get_service),
     log=Depends(get_log),
 ) -> dict:
-    """26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）。"""
-    result = service.set_member_intents(group_id, payload.intents)
+    """26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）。
+
+    结构化意图：值可以是 legacy 字符串或 {role, goal, scope, done_criteria,
+    handoff_rule} 对象；返回归一化后的 member_intents。
+    """
+    intents = {
+        sid: (value.model_dump() if isinstance(value, StructuredMemberIntent) else value)
+        for sid, value in payload.intents.items()
+    }
+    result = service.set_member_intents(group_id, intents)
     log.write("agent", "group_member_intents_updated", group_id=group_id, count=len(result))
     return {"group_id": group_id, "member_intents": result}
 

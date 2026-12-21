@@ -14,7 +14,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '../../components/ui/dialog'
-import { Field, Input, Textarea } from '../../components/ui/input'
+import { Field, Textarea } from '../../components/ui/input'
 import {
   Select,
   SelectContent,
@@ -23,6 +23,12 @@ import {
   SelectValue,
 } from '../../components/ui/select'
 import { sessionModelName } from './topology-utils'
+import {
+  BudgetFields,
+  EMPTY_BUDGET_FIELDS,
+  budgetPayload,
+  type BudgetFieldValues,
+} from './BudgetFields'
 
 const MAX_DELIVERIES = [5, 10, 20, 50, 100]
 
@@ -71,10 +77,7 @@ function Builder({
   const [direction, setDirection] = useState<'one_way' | 'two_way'>('one_way')
   const [maxDeliveries, setMaxDeliveries] = useState(20)
   const [objective, setObjective] = useState('')
-  const [budgetTokens, setBudgetTokens] = useState('')
-  const [budgetModelCalls, setBudgetModelCalls] = useState('')
-  const [budgetToolCalls, setBudgetToolCalls] = useState('')
-  const [budgetWall, setBudgetWall] = useState('')
+  const [budgetValues, setBudgetValues] = useState<BudgetFieldValues>(EMPTY_BUDGET_FIELDS)
   const [edges, setEdges] = useState<Array<[string, string]>>(() =>
     seed[0] && seed[1] && seed[0] !== seed[1] ? [[seed[0], seed[1]]] : [],
   )
@@ -141,16 +144,7 @@ function Builder({
     setBusy(true)
     setError(null)
     try {
-      const budget: Record<string, number> = {}
-      for (const [key, value] of [
-        ['max_tokens', budgetTokens],
-        ['max_model_calls', budgetModelCalls],
-        ['max_tool_calls', budgetToolCalls],
-        ['max_wall_seconds', budgetWall],
-      ] as const) {
-        const parsed = Number(value.trim())
-        if (value.trim() && Number.isFinite(parsed) && parsed > 0) budget[key] = parsed
-      }
+      const budget = budgetPayload(budgetValues)
       const collab = await api.startCollaboration({
         member_session_ids: memberIds,
         initiator_session_id: initiator,
@@ -289,42 +283,9 @@ function Builder({
                 ))}
               </SelectContent>
             </Select>
-            <Field label={t('topology.dialog.budgetTokens')}>
-              <Input
-                inputMode="decimal"
-                placeholder="—"
-                value={budgetTokens}
-                onChange={(event) => setBudgetTokens(event.target.value)}
-              />
-            </Field>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Field label={t('topology.dialog.budgetModelCalls')}>
-              <Input
-                inputMode="decimal"
-                placeholder="—"
-                value={budgetModelCalls}
-                onChange={(event) => setBudgetModelCalls(event.target.value)}
-              />
-            </Field>
-            <Field label={t('topology.dialog.budgetToolCalls')}>
-              <Input
-                inputMode="decimal"
-                placeholder="—"
-                value={budgetToolCalls}
-                onChange={(event) => setBudgetToolCalls(event.target.value)}
-              />
-            </Field>
-            <Field label={t('topology.dialog.budgetWall')}>
-              <Input
-                inputMode="decimal"
-                placeholder="—"
-                value={budgetWall}
-                onChange={(event) => setBudgetWall(event.target.value)}
-              />
-            </Field>
-          </div>
+          <BudgetFields values={budgetValues} onChange={setBudgetValues} />
 
           <Field label={t('topology.dialog.objective')} hint={t('topology.dialog.objectiveHint')}>
             <Textarea rows={3} value={objective} onChange={(event) => setObjective(event.target.value)} />

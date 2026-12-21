@@ -199,8 +199,14 @@ def test_critical_event_is_journaled_before_dispatch():
 
 
 def test_duplicate_kind_registration_is_impossible():
+    from agent_workbench.events.catalog import _SPECS
+
     kinds = [spec.kind for spec in CATALOG.values()]
     assert len(kinds) == len(set(kinds))
+    # F-12：登记源本身不得有重复项（重复会让 catalog 长度与 _SPECS 不一致）。
+    assert len(_SPECS) == len(CATALOG)
+    spec_kinds = [spec.kind for spec in _SPECS]
+    assert len(spec_kinds) == len(set(spec_kinds))
 
 
 @pytest.mark.parametrize("kind", ["session_status", "turn_started", "delivery", "workspace_required"])

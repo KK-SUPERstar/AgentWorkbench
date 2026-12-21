@@ -22,6 +22,13 @@ async def create_supervisor(payload: SupervisorPayload, service: AppService = De
     values = dict(payload.values or {})
     if payload.model:
         values.setdefault("model_config_id", payload.model.get("id") or payload.model.get("model_config_id"))
+    missing = [
+        key for key in ("name", "model_config_id", "target_session_ids")
+        if not values.get(key)
+    ]
+    if missing:
+        # 缺必填字段属于请求错误，必须 400，不能把 TypeError 漏成 500。
+        raise ValueError(f"缺少必填字段：{', '.join(missing)}")
     supervisor = service.create_supervisor(**values)
     log.write("audit", "supervisor_created", supervisor_id=(supervisor or {}).get("id") if isinstance(supervisor, dict) else None)
     return to_jsonable(supervisor)

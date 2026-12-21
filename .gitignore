@@ -65,3 +65,15 @@ artifacts/migration/**/*.bmp
 # 本地临时目录与文件（工具/测试 scratch，不入库）
 .tmp-*/
 .tmp-*
+
+# QA local runtime + raw caches (source lives in qa/harness, qa/hypothesis, qa/schemathesis, qa/fake_llm)
+qa/.run/
+qa/.hypothesis/
+qa/.schemathesis/
+qa/reports/schemathesis/
+!qa/reports/schemathesis/.gitkeep
+
+# Large canvas acceptance raw captures (regenerated locally; summaries live under artifacts/acceptance/canvas-v2/p0x)
+artifacts/acceptance/canvas-v2/r3-fullrepo/
+artifacts/acceptance/canvas-v2/t2/
+artifacts/acceptance/canvas/

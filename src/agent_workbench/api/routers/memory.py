@@ -57,7 +57,7 @@ async def list_entries(
     kind: str | None = Query(default=None),
     include_deleted: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     service: AppService = Depends(get_service),
 ) -> dict:
     rows = service.list_memory_entries(
@@ -69,8 +69,9 @@ async def list_entries(
 @router.get("/entries/{entry_id}")
 async def read_entry(entry_id: str, service: AppService = Depends(get_service), log=Depends(get_log)) -> dict:
     entry = service.read_memory_entry(entry_id)
-    if entry is not None:
-        log.write("audit", "memory_entry_read", space_id=entry.get("space_id"), entry_id=entry_id)
+    if entry is None:
+        raise KeyError("记忆条目不存在")
+    log.write("audit", "memory_entry_read", space_id=entry.get("space_id"), entry_id=entry_id)
     return to_jsonable(entry)
 
 
@@ -163,7 +164,7 @@ async def audit_log(
     space_id: str | None = Query(default=None),
     action: str | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     service: AppService = Depends(get_service),
 ) -> dict:
     rows = service.list_memory_access_log(

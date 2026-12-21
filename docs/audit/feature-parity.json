@@ -779,6 +779,12 @@
   },
   {
    "method": "GET",
+   "path": "/system/metrics",
+   "kind": "status",
+   "ui": "web/src/features/system/DiagnosticsDialog.tsx"
+  },
+  {
+   "method": "GET",
    "path": "/system/stats",
    "kind": "status",
    "ui": "frontend/lib/ui/dialogs/system_diagnostics_dialog.dart"

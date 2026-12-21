@@ -8,6 +8,11 @@ from agent_workbench.domain.enums import (
     CollaborationMode,
     CollaborationStatus,
 )
+from agent_workbench.runtime.intent import (
+    INTENT_PAUSING_SIGNALS,
+    INTENT_SIGNAL_KINDS,
+    SIGNAL_LABELS,
+)
 from agent_workbench.utils.ids import new_id
 
 
@@ -140,6 +145,8 @@ class CollaborationOpsMixin:
         self.signals.set_status(collaboration_id, CollaborationStatus.RUNNING.value)
         if collab.task_id:
             self.repo.tasks.set_status(collab.task_id, "running")
+        # 结构化意图（D-2）：人工 resume 视为已处理 open 的 blocked/need_info 信号。
+        self._resolve_collaboration_intent_signals(collaboration_id, by="user")
         for session_id in self.repo.collaborations.members(collaboration_id):
             if self.repo.deliveries.pending_count(session_id):
                 await self.bus.notify_pending(session_id)
@@ -154,6 +161,7 @@ class CollaborationOpsMixin:
             self.repo.tasks.set_status(collab.task_id, "cancelled", finished=True)
         self.repo.deliveries.cancel_for_collaboration(collaboration_id, reason)
         self.signals.close(collaboration_id)
+        self._resolve_collaboration_intent_signals(collaboration_id, by="system")
         for session_id in self.repo.collaborations.members(collaboration_id):
             worker = self.workers.get(session_id)
             if worker and worker.current_turn_id:
@@ -175,9 +183,78 @@ class CollaborationOpsMixin:
             self.repo.tasks.set_status(collab.task_id, "completed", finished=True)
         self.repo.deliveries.cancel_for_collaboration(collaboration_id, reason or "模型结束协作")
         self.signals.close(collaboration_id)
+        self._resolve_collaboration_intent_signals(collaboration_id, by="system")
         for session_id in self.repo.collaborations.members(collaboration_id):
             self.event_bus.emit("collaboration", session_id, status="ended", collaboration_id=collaboration_id, reason=reason)
         return {"status": "ok", "collaboration_id": collaboration_id, "state": "ended"}
+
+    # ---- 结构化意图信号（D-2：独立 relay 协作） ---------------------------
+    def list_collaboration_intent_signals(
+        self, collaboration_id: str, *, status: str | None = None, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        return self.repo.groups.list_intent_signals(
+            collaboration_id, status=status, limit=limit, scope="collab",
+        )
+
+    def record_collaboration_intent_signal(
+        self,
+        collaboration_id: str,
+        session_id: str,
+        turn_id: str | None,
+        kind: str,
+        reason: str = "",
+        details: Any = None,
+    ) -> dict[str, Any]:
+        """独立 relay 协作成员的显式意图上报（语义与群组一致）。
+
+        - blocked / need_info：落库信号 + 暂停协作（暂停后不再自动投递下一棒），
+          默认等人工 resume；resume 时统一 resolve 并恢复 pending 投递。
+        - handoff：仅声明交接、记录信号与事件，不暂停。
+        """
+        if kind not in INTENT_SIGNAL_KINDS:
+            return {"status": "error", "error": f"未知意图状态：{kind}"}
+        collab = self.repo.collaborations.get(collaboration_id)
+        if collab is None:
+            return {"status": "error", "error": "协作不存在"}
+        if collab.status != CollaborationStatus.RUNNING.value:
+            return {"status": "denied", "error": f"协作状态为 {collab.status}，不能上报意图状态"}
+        if session_id not in set(self.repo.collaborations.members(collaboration_id)):
+            return {"status": "denied", "error": "当前会话不是该协作成员"}
+        clean_reason = (reason or "").strip()[:1000]
+        signal = self.repo.groups.add_intent_signal(
+            group_id=collaboration_id, session_id=session_id, turn_id=turn_id,
+            kind=kind, reason=clean_reason, details=details, scope="collab",
+        )
+        label = SIGNAL_LABELS.get(kind, kind)
+        paused = False
+        if kind in INTENT_PAUSING_SIGNALS and collab.status == CollaborationStatus.RUNNING.value:
+            self.pause_collaboration(collaboration_id)
+            paused = True
+        self.event_bus.emit(
+            "collaboration", None, status=f"intent_{kind}", collaboration_id=collaboration_id,
+            member_session_id=session_id, signal_id=signal["id"], signal_kind=kind,
+            reason=clean_reason, turn_id=turn_id, paused=paused,
+        )
+        return {
+            "status": "ok", "signal_id": signal["id"], "kind": kind,
+            "paused": paused, "label": label, "scope": "collab",
+        }
+
+    def _resolve_collaboration_intent_signals(
+        self, collaboration_id: str, *, by: str = "user",
+    ) -> int:
+        try:
+            resolved = self.repo.groups.resolve_intent_signals(
+                collaboration_id, resolved_by=by, scope="collab",
+            )
+        except Exception:  # noqa: BLE001
+            return 0
+        if resolved:
+            self.event_bus.emit(
+                "collaboration", None, status="intent_signals_resolved",
+                collaboration_id=collaboration_id, count=resolved, resolved_by=by,
+            )
+        return resolved
 
     async def send_from_collaboration(
         self,

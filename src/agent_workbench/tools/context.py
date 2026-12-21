@@ -40,7 +40,15 @@ class SessionDeps:
     group_verdict: Callable[[bool, str], Awaitable[dict[str, Any]]] | None = None
     group_is_last_speaker: bool = False
     # 人工定义的成员分工（26）：本成员在群组内的职责/交付物，非空时注入系统提示。
+    # 结构化意图（Migration 28）：可带 role/goal/scope/done_criteria/handoff_rule。
     member_intent: str = ""
+    # 结构化意图：群组总目标（Task.goal / group.objective），注入在成员意图之前。
+    group_objective: str = ""
+    # 结构化意图：成员显式上报意图状态 blocked / need_info / handoff 的回调。
+    # 群组 relay（handoff != message）与独立 relay 协作都会注入该回调。
+    group_intent_signal: Callable[[str, str, Any], Awaitable[dict[str, Any]]] | None = None
+    # 独立 relay 协作（非群组载体）的协作 id；用于注入 <collaboration-intent> 并开放 report_intent。
+    relay_collaboration_id: str | None = None
     # 群组范围内人工定义的工具执行能力（26）：可放大会话权限（临时、仅群组内），
     # allow/deny 复用 tool_policy 白名单语义。
     group_tool_policy: dict[str, Any] | None = None

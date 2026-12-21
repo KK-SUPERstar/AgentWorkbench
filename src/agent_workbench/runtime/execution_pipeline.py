@@ -23,14 +23,19 @@ from agent_workbench.adapters.registry import create_adapter
 from agent_workbench.config import (
     DEFAULT_COMMAND_TIMEOUT,
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    DEFAULT_MAX_TOOL_RESULT_STORE_CHARS,
     attachments_dir,
 )
 from agent_workbench.domain.entities import Session, Turn
 from agent_workbench.domain.enums import MessageKind, MessageRole, SessionStatus
+from agent_workbench.runtime.context_budget import trim_injected_context
+from agent_workbench.runtime.context_engine import record_group_intent_audit
 from agent_workbench.runtime.guard import ExecutionGuard, GuardConfig
+from agent_workbench.runtime.intent import audit_injection, render_member_intent
 from agent_workbench.runtime.turn_errors import GuardBlockedError
 from agent_workbench.runtime.turn_lifecycle import TurnLifecycle
 from agent_workbench.tools.context import ActiveCollaboration, SessionDeps
+from agent_workbench.tools.truncation import cap_tool_output
 from agent_workbench.utils.ids import new_id
 from agent_workbench.utils.redact import redact
 
@@ -238,6 +243,19 @@ class ExecutionPipeline:
                 memory_context = await self.memory.context(session_id=session.id, task_id=turn.task_id)
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit("error", self.session_id, message=f"记忆注入失败：{redact(str(exc))}")
+        # P0-3：历史消息由官方 TieredCompaction 按 context_limit 压缩；这里补上
+        # 「每轮重新注入、不经过 compaction」的静态记忆块按窗口预算裁剪。
+        if memory_context:
+            budget_result = trim_injected_context(
+                str(memory_context),
+                context_limit=int(getattr(model_config, "context_limit", 128_000) or 128_000),
+            )
+            memory_context = budget_result.text
+            if budget_result.truncated:
+                metrics = getattr(self.manager, "metrics", None)
+                if metrics is not None:
+                    metrics.inc("context_budget.truncated_total")
+                    metrics.set_meta("context_budget.last_audit", budget_result.audit())
         # G2：只有任务接力注入验收回调。会话式接力是持续群聊，不存在末位
         # 验收者；否则普通聊天会被强制改写成工程审查并在每轮提交 verdict。
         # 群组载体是 relay 协作，build_collaboration 会故意返回 None（避免暴露
@@ -250,11 +268,51 @@ class ExecutionPipeline:
 
             group_verdict = _report
         # 26：群组范围内人工定义的工具执行能力（可放大、仅群组内生效）与成员分工。
+        # 结构化意图：member_intent 支持 legacy 字符串与结构化对象（role/goal/
+        # scope/done_criteria/handoff_rule），统一渲染为带标签的分层注入文本。
         group_tool_policy = None
         member_intent = ""
+        member_intent_raw: Any = None
+        group_objective = ""
+        group_intent_signal = None
+        relay_collaboration_id = None
         if group is not None:
             group_tool_policy = self.repo.groups.get_member_policy(group.id, session.id)
-            member_intent = (self.repo.groups.member_intents(group.id).get(session.id) or "")
+            member_intent_raw = self.repo.groups.member_intents(group.id).get(session.id)
+            member_intent = render_member_intent(member_intent_raw)
+            group_objective = group.objective or ""
+            if group.handoff != "message":
+                async def _signal(kind: str, reason: str = "", details: Any = None) -> dict[str, Any]:
+                    return self.manager.record_intent_signal(
+                        group.id, session.id, turn.id, kind, reason, details,
+                    )
+
+                group_intent_signal = _signal
+        elif request.collaboration_id:
+            # D-2：独立 relay 协作（非群组载体）同样允许成员上报 blocked /
+            # need_info / handoff，消除「看不懂要干嘛只能产出文本被当成功转发」。
+            collab = self.repo.collaborations.get(request.collaboration_id)
+            if (
+                collab is not None
+                and collab.mode == "relay"
+                and collab.status == "running"
+            ):
+                relay_collaboration_id = collab.id
+                relay_task = self.repo.tasks.get(collab.task_id) if collab.task_id else None
+                group_objective = (
+                    (relay_task.goal if relay_task and relay_task.goal else "")
+                    or collab.initial_task
+                    or ""
+                )
+
+                async def _relay_signal(
+                    kind: str, reason: str = "", details: Any = None,
+                ) -> dict[str, Any]:
+                    return self.manager.record_collaboration_intent_signal(
+                        collab.id, session.id, turn.id, kind, reason, details,
+                    )
+
+                group_intent_signal = _relay_signal
 
         # G3：执行层权限必须与 ToolRegistry 过滤同源（effective 权限）——
         # 群组 group_tool_policy 放大过的权限此前只对工具清单生效，执行层
@@ -285,9 +343,37 @@ class ExecutionPipeline:
             group_verdict=group_verdict,
             group_is_last_speaker=group_is_last_speaker,
             member_intent=member_intent,
+            group_objective=group_objective,
+            group_intent_signal=group_intent_signal,
+            relay_collaboration_id=relay_collaboration_id,
             group_tool_policy=group_tool_policy,
             canvas_service=getattr(self.manager, "canvas_service", None),
         )
+        # 结构化意图审计：把本轮实际注入的总目标 / 成员意图 / 本轮 ask /
+        # 完成判据写入 context_manifests.intent_audit_json；结构化意图缺
+        # goal 或 done_criteria 时发告警事件（不阻断执行）。
+        if group is not None:
+            try:
+                audit = audit_injection(
+                    raw_intent=member_intent_raw,
+                    group_objective=group_objective,
+                    handoff=group.handoff,
+                    round_no=int(group.round_no or 0),
+                )
+                record_group_intent_audit(
+                    self.repo, turn_id=turn.id, session_id=session.id, audit=audit,
+                )
+                if audit.get("structured") and not audit.get("passed"):
+                    self.event_bus.emit(
+                        "group", None, status="intent_audit_warning",
+                        group_id=group.id, member_session_id=session.id,
+                        missing=list(audit.get("missing") or []), turn_id=turn.id,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self.event_bus.emit(
+                    "error", self.session_id,
+                    message=f"意图注入审计失败：{redact(str(exc))}",
+                )
         host._read_advice_seen = set()
         conversation = (
             None
@@ -600,6 +686,13 @@ class ExecutionPipeline:
             )
         started = host._tool_started.pop(call_id, None)
         duration = int((time.perf_counter() - started) * 1000) if started else payload.get("duration_ms")
+        # P0-1：落库前再套一层更大的存储上限（例如原生 Codex 工具事件可能
+        # 绕过 registry 截断）；payload 解析仍用原文，不影响状态判定。
+        stored_text = cap_tool_output(text, limit=DEFAULT_MAX_TOOL_RESULT_STORE_CHARS)
+        if stored_text is not text:
+            metrics = getattr(self.manager, "metrics", None)
+            if metrics is not None:
+                metrics.inc("tool_output.store_capped_total")
         self.repo.tool_calls.finish(
             session_id=self.session_id,
             call_id=call_id,
@@ -607,7 +700,7 @@ class ExecutionPipeline:
             stdout=payload.get("stdout"),
             stderr=payload.get("stderr"),
             exit_code=payload.get("exit_code"),
-            result_text=text,
+            result_text=stored_text,
             error=payload.get("error"),
             duration_ms=duration if isinstance(duration, int) else None,
             attachment_path=payload.get("attachment_path"),

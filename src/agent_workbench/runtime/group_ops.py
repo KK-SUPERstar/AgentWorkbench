@@ -17,6 +17,7 @@ SessionWorker / Task 预算 / EventBus，不重建 Runtime、工具执行器、T
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Any
 
 from agent_workbench.domain.entities import AgentGroup
@@ -34,6 +35,15 @@ from agent_workbench.runtime.retry_context import (
     baton_retry_decision,
 )
 from agent_workbench.runtime.group_read import GroupReadMixin
+from agent_workbench.runtime.intent import (
+    INTENT_PAUSING_SIGNALS,
+    INTENT_SIGNAL_KINDS,
+    SIGNAL_LABELS,
+    build_intent_ask,
+    normalize_intent,
+    render_intent_ask,
+    render_member_intent,
+)
 from agent_workbench.utils.ids import new_id
 
 
@@ -372,8 +382,13 @@ class GroupOpsMixin(GroupReadMixin):
         )
         return self.repo.groups.get_member_policy(group_id, session_id) or {}
 
-    def set_member_intents(self, group_id: str, intents: dict[str, str]) -> dict[str, str]:
-        """26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）。"""
+    def set_member_intents(self, group_id: str, intents: dict[str, Any]) -> dict[str, Any]:
+        """26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）。
+
+        结构化意图（Structured Intent）：值可以是 legacy 纯字符串，也可以是对象
+        ``{role, goal, scope, done_criteria, handoff_rule}``；纯字符串原样保留
+        （向后兼容既有数据与读模型），结构化对象归一化后落库。
+        """
         group = self.repo.groups.get(group_id)
         if group is None:
             raise KeyError("群组不存在")
@@ -381,13 +396,104 @@ class GroupOpsMixin(GroupReadMixin):
         unknown = set(intents) - member_ids
         if unknown:
             raise ValueError(f"成员不属于该群组：{sorted(unknown)}")
-        cleaned = {sid: text.strip()[:4000] for sid, text in intents.items() if text and text.strip()}
+        cleaned: dict[str, Any] = {}
+        # 意图 warning 升级门槛：默认仍兼容 legacy 字符串；当运营方确认存量数据
+        # 已清零（审计 warning 连续为 0）后，可设 AGENT_WORKBENCH_INTENT_REQUIRE_STRUCTURED=1
+        # 把 legacy 字符串提交从 warning 升为 400，避免它成为永久逃生舱。
+        strict = os.environ.get("AGENT_WORKBENCH_INTENT_REQUIRE_STRUCTURED", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        for sid, raw in intents.items():
+            if strict and isinstance(raw, str) and raw.strip():
+                raise ValueError(
+                    "成员意图必须提交结构化对象（goal + done_criteria）；"
+                    "legacy 字符串已被 AGENT_WORKBENCH_INTENT_REQUIRE_STRUCTURED 禁用"
+                )
+            normalized = normalize_intent(raw)
+            if normalized:
+                cleaned[sid] = normalized
         self.repo.groups.set_member_intents(group_id, cleaned)
         self.event_bus.emit(
             "group", None, status="member_intents_updated", group_id=group_id,
             count=len(cleaned),
         )
         return cleaned
+
+    # ---- 结构化意图信号（blocked / need_info / handoff） -----------------
+    def record_intent_signal(
+        self,
+        group_id: str,
+        session_id: str,
+        turn_id: str | None,
+        kind: str,
+        reason: str = "",
+        details: Any = None,
+    ) -> dict[str, Any]:
+        """成员显式上报意图状态。
+
+        - ``blocked`` / ``need_info``：记录信号 + 写入群组时间线 + 暂停自动接力，
+          等待人工处理（resume 时统一 resolve）；不会再被当作成功轮次机械接力。
+        - ``handoff``：仅声明"这一棒交接给下一位"，记录信号与事件，不暂停。
+        """
+        if kind not in INTENT_SIGNAL_KINDS:
+            return {"status": "error", "error": f"未知意图状态：{kind}"}
+        group = self.repo.groups.get(group_id)
+        if group is None:
+            return {"status": "error", "error": "群组不存在"}
+        if group.status != "active":
+            return {"status": "denied", "error": f"群组状态为 {group.status}，不能上报意图状态"}
+        if session_id not in set(self.repo.groups.member_session_ids(group_id)):
+            return {"status": "denied", "error": "当前会话不是该群组成员"}
+        clean_reason = (reason or "").strip()[:1000]
+        signal = self.repo.groups.add_intent_signal(
+            group_id=group_id, session_id=session_id, turn_id=turn_id,
+            kind=kind, reason=clean_reason, details=details,
+        )
+        member = self.repo.sessions.get(session_id)
+        member_name = member.name if member else session_id
+        label = SIGNAL_LABELS.get(kind, kind)
+        text = f"成员 {member_name} 报告{label}" + (f"：{clean_reason}" if clean_reason else "")
+        signal_id = signal["id"]
+        message = self._append_round_system_message(
+            group, text, kind="intent",
+            extra_metadata={
+                "signal_id": signal_id, "signal_kind": kind,
+                "session_id": session_id, "reason": clean_reason,
+            },
+        )
+        paused = False
+        if kind in INTENT_PAUSING_SIGNALS and group.status == "active":
+            # 暂停自动接力：当前轮次跑完后不再派下一棒，等待人工 resume。
+            group.auto_relay = False
+            group.status = "paused"
+            self.repo.groups.update(group)
+            if group.collaboration_id:
+                self.pause_collaboration(group.collaboration_id)
+            paused = True
+            self.event_bus.emit("group", None, status="paused", group_id=group_id)
+        self.event_bus.emit(
+            "group", None, status=f"intent_{kind}", group_id=group_id,
+            member_session_id=session_id, signal_id=signal_id, signal_kind=kind,
+            reason=clean_reason, turn_id=turn_id, paused=paused,
+            message_id=message.id if message is not None else None,
+        )
+        return {
+            "status": "ok", "signal_id": signal_id, "kind": kind,
+            "paused": paused, "label": label,
+        }
+
+    def _resolve_open_intent_signals(self, group_id: str, *, by: str = "user") -> int:
+        """resolve 该群组所有 open 的意图信号；返回处理条数。"""
+        try:
+            resolved = self.repo.groups.resolve_intent_signals(group_id, resolved_by=by)
+        except Exception:  # noqa: BLE001
+            return 0
+        if resolved:
+            self.event_bus.emit(
+                "group", None, status="intent_signals_resolved", group_id=group_id,
+                count=resolved, resolved_by=by,
+            )
+        return resolved
 
     def update_group(self, group_id: str, *, name: str | None = None, objective: str | None = None,
                      speak_policy: str | None = None, max_rounds: int | None = None,
@@ -476,6 +582,13 @@ class GroupOpsMixin(GroupReadMixin):
         )
 
     # ---- 编排器状态机（V3.4：只调度不执行） ------------------------------
+    def _group_id_for_group_session(self, group_session_id: str) -> str | None:
+        """F-03：group_sessions.id → agent_groups.id，供编排器事件同时携带 group_id。"""
+        row = self.repo.db.query_one(
+            "SELECT group_id FROM group_sessions WHERE id=?", (group_session_id,)
+        )
+        return str(row["group_id"]) if row is not None and row["group_id"] else None
+
     def orchestrator_advance(self, group_session_id: str, *, next_member: str | None = None) -> dict[str, Any]:
         """轮次推进：选下一位发言者并持久化运行状态（幂等键=群组会话+轮次+成员）。"""
         state = self.repo.groups.get_run_state(group_session_id)
@@ -492,6 +605,7 @@ class GroupOpsMixin(GroupReadMixin):
         )
         self.event_bus.emit(
             "group.round_advanced", None, group_session_id=group_session_id,
+            group_id=self._group_id_for_group_session(group_session_id),
             round_no=round_no, next_member=member,
         )
         return {"state": "running", "current_round": round_no, "next_member": member}
@@ -502,7 +616,8 @@ class GroupOpsMixin(GroupReadMixin):
             raise KeyError("群组会话不存在")
         self.repo.groups.set_run_state(group_session_id, "paused")
         self.event_bus.emit(
-            "group.paused", None, group_session_id=group_session_id, reason=reason,
+            "group.paused", None, group_session_id=group_session_id,
+            group_id=self._group_id_for_group_session(group_session_id), reason=reason,
         )
         return {"state": "paused"}
 
@@ -512,7 +627,8 @@ class GroupOpsMixin(GroupReadMixin):
             raise KeyError("群组会话不存在")
         self.repo.groups.set_run_state(group_session_id, "completed")
         self.event_bus.emit(
-            "group.task_completed", None, group_session_id=group_session_id, verdict=verdict,
+            "group.task_completed", None, group_session_id=group_session_id,
+            group_id=self._group_id_for_group_session(group_session_id), verdict=verdict,
         )
         return {"state": "completed", "verdict": verdict}
 
@@ -839,7 +955,7 @@ class GroupOpsMixin(GroupReadMixin):
                 collaboration_id=group.collaboration_id,
                 sender_session_id=sender_session_id,
                 recipient_session_id=target,
-                body=self._group_context_header(group, sender_session_id) + text,
+                body=self._group_context_header(group, sender_session_id, target=target) + text,
                 source_turn_id=None,
                 causation_id=(
                     f"mention:{group.id}:{resume}"
@@ -879,7 +995,9 @@ class GroupOpsMixin(GroupReadMixin):
             "interrupted": running is not None and mode == "interrupt",
         }
 
-    def _group_context_header(self, group: AgentGroup, sender_session_id: str) -> str:
+    def _group_context_header(
+        self, group: AgentGroup, sender_session_id: str, *, target: str | None = None,
+    ) -> str:
         sender = self.repo.sessions.get(sender_session_id)
         sender_name = sender.name if sender else "用户"
         lines = [
@@ -888,6 +1006,17 @@ class GroupOpsMixin(GroupReadMixin):
             f"发送者：{sender_name}（用户）",
             "",
         ]
+        # 结构化意图：用户消息定向投给有结构化职责的成员时，把「本轮任务 +
+        # 完成判据」放在用户消息之前，避免成员只把它当普通聊天转发。
+        if target and group.handoff != "message":
+            raw_intent = self.repo.groups.member_intents(group.id).get(target)
+            ask = build_intent_ask(
+                from_name=sender_name, from_session_id=sender_session_id,
+                raw_intent=raw_intent, round_no=int(group.round_no or 0),
+            )
+            if ask:
+                lines.append(render_intent_ask(ask).lstrip("\n"))
+                lines.append("")
         return "\n".join(lines)
 
     # ---- 接力推进 --------------------------------------------------------
@@ -1006,6 +1135,11 @@ class GroupOpsMixin(GroupReadMixin):
         )
         self._backfill_if_needed(group, exclude_turn_id=turn.id)
         relay_message_id: str | None = None
+        # 结构化意图：给下一棒的 ask（按目标成员意图生成）；message 模式保持
+        # 自然对话语义，不注入任务式 ask。
+        relay_ask = None
+        if group.handoff != "message":
+            relay_ask = self._relay_intent_ask(group, turn, target)
         if group.handoff != "message" and str(output or "").strip():
             message, _ = self._conversations.append(
                 conversation_id,
@@ -1016,7 +1150,7 @@ class GroupOpsMixin(GroupReadMixin):
                 source_turn_id=turn.id,
                 target_session_id=target,
                 status="created",
-                metadata={"relay": True},
+                metadata={"relay": True, **({"intent_ask": relay_ask} if relay_ask else {})},
             )
             relay_message_id = message.id
             self.event_bus.emit(
@@ -1027,7 +1161,7 @@ class GroupOpsMixin(GroupReadMixin):
         # 空产出时没有时间线消息；投递簿录用合成 id（无时间线行）。
         relay_message_id = relay_message_id or new_id("msg")
 
-        body = self._relay_context_header(group, turn, output)
+        body = self._relay_context_header(group, turn, output, target=target)
         pending_text, pending_items = self._drain_interjections(group)
         if pending_text:
             body += "\n\n" + pending_text
@@ -1229,7 +1363,24 @@ class GroupOpsMixin(GroupReadMixin):
             body = f"{body}\n\n{footer}"
         return body
 
-    def _relay_context_header(self, group: AgentGroup, turn: Any, output: str) -> str:
+    def _relay_intent_ask(self, group: AgentGroup, turn: Any, target: str) -> dict[str, Any] | None:
+        """按目标成员的结构化意图生成本轮 ask；目标没有意图时返回 None。"""
+        raw_intent = self.repo.groups.member_intents(group.id).get(target)
+        if not render_member_intent(raw_intent):
+            return None
+        sender = self.repo.sessions.get(turn.session_id)
+        sender_name = sender.name if sender else turn.session_id
+        target_session = self.repo.sessions.get(target)
+        target_name = target_session.name if target_session else target
+        return build_intent_ask(
+            from_name=sender_name, from_session_id=turn.session_id,
+            raw_intent=raw_intent, round_no=int(group.round_no or 0),
+            target_name=target_name,
+        )
+
+    def _relay_context_header(
+        self, group: AgentGroup, turn: Any, output: str, *, target: str | None = None,
+    ) -> str:
         sender = self.repo.sessions.get(turn.session_id)
         sender_name = sender.name if sender else turn.session_id
         round_no = int(group.round_no or 0)
@@ -1258,6 +1409,17 @@ class GroupOpsMixin(GroupReadMixin):
             lines.append(f"上一轮验收结论：驳回 —— {group.verdict_reason}")
         lines += [
             f"上一发言者：{sender_name}（轮次 {turn.id[:8]}）",
+        ]
+        # 结构化意图：目标成员的结构化职责 → 本轮 ask（为什么给我/要我做什么/
+        # 做到什么算完/交接给谁），放在上一段公开输出之前。
+        ask_text = ""
+        if target:
+            ask = self._relay_intent_ask(group, turn, target)
+            if ask:
+                ask_text = render_intent_ask(ask)
+        if ask_text:
+            lines.append(ask_text.lstrip("\n"))
+        lines += [
             "",
             "以下是上一发言者的公开输出，请在此基础上继续执行、分析、审查或回复：",
             "",
@@ -1317,18 +1479,24 @@ class GroupOpsMixin(GroupReadMixin):
             return False
         return speakers[0] == target and speakers[-1] == current_session_id
 
-    def _append_round_system_message(self, group: AgentGroup, text: str, *, kind: str):
-        """轮次/验收结论写进群组共享时间线（sender_type=system）。"""
+    def _append_round_system_message(
+        self, group: AgentGroup, text: str, *, kind: str,
+        extra_metadata: dict[str, Any] | None = None,
+    ):
+        """轮次/验收结论/意图信号写进群组共享时间线（sender_type=system）。"""
         conversation_id = self._conversations.ensure_conversation(
             "group", group.id, title=group.name
         )
+        metadata: dict[str, Any] = {"kind": kind, "round": int(group.round_no or 0)}
+        if extra_metadata:
+            metadata.update(extra_metadata)
         message, _ = self._conversations.append(
             conversation_id,
             sender_id="system",
             sender_type="system",
             content=text,
             status="completed",
-            metadata={"kind": kind, "round": int(group.round_no or 0)},
+            metadata=metadata,
         )
         self.event_bus.emit(
             "message.created", None, conversation_id=conversation_id,
@@ -1752,12 +1920,21 @@ class GroupOpsMixin(GroupReadMixin):
         if collab is None:
             return {"status": "error", "error": "群组载体协作不存在"}
         if collab.status == CollaborationStatus.PAUSED.value:
+            had_open_signal = (
+                self.repo.groups.open_intent_signal(group_id, scope="group") is not None
+            )
             await self.resume_collaboration(collab.id)
+        else:
+            had_open_signal = False
         if group.status == "paused":
             # 开始 = 恢复：群组状态回到 active，与 resume_group 语义一致。
             group.status = "active"
             self.repo.groups.update(group)
+        # 结构化意图：恢复即视为人工已处理 open 的 blocked/need_info 信号。
+        self._resolve_open_intent_signals(group_id, by="user")
         self.event_bus.emit("group", None, status="started", group_id=group_id)
+        if had_open_signal:
+            await self._continue_group_after_resume(group)
         return {"status": "ok", "collaboration_status": self.repo.collaborations.get(collab.id).status}
 
     def pause_group(self, group_id: str) -> None:
@@ -1781,12 +1958,59 @@ class GroupOpsMixin(GroupReadMixin):
             raise KeyError("群组不存在")
         if group.status in ("ended", "stopped", "archived"):
             raise ValueError(f"群组状态为 {group.status}，不能恢复")
+        had_open_signal = (
+            self.repo.groups.open_intent_signal(group_id, scope="group") is not None
+        )
         if group.collaboration_id:
             await self.resume_collaboration(group.collaboration_id)
         group.auto_relay = True
         group.status = "active"
         self.repo.groups.update(group)
+        # 结构化意图：人工 resume 视为已处理 open 的 blocked/need_info 信号。
+        self._resolve_open_intent_signals(group_id, by="user")
         self.event_bus.emit("group", None, status="resumed", group_id=group_id)
+        if had_open_signal:
+            await self._continue_group_after_resume(group)
+
+    async def _continue_group_after_resume(self, group: AgentGroup) -> None:
+        """D-2：意图信号暂停后人工 resume 的续跑。
+
+        暂停期间完成的最后一棒不会自动派下一棒；resume 时若存在 open 意图信号
+        且没有在途投递/运行中轮次，则接在最后一棒之后续派。已有投递或已派过的
+        轮次绝不重复派发（幂等）。
+        """
+        collab_id = group.collaboration_id
+        if not collab_id:
+            return
+        collab = self.repo.collaborations.get(collab_id)
+        if collab is None or collab.status != CollaborationStatus.RUNNING.value:
+            return
+        members = [
+            m.session_id for m in self.repo.groups.members(group.id) if m.role != "user"
+        ]
+        if any(self.repo.deliveries.pending_count(sid) for sid in members):
+            return
+        if any(
+            self.workers.get(sid) is not None and self.workers[sid].current_turn_id
+            for sid in members
+        ):
+            return
+        turn = self.repo.turns.last_completed(collab_id)
+        if turn is None:
+            return
+        if self._delivery_exists(collab_id, turn.id):
+            return
+        delivered = getattr(self, "_group_delivered_turns", None) or set()
+        if (group.id, turn.id) in delivered:
+            return
+        output = ""
+        for message in reversed(self.repo.messages.list(turn.session_id, limit=200)):
+            if message.turn_id == turn.id and message.role == "assistant":
+                output = message.content or ""
+                break
+        if not output.strip():
+            return
+        await self._advance_group_relay(group, turn, output)
 
     def stop_group(self, group_id: str, reason: str = "用户停止群组") -> None:
         group = self.repo.groups.get(group_id)

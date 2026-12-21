@@ -38,12 +38,17 @@ async def test_adapter_streams_text_deltas_and_completes(tmp_path, monkeypatch):
         assert assistant and assistant[-1].content == joined
         assert server.request_count >= 1, "本地服务器必须收到真实 HTTP 请求"
 
-        # 终态事件由 finalizer 异步分发，短暂排水后断言（shutdown 会取消
-        # 在途轮次并补发 cancelled，不能在 shutdown 后断言 completed）。
+        # 终态事件由 finalizer 异步分发：轮询等待而不是固定 sleep(0.3)，
+        # 避免全量并发跑时被调度抖动误判为失败（shutdown 会取消在途轮次
+        # 并补发 cancelled，所以必须在 shutdown 前断言 completed）。
         import asyncio as _asyncio
 
-        await _asyncio.sleep(0.3)
-        finished = events_of(events, "turn_finished")
+        finished: list[dict] = []
+        for _ in range(100):  # 最多等 5s，正常在毫秒级到达
+            finished = events_of(events, "turn_finished")
+            if finished:
+                break
+            await _asyncio.sleep(0.05)
         assert finished, "turn_finished 事件必须真实到达"
         assert finished[-1].get("status") == "completed"
         stored = service.repo.turns.get(turn.id)

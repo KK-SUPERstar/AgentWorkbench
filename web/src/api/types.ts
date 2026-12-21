@@ -122,6 +122,44 @@ export interface ToolCall {
   [key: string]: unknown
 }
 
+export interface MemberIntent {
+  role?: string
+  goal?: string
+  scope?: string
+  done_criteria?: string
+  handoff_rule?: string
+  text?: string
+  [key: string]: unknown
+}
+
+export interface IntentAsk {
+  from?: string
+  from_session_id?: string
+  target?: string
+  round_no?: number
+  intent_ref?: string
+  ask?: string
+  expected_action?: string
+  done_criteria?: string
+  [key: string]: unknown
+}
+
+export interface IntentSignal {
+  id: string
+  group_id?: string
+  scope?: 'group' | 'collab' | string
+  session_id: string
+  turn_id?: string | null
+  kind: 'blocked' | 'need_info' | 'handoff' | string
+  reason?: string
+  details?: Record<string, unknown>
+  status?: 'open' | 'resolved' | string
+  created_at?: string
+  resolved_at?: string | null
+  resolved_by?: string | null
+  [key: string]: unknown
+}
+
 export interface GroupMember {
   session_id: string
   role: string
@@ -131,6 +169,8 @@ export interface GroupMember {
   connection_state?: string
   model_display_name?: string
   workspace_path?: string | null
+  /** 26 + 结构化意图：legacy 字符串或 {role, goal, scope, done_criteria, handoff_rule} */
+  member_intent?: string | MemberIntent
   [key: string]: unknown
 }
 
@@ -170,12 +210,14 @@ export interface GroupMessage {
   session_id?: string | null
   sender?: string
   role?: 'user' | 'agent' | string
-  kind?: 'group' | 'round' | 'verdict' | 'retry' | string
+  kind?: 'group' | 'round' | 'verdict' | 'retry' | 'intent' | string
   content: string
   turn_id?: string | null
   created_at?: string | null
   status?: string
   round_no?: number | null
+  /** 结构化意图：intent_ask（本轮 ask）或 intent 信号元数据（signal_id/signal_kind/reason） */
+  metadata?: Record<string, unknown>
   [key: string]: unknown
 }
 
@@ -209,6 +251,8 @@ export interface Group {
   members?: GroupMember[]
   routes?: GroupRoute[]
   progress?: GroupProgress
+  /** 结构化意图：成员 open 的意图信号（blocked / need_info / handoff） */
+  intent_signals?: IntentSignal[]
   created_at?: string
   updated_at?: string
   [key: string]: unknown
@@ -242,6 +286,8 @@ export interface Collaboration {
   objective?: string
   max_deliveries?: number
   deliveries?: number
+  intent_signals?: IntentSignal[]
+  open_intent_signal?: IntentSignal | null
   created_at?: string
   updated_at?: string
   [key: string]: unknown
@@ -387,6 +433,49 @@ export interface HealthInfo {
   ready: boolean
   ws_clients: number
   db_version?: number | null
+  [key: string]: unknown
+}
+
+export interface SemaphoreMetrics {
+  limit: number
+  in_use: number
+  waiting: number
+  acquired_total: number
+  waited_total: number
+  wait_ms?: { count?: number; avg?: number; max?: number }
+}
+
+export interface RuntimeMetrics {
+  available: boolean
+  generated_at?: string
+  uptime_ms?: number
+  queues?: {
+    workers?: number
+    busy_workers?: number
+    queue_depth?: number
+    max_worker_queue?: number
+    pending_by_session?: Record<string, number>
+  }
+  inference_semaphore?: SemaphoreMetrics
+  tool_semaphore?: SemaphoreMetrics
+  tool_output?: { capped_total?: number; max_result_chars?: number }
+  deliveries?: {
+    backlog?: number
+    queued?: number
+    claimed?: number
+    running?: number
+    uncertain?: number
+    failed?: number
+    completed?: number
+  }
+  watchdog?: {
+    interval_s?: number
+    scans_total?: number
+    compensated_sessions_total?: number
+    last_woken_sessions?: number
+    last_run_at?: string | null
+  }
+  context_budget?: { truncated_total?: number; last_audit?: Json | null }
   [key: string]: unknown
 }
 

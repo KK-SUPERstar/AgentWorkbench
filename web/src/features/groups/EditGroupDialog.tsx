@@ -17,19 +17,27 @@ import {
 } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
 import { Switch } from '../../components/ui/switch'
+import {
+  normalizeMemberIntent,
+  serializeMemberIntent,
+  validateMemberIntent,
+  type NormalizedMemberIntent,
+} from './group-utils'
 
 type MemberRow = {
   session_id: string
   name: string
   role: string
-  intent: string
+  intent: NormalizedMemberIntent
   read: boolean
   write: boolean
   terminal: boolean
   dangerous: boolean
 }
 
-/** 群组范围内人工定义的工具执行能力与成员分工（26）。 */
+type IntentFieldKey = 'goal' | 'scope' | 'done_criteria' | 'handoff_rule'
+
+/** 群组范围内人工定义的工具执行能力与成员分工（26 + 结构化意图）。 */
 function memberRows(group: Group): MemberRow[] {
   const base = group.members ?? []
   return base
@@ -44,7 +52,7 @@ function memberRows(group: Group): MemberRow[] {
         session_id: member.session_id,
         name: member.name || member.session_id,
         role: member.role,
-        intent: String(member.member_intent ?? ''),
+        intent: normalizeMemberIntent(member.member_intent),
         read: Boolean(permissions.read),
         write: Boolean(permissions.write),
         terminal: Boolean(permissions.terminal),
@@ -67,6 +75,7 @@ export function EditGroupDialog({
   const pushToast = useAppStore((state) => state.pushToast)
   const [name, setName] = useState(group.name)
   const [objective, setObjective] = useState(group.objective ?? '')
+  const [workspace, setWorkspace] = useState(group.workspace_path ?? '')
   const [maxRounds, setMaxRounds] = useState(String(group.max_rounds ?? 0))
   const [autoRelay, setAutoRelay] = useState(Boolean(group.auto_relay))
   const [rows, setRows] = useState<MemberRow[]>(() => memberRows(group))
@@ -78,6 +87,19 @@ export function EditGroupDialog({
       setError(t('group.dialog.name') + ' — ' + t('common.required'))
       return
     }
+    // P1：对象形态的结构化意图必须同时填写 goal 与 done_criteria；
+    // 只有 goal 时 serializeMemberIntent 仍回退 legacy 字符串（兼容）。
+    for (const row of rows) {
+      const problem = validateMemberIntent(row.intent)
+      if (problem === 'goal') {
+        setError(t('group.dialog.intent.invalid.goal', { name: row.name }))
+        return
+      }
+      if (problem === 'done_criteria') {
+        setError(t('group.dialog.intent.invalid.done', { name: row.name }))
+        return
+      }
+    }
     setBusy(true)
     setError(null)
     try {
@@ -87,12 +109,19 @@ export function EditGroupDialog({
         max_rounds: Math.max(0, Number.parseInt(maxRounds, 10) || 0),
         auto_relay: autoRelay,
       })
-      // 26：成员分工（群组目标之外，每成员各自的职责/交付物）
-      const intents: Record<string, string> = {}
-      for (const row of rows) {
-        if (row.intent.trim()) intents[row.session_id] = row.intent.trim()
+      // F-05：共享工作区修改（后端 set_group_workspace 同步成员会话）。
+      if (!running && workspace.trim() !== (group.workspace_path ?? '').trim()) {
+        await api.groupWorkspace(group.id, workspace.trim() || null)
       }
-      if (Object.keys(intents).length) {
+      // 26 + 结构化意图：成员分工（legacy 纯文本或 {role, goal, scope, done_criteria,
+      // handoff_rule} 对象；只有目标时回退为字符串提交，保持向后兼容）。
+      // 总是提交当前编辑结果，清空最后一条意图时也能真正清空后端记录。
+      if (rows.length > 0) {
+        const intents: Record<string, string | import('../../api/types').MemberIntent> = {}
+        for (const row of rows) {
+          const value = serializeMemberIntent(row.intent)
+          if (value !== null) intents[row.session_id] = value
+        }
         await api.setMemberIntents(group.id, intents)
       }
       await Promise.all([
@@ -134,6 +163,23 @@ export function EditGroupDialog({
     }
   }
 
+  const updateIntentField = (sessionId: string, key: IntentFieldKey, value: string) => {
+    setRows((prev) =>
+      prev.map((item) =>
+        item.session_id === sessionId
+          ? { ...item, intent: { ...item.intent, [key]: value } }
+          : item,
+      ),
+    )
+  }
+
+  const intentPlaceholder: Record<IntentFieldKey, string> = {
+    goal: t('group.dialog.member.intent.placeholder'),
+    scope: t('group.dialog.member.intent.scope.placeholder'),
+    done_criteria: t('group.dialog.member.intent.done.placeholder'),
+    handoff_rule: t('group.dialog.member.intent.handoff.placeholder'),
+  }
+
   return (
     <Dialog
       open
@@ -141,7 +187,7 @@ export function EditGroupDialog({
         if (!busy) onOpenChange(next)
       }}
     >
-      <DialogContent className="w-[min(560px,calc(100vw-40px))]">
+      <DialogContent className="w-[min(680px,calc(100vw-40px))]">
         <DialogHeader>
           <DialogTitle>{t('group.dialog.edit.title')}</DialogTitle>
           <DialogDescription>{t('group.dialog.edit.desc')}</DialogDescription>
@@ -159,6 +205,19 @@ export function EditGroupDialog({
               rows={3}
               className="min-h-[72px] w-full resize-y rounded-lg border border-border bg-surface-2 px-3 py-2 text-[var(--font-size-base)] text-fg placeholder:text-fg-subtle focus:border-[var(--border-focus)] focus:outline-none focus:ring-1 focus:ring-[var(--border-focus)]/40"
             />
+          </label>
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[11px] font-medium text-fg-muted">
+              {t('group.dialog.workspace')}
+            </span>
+            <Input
+              value={workspace}
+              onChange={(event) => setWorkspace(event.target.value)}
+              placeholder="C:\\path\\to\\repo"
+              spellCheck={false}
+              disabled={running || busy}
+            />
+            <span className="text-[10px] text-fg-subtle">{t('group.dialog.workspaceEditHint')}</span>
           </label>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="flex flex-col gap-1.5">
@@ -197,59 +256,102 @@ export function EditGroupDialog({
               </span>
               <div className="flex flex-col gap-3">
                 {rows.map((row) => (
-                  <div key={row.session_id} className="grid gap-2 sm:grid-cols-[1fr_auto]">
-                    <label className="flex flex-col gap-1.5">
-                      <span className="text-[10px] text-fg-subtle">{row.name}（{t('group.member.role.' + row.role)}）</span>
+                  <div key={row.session_id} className="flex flex-col gap-2 rounded-md border border-border/70 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-fg-muted">
+                        {row.name}（{t('group.member.role.' + row.role)}）
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {([
+                          ['read', 'read'],
+                          ['write', 'write'],
+                          ['terminal', 'terminal'],
+                          ['dangerous', 'dangerous'],
+                        ] as const).map(([key, label]) => (
+                          <label
+                            key={key}
+                            className="flex items-center gap-1 text-[10px] text-fg-muted"
+                          >
+                            <Switch
+                              checked={row[key]}
+                              onCheckedChange={(checked) =>
+                                setRows((prev) =>
+                                  prev.map((item) =>
+                                    item.session_id === row.session_id
+                                      ? { ...item, [key]: checked }
+                                      : item,
+                                  ),
+                                )
+                              }
+                              aria-label={t('group.dialog.member.perm.' + label)}
+                            />
+                            {t('group.dialog.member.perm.' + label)}
+                          </label>
+                        ))}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void savePolicy(row)}
+                        >
+                          {t('group.dialog.member.savePolicy')}
+                        </Button>
+                      </div>
+                    </div>
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[10px] font-medium text-fg-subtle">
+                        {t('group.dialog.member.intent.goal')}
+                      </span>
                       <Input
-                        value={row.intent}
+                        value={row.intent.goal}
                         onChange={(event) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.session_id === row.session_id
-                                ? { ...item, intent: event.target.value }
-                                : item,
-                            ),
-                          )
+                          updateIntentField(row.session_id, 'goal', event.target.value)
                         }
-                        placeholder={t('group.dialog.member.intent.placeholder')}
+                        placeholder={intentPlaceholder.goal}
+                        aria-label={t('group.dialog.member.intent.goal')}
                       />
                     </label>
-                    <div className="flex flex-wrap gap-2">
-                      {([
-                        ['read', 'read'],
-                        ['write', 'write'],
-                        ['terminal', 'terminal'],
-                        ['dangerous', 'dangerous'],
-                      ] as const).map(([key, label]) => (
-                        <label
-                          key={key}
-                          className="flex items-center gap-1 text-[10px] text-fg-muted"
-                        >
-                          <Switch
-                            checked={row[key]}
-                            onCheckedChange={(checked) =>
-                              setRows((prev) =>
-                                prev.map((item) =>
-                                  item.session_id === row.session_id
-                                    ? { ...item, [key]: checked }
-                                    : item,
-                                ),
-                              )
-                            }
-                            aria-label={t('group.dialog.member.perm.' + label)}
-                          />
-                          {t('group.dialog.member.perm.' + label)}
-                        </label>
-                      ))}
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void savePolicy(row)}
-                      >
-                        {t('group.dialog.member.savePolicy')}
-                      </Button>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[10px] font-medium text-fg-subtle">
+                          {t('group.dialog.member.intent.scope')}
+                        </span>
+                        <Input
+                          value={row.intent.scope}
+                          onChange={(event) =>
+                            updateIntentField(row.session_id, 'scope', event.target.value)
+                          }
+                          placeholder={intentPlaceholder.scope}
+                          aria-label={t('group.dialog.member.intent.scope')}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[10px] font-medium text-fg-subtle">
+                          {t('group.dialog.member.intent.handoff')}
+                        </span>
+                        <Input
+                          value={row.intent.handoff_rule}
+                          onChange={(event) =>
+                            updateIntentField(row.session_id, 'handoff_rule', event.target.value)
+                          }
+                          placeholder={intentPlaceholder.handoff_rule}
+                          aria-label={t('group.dialog.member.intent.handoff')}
+                        />
+                      </label>
                     </div>
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[10px] font-medium text-fg-subtle">
+                        {t('group.dialog.member.intent.done')}
+                      </span>
+                      <Input
+                        value={row.intent.done_criteria}
+                        onChange={(event) =>
+                          updateIntentField(row.session_id, 'done_criteria', event.target.value)
+                        }
+                        placeholder={intentPlaceholder.done_criteria}
+                        aria-label={t('group.dialog.member.intent.done')}
+                      />
+                    </label>
                   </div>
                 ))}
               </div>

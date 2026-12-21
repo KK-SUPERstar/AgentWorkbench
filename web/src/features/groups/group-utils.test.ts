@@ -9,13 +9,19 @@ import {
   dividerTone,
   groupStatusTone,
   groupMemberActivities,
+  intentAskOf,
+  intentSignalTone,
   isDivider,
   memberName,
   messageAuthor,
+  normalizeMemberIntent,
+  openIntentSignals,
   orderedMembers,
   roundLabel,
+  serializeMemberIntent,
   speakerMembers,
   userMember,
+  validateMemberIntent,
   verdictTone,
 } from './group-utils'
 
@@ -154,5 +160,92 @@ describe('group timeline dividers', () => {
   it('formats rounds with and without a max', () => {
     expect(roundLabel({ round_no: 3, max_rounds: 0 }, 'Round {round}', 'Round {round}/{max}')).toBe('Round 3')
     expect(roundLabel({ round_no: 3, max_rounds: 5 }, 'Round {round}', 'Round {round}/{max}')).toBe('Round 3/5')
+  })
+})
+
+describe('structured intent helpers', () => {
+  it('normalizes legacy strings into goal', () => {
+    expect(normalizeMemberIntent('负责代码审查')).toEqual({
+      role: '',
+      goal: '负责代码审查',
+      scope: '',
+      done_criteria: '',
+      handoff_rule: '',
+      text: '',
+    })
+    expect(normalizeMemberIntent(undefined).goal).toBe('')
+    const parsed = normalizeMemberIntent({
+      role: '审查者', goal: '审查实现', scope: '只读', done_criteria: '列缺陷', handoff_rule: '交给实现者',
+    })
+    expect(parsed.role).toBe('审查者')
+    expect(parsed.done_criteria).toBe('列缺陷')
+    expect(parsed.handoff_rule).toBe('交给实现者')
+  })
+
+  it('serializes goal-only intents as legacy strings and structured ones as objects', () => {
+    expect(serializeMemberIntent(normalizeMemberIntent('只写目标'))).toBe('只写目标')
+    expect(serializeMemberIntent(normalizeMemberIntent(''))).toBeNull()
+    const out = serializeMemberIntent(normalizeMemberIntent({
+      goal: '审查实现', done_criteria: '列缺陷',
+    }))
+    expect(out).toMatchObject({ goal: '审查实现', done_criteria: '列缺陷', scope: '', handoff_rule: '', role: '' })
+    expect(typeof out).toBe('object')
+  })
+
+  it('reads intent_ask metadata and filters open signals', () => {
+    const msg: GroupMessage = {
+      id: 'm-ask', kind: 'group', content: '输出',
+      metadata: { intent_ask: { from: 'A', target: 'B', ask: '审查', expected_action: '交接', done_criteria: '列缺陷', intent_ref: 'intent:abc' } },
+    }
+    expect(intentAskOf(msg)?.ask).toBe('审查')
+    expect(intentAskOf(message('group'))).toBeNull()
+    const signals = [
+      { id: 's1', session_id: 's_a', kind: 'blocked', status: 'open' },
+      { id: 's2', session_id: 's_b', kind: 'handoff' },
+      { id: 's3', session_id: 's_a', kind: 'need_info', status: 'resolved' },
+    ]
+    expect(openIntentSignals(signals).map((s) => s.id)).toEqual(['s1', 's2'])
+    expect(intentSignalTone('blocked')).toBe('danger')
+    expect(intentSignalTone('need_info')).toBe('warning')
+    expect(intentSignalTone('handoff')).toBe('info')
+  })
+
+  it('renders intent signals as dividers with kind-aware tone', () => {
+    const blocked = message('intent', '成员 A 报告受阻（blocked）：缺文档')
+    expect(isDivider(blocked)).toBe(true)
+    expect(dividerTone(blocked)).toBe('danger')
+    expect(dividerTone(message('intent', '成员 A 报告需要澄清（need_info）'))).toBe('warning')
+  })
+})
+
+describe('structured member intent schema validation (P1)', () => {
+  it('accepts empty intent and goal-only legacy string', () => {
+    expect(validateMemberIntent(normalizeMemberIntent(''))).toBeNull()
+    expect(validateMemberIntent(normalizeMemberIntent('负责修复缺陷'))).toBeNull()
+  })
+
+  it('requires goal and done_criteria for object-shaped intents', () => {
+    expect(
+      validateMemberIntent(normalizeMemberIntent({ done_criteria: '有测试通过' })),
+    ).toBe('goal')
+    expect(
+      validateMemberIntent(
+        normalizeMemberIntent({ goal: '修复缺陷', role: '修复者' }),
+      ),
+    ).toBe('done_criteria')
+    expect(
+      validateMemberIntent(
+        normalizeMemberIntent({ role: '修复者', goal: '   ', done_criteria: '有测试通过' }),
+      ),
+    ).toBe('goal')
+    expect(
+      validateMemberIntent(
+        normalizeMemberIntent({
+          goal: '修复缺陷',
+          done_criteria: '有测试通过',
+          handoff_rule: '交给审查者',
+        }),
+      ),
+    ).toBeNull()
   })
 })

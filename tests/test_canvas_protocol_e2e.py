@@ -22,6 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+# 环境前置条件：完整链路依赖 cg-lab 仓库夹具（AW_CG_LAB 指向其根目录）。
+# 未设置时整文件 skip（而不是 fixture setup error），让全量回归保持干净。
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("AW_CG_LAB"),
+    reason="需要环境变量 AW_CG_LAB 指向 cg-lab 仓库；canvas 协议 E2E 的环境前置条件",
+)
+
 from tests._harness_e2e import MockLLMServer
 
 from agent_workbench.application.service import AppService

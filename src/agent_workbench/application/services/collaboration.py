@@ -209,8 +209,26 @@ class CollaborationService(ServiceBase):
     async def finish_collaboration(self, collaboration_id: str, reason: str = "") -> dict[str, Any]:
         return await self.runtime.finish_collaboration(collaboration_id, reason)
 
-    def list_collaborations(self, session_id: str | None = None) -> list[Collaboration]:
-        return self.repo.collaborations.list(session_id=session_id)
+    def list_collaborations(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        """列出协作，并附带各协作的意图信号（含 open，供拓扑面板展示）。
+
+        返回 dict 而非 dataclass：``to_jsonable`` 对两者都支持，前端统一消费
+        ``intent_signals``；scope='collab' 只取独立 relay 协作自己的信号。
+        """
+        import dataclasses
+
+        rows: list[dict[str, Any]] = []
+        for collab in self.repo.collaborations.list(session_id=session_id):
+            item = dataclasses.asdict(collab)
+            item["intent_signals"] = self.repo.groups.list_intent_signals(
+                collab.id, limit=20, scope="collab",
+            )
+            open_signal = next(
+                (s for s in item["intent_signals"] if s.get("status") == "open"), None,
+            )
+            item["open_intent_signal"] = open_signal
+            rows.append(item)
+        return rows
 
     # ---- 多 Agent 群组（委托 RuntimeManager 的 GroupOpsMixin） ------------
     async def create_group(

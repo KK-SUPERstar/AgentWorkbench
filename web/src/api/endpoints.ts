@@ -13,12 +13,14 @@ import type {
   GroupSession,
   HealthInfo,
   Json,
+  MemberIntent,
   MemoryEntry,
   MemoryGrant,
   MemorySpace,
   Message,
   ModelConfig,
   ProbeResult,
+  RuntimeMetrics,
   Session,
   SessionContext,
   Subscription,
@@ -49,6 +51,7 @@ export const api = {
   health: () => http.get<HealthInfo>('/system/health', undefined, 5000),
   systemInfo: () => http.get<Json>('/system/info'),
   systemStats: () => http.get<Json>('/system/stats'),
+  systemMetrics: () => http.get<RuntimeMetrics>('/system/metrics'),
   crashLogs: () => http.get<{ items: Json[] }>('/system/crash'),
   logs: (category: string, limit = 200) =>
     http.get<{ category: string; items: Json[] }>(`/system/logs/${category}`, { limit }),
@@ -177,8 +180,8 @@ export const api = {
     body: { permissions?: Record<string, boolean>; allow?: string[]; deny?: string[]; expires_at?: string },
   ) => http.patch<Json>(`/groups/${id}/members/${sessionId}/policy`, body),
   // 26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）
-  setMemberIntents: (id: string, intents: Record<string, string>) =>
-    http.put<{ group_id: string; member_intents: Record<string, string> }>(`/groups/${id}/member-intents`, { intents }),
+  setMemberIntents: (id: string, intents: Record<string, string | MemberIntent>) =>
+    http.put<{ group_id: string; member_intents: Record<string, string | MemberIntent> }>(`/groups/${id}/member-intents`, { intents }),
   groupMessages: (id: string, limit = 500) =>
     http.get<{ items: Json[] }>(`/groups/${id}/messages`, { limit }),
   sendGroupMessage: (

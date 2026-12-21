@@ -111,7 +111,10 @@ def build_agent(
         session=session,
         workspace=workspace,
         collaboration_mode=collaboration_mode,
-        group_mode=deps.group_verdict is not None,
+        group_mode=(
+            deps.group_verdict is not None
+            or deps.group_intent_signal is not None
+        ),
     )
     tools = [registry.callable_for(spec.name) for spec in specs]
 
@@ -201,7 +204,57 @@ def build_agent(
                 "交给下一位成员即可。\n"
                 "</group-verdict>\n"
             )
-    if deps.memory_context.strip():        instructions += (
+    # 结构化意图（分层注入，优先级从高到低）：
+    #   1) 协作总目标（group.objective）；
+    #   2) 成员结构化 intent（role / goal / scope / done_criteria / handoff_rule）；
+    #   3) 记忆背景（<project-and-shared-memory>，明确声明「仅背景」）。
+    # 本轮 ask 由接力投递头（message 正文）承担，位于最靠近本轮输入的位置。
+    member_intent_text = str(getattr(deps, "member_intent", "") or "").strip()
+    group_objective_text = str(getattr(deps, "group_objective", "") or "").strip()
+    intent_signal = getattr(deps, "group_intent_signal", None)
+    if deps.group_id and (member_intent_text or group_objective_text or intent_signal is not None):
+        intent_lines = ["\n<group-intent>"]
+        intent_lines.append("你在一个多成员群组中协作。以下是你必须围绕执行的结构化意图：")
+        if group_objective_text:
+            intent_lines.append(f"协作总目标（群组目标）：{group_objective_text}")
+        if member_intent_text:
+            intent_lines.append("你的成员意图（角色 / 目标 / 范围 / 完成判据 / 交接规则）：")
+            intent_lines.append(member_intent_text)
+            intent_lines.append(
+                "请以「完成判据」判断你这一部分是否完成；只做「范围与边界」内的事；"
+                "按「交接规则」把可交接的产出交给下一位，不要只转发上一位输出。"
+            )
+        if intent_signal is not None:
+            intent_lines.append(
+                "如果你受阻无法推进，调用 report_intent(status=\"blocked\", reason=...)；"
+                "如果需要发起者/用户澄清，调用 report_intent(status=\"need_info\", reason=...)；"
+                "两者都会暂停接力等待人工处理。正常完成并交接时可用 "
+                "report_intent(status=\"handoff\", reason=...) 显式声明交接。"
+            )
+        intent_lines.append("</group-intent>\n")
+        instructions += "\n".join(intent_lines)
+    elif getattr(deps, "relay_collaboration_id", None) and (group_objective_text or intent_signal is not None):
+        # 独立 relay 协作（非群组）：同样分层注入总目标 + 意图上报契约，
+        # 本轮 ask 就在你收到的接力消息正文里，避免「角色 + 背景」缺本轮意图。
+        relay_lines = ["\n<collaboration-intent>"]
+        relay_lines.append("你在一个自动接力的多会话协作中（relay 模式）。")
+        if group_objective_text:
+            relay_lines.append(f"协作总目标：{group_objective_text}")
+        relay_lines.append(
+            "每轮收到的接力内容就是本轮 ask：先判断要你做什么、做到什么算完，"
+            "再围绕总目标推进你的部分；不要把上一位输出原样转发给下一位。"
+        )
+        if intent_signal is not None:
+            relay_lines.append(
+                "如果你受阻无法推进，调用 report_intent(status=\"blocked\", reason=...)；"
+                "如果需要发起者/用户澄清，调用 report_intent(status=\"need_info\", reason=...)；"
+                "两者都会暂停协作等待人工处理。正常完成并交接时可用 "
+                "report_intent(status=\"handoff\", reason=...) 显式声明交接。"
+            )
+        relay_lines.append("</collaboration-intent>\n")
+        instructions += "\n".join(relay_lines)
+    if deps.memory_context.strip():
+        instructions += (
             "\n<project-and-shared-memory>\n"
             f"{deps.memory_context.strip()}\n"
             "</project-and-shared-memory>\n"
@@ -210,15 +263,7 @@ def build_agent(
         )
     if session.system_prompt.strip():
         instructions += "\nSession-specific instructions:\n" + session.system_prompt.strip() + "\n"
-    # 26：人工定义的成员分工（群组目标之外，本成员自己的职责/交付物）。
-    if getattr(deps, "member_intent", "").strip():
-        instructions += (
-            "\n<member-intent>\n"
-            "群组人工为你定义的职责/交付物（群组目标之外的分工）：\n"
-            f"{deps.member_intent.strip()}\n"
-            "这是你在本群组内的专属任务说明；与群组目标和当前消息冲突时，以当前消息为准。\n"
-            "</member-intent>\n"
-        )
+    # 结构化意图的成员分工已在记忆之前的 <group-intent> 块注入（避免意图被背景稀释）。
     if deps.group_handoff == "message":
         # 放在会话自定义提示之后：message 是用户显式选择的产品模式，必须压住
         # 编码 Agent 常见的“先检查 workspace/git”惯性，避免闲聊被改造成验收任务。

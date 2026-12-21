@@ -91,7 +91,7 @@ async def test_restart_completes_original_choice_and_cleans_routing(tmp_path, mo
 
     monkeypatch.setenv("AGENT_WORKBENCH_DATA_DIR", str(tmp_path))
     service = AppService.create()
-    model = service.save_model(ModelConfig("", "Test", "openai", "", "local"))
+    model = service.save_model(ModelConfig("", "Test", "openai", "http://127.0.0.1:0/v1", "local"))
     victim = service.create_session(name="Removed", model_config_id=model.id)
     peer = service.create_session(name="Retained", agent_id=victim.agent_id)
     sid = victim.id
@@ -137,7 +137,7 @@ async def test_pending_archive_protects_memory_after_storage_failure(tmp_path, m
 
     monkeypatch.setenv("AGENT_WORKBENCH_DATA_DIR", str(tmp_path))
     service = AppService.create()
-    model = service.save_model(ModelConfig("", "Test", "custom", "", "local"))
+    model = service.save_model(ModelConfig("", "Test", "custom", "http://127.0.0.1:0/v1", "local"))
     session = service.create_session(name="Pending archive", model_config_id=model.id)
     scope = service.memory.session_scope(session.id)
     try:

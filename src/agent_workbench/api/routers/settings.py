@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from agent_workbench.api.deps import get_log, get_service
 from agent_workbench.api.schemas import HarnessSettingPayload, SettingPayload
@@ -57,7 +57,7 @@ async def harness_usage(scope_kind: str, scope_id: str, service: AppService = De
 async def guard_events(
     session_id: str | None = None,
     turn_id: str | None = None,
-    limit: int = 200,
+    limit: int = Query(default=200, ge=1, le=500),
     service: AppService = Depends(get_service),
 ) -> dict:
     rows = service.harness_guard_events(session_id=session_id, turn_id=turn_id, limit=limit)

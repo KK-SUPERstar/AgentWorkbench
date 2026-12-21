@@ -20,6 +20,12 @@ import {
 } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
 import { DEFAULT_GROUP_HANDOFF } from './group-utils'
+import {
+  BudgetFields,
+  EMPTY_BUDGET_FIELDS,
+  budgetPayload,
+  type BudgetFieldValues,
+} from '../topology/BudgetFields'
 
 export function CreateGroupDialog({
   open,
@@ -40,6 +46,7 @@ export function CreateGroupDialog({
   const [maxRounds, setMaxRounds] = useState('0')
   const [handoff, setHandoff] = useState<'task' | 'message'>(DEFAULT_GROUP_HANDOFF)
   const [selected, setSelected] = useState<string[]>([])
+  const [budgetValues, setBudgetValues] = useState<BudgetFieldValues>(EMPTY_BUDGET_FIELDS)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -55,6 +62,7 @@ export function CreateGroupDialog({
     setMaxRounds('0')
     setHandoff(DEFAULT_GROUP_HANDOFF)
     setSelected([])
+    setBudgetValues(EMPTY_BUDGET_FIELDS)
     setError(null)
   }
 
@@ -76,6 +84,7 @@ export function CreateGroupDialog({
       const roles = Object.fromEntries(
         selected.map((agentId) => [agentId, 'speaker']),
       )
+      const budget = budgetPayload(budgetValues)
       const created = await api.createGroup({
         name: trimmedName,
         objective: objective.trim(),
@@ -84,6 +93,7 @@ export function CreateGroupDialog({
         workspace_path: workspace.trim() || null,
         max_rounds: Math.max(0, Number.parseInt(maxRounds, 10) || 0),
         handoff,
+        ...(Object.keys(budget).length > 0 ? { budget } : {}),
       })
       await queryClient.invalidateQueries({ queryKey: qk.groups })
       pushToast({ kind: 'success', title: t('group.toast.created') })
@@ -163,6 +173,7 @@ export function CreateGroupDialog({
               spellCheck={false}
             />
           </label>
+          <BudgetFields values={budgetValues} onChange={setBudgetValues} disabled={busy} />
 
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
