@@ -1,5 +1,5 @@
 import { QueryClient } from '@tanstack/react-query'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createEventDispatcher } from './dispatcher'
 import { useAppStore } from '../stores/app'
 import { useEventsStore } from '../stores/events'
@@ -128,5 +128,37 @@ describe('event dispatcher', () => {
       }),
     )
     expect(useEventsStore.getState().notices.g1 ?? []).toHaveLength(0)
+  })
+
+  it('invalidates task plan/stage queries and warns on stage escalation', () => {
+    vi.useFakeTimers()
+    try {
+      const spy = vi.spyOn(queryClient, 'invalidateQueries')
+      dispatcher.dispatch(event('stage.escalated', 's1', { task_id: 't1', stage_id: 'st1', reason: 'max_rework' }))
+      vi.advanceTimersByTime(300)
+      const keys = spy.mock.calls.map((call) => JSON.stringify((call[0] as { queryKey?: unknown })?.queryKey))
+      expect(keys).toContain(JSON.stringify(['task-plan', 't1']))
+      expect(keys).toContain(JSON.stringify(['task-stages', 't1']))
+      expect(useAppStore.getState().toasts.some((toast) => toast.title === '阶段升级，需人工处理')).toBe(true)
+      spy.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('invalidates task plan and stage queries on plan/stage events', () => {
+    vi.useFakeTimers()
+    try {
+      const spy = vi.spyOn(queryClient, 'invalidateQueries')
+      dispatcher.dispatch(event('plan.proposal_decided', null, { task_id: 't2' }))
+      dispatcher.dispatch(event('task.completed', null, { task_id: 't2' }))
+      vi.advanceTimersByTime(300)
+      const keys = spy.mock.calls.map((call) => JSON.stringify((call[0] as { queryKey?: unknown })?.queryKey))
+      expect(keys).toContain(JSON.stringify(['task-plan', 't2']))
+      expect(keys).toContain(JSON.stringify(['task-stages', 't2']))
+      spy.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

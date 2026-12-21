@@ -1034,6 +1034,10 @@ class GroupOpsMixin(GroupReadMixin):
         """
         if not group.auto_relay or group.status != "active":
             return
+        # 事件级同步：任务一旦有阶段投影，投递由 stage.unlocked/rework 反应规则驱动，
+        # 旧轮转不能再派下一棒（避免与新链路双驱动）；无阶段计划的任务保持旧行为。
+        if getattr(self, "_stage_plan_active_for_group", None) and self._stage_plan_active_for_group(group.id):
+            return
         collab = self.repo.collaborations.get(group.collaboration_id) if group.collaboration_id else None
         if collab is None or collab.status != CollaborationStatus.RUNNING.value:
             return
@@ -1901,6 +1905,8 @@ class GroupOpsMixin(GroupReadMixin):
         recovered: list[str] = []
         for group in self.repo.groups.list(status="active"):
             if not group.auto_relay or not group.collaboration_id:
+                continue
+            if getattr(self, "_stage_plan_active_for_group", None) and self._stage_plan_active_for_group(group.id):
                 continue
             collab = self.repo.collaborations.get(group.collaboration_id)
             if collab is None or collab.status != CollaborationStatus.RUNNING.value:

@@ -49,6 +49,10 @@ ALLOWED_DYNAMIC_EMIT = {
     # event_outbox row; the kind is data, not a literal, so it cannot be registered
     # statically. Rows are only written by the same transaction as the business state.
     ("runtime/outbox.py", "drain_outbox"),
+    # ``TaskPlanningService._emit(kind, payload, ...)`` fans out the registered
+    # plan.* / stage.* / artifact.* / review.* / task.completed kinds; every kind
+    # is validated against the planning/stage event sets at the call site.
+    ("runtime/task_planning.py", "_emit"),
 }
 SIZE_TARGETS = {
     "application/service.py": 400,

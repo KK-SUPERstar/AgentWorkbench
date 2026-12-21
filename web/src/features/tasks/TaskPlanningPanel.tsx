@@ -1,0 +1,744 @@
+import { useEffect, useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import {
+  Clock3,
+  GitBranch,
+  Lock,
+  LockOpen,
+  Pencil,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  Unlock,
+  X,
+} from 'lucide-react'
+import { api } from '../../api/endpoints'
+import { qk, useTaskPlan, useTaskStages } from '../../api/queries'
+import type { PlanItem, StageItem } from '../../api/types'
+import { useAppStore } from '../../stores/app'
+import { useT } from '../../lib/i18n'
+import { formatTime } from '../../lib/utils'
+import { Badge } from '../../components/ui/badge'
+import { Button } from '../../components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '../../components/ui/dialog'
+import { Panel, SectionTitle } from '../../components/ui/page'
+import {
+  buildBaselinePayload,
+  buildDecisionPayload,
+  eventDotTone,
+  eventSummary,
+  eventTone,
+  reviewReason,
+  stageStatusTone,
+} from './task-planning-utils'
+
+interface Props {
+  taskId: string
+  sessionIds: string[]
+  ownerSessionId?: string | null
+  sessionNameById: Map<string, string>
+}
+
+type DraftItem = { id?: string; title: string; criteria: string }
+type DecisionKind = 'pass' | 'rework' | 'reject'
+
+const inputClass =
+  'w-full rounded-md border border-border bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg outline-none placeholder:text-fg-subtle focus:border-[var(--border-focus)]'
+
+export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionNameById }: Props) {
+  const t = useT()
+  const queryClient = useQueryClient()
+  const plan = useTaskPlan(taskId)
+  const stagesQuery = useTaskStages(taskId)
+  const pushToast = useAppStore((state) => state.pushToast)
+
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState<DraftItem[]>([])
+  const [rejecting, setRejecting] = useState<string | null>(null)
+  const [rejectReason, setRejectReason] = useState('')
+
+  const [artifactStage, setArtifactStage] = useState<string | null>(null)
+  const [artifactRef, setArtifactRef] = useState('')
+  const [artifactSummary, setArtifactSummary] = useState('')
+
+  const [decisionStage, setDecisionStage] = useState<StageItem | null>(null)
+  const [decision, setDecision] = useState<DecisionKind>('pass')
+  const [feedback, setFeedback] = useState('')
+  const [rollbackTo, setRollbackTo] = useState('')
+  const [replan, setReplan] = useState(false)
+
+  useEffect(() => {
+    setError(null)
+    setEditing(false)
+  }, [taskId])
+
+  async function refresh() {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: qk.taskPlan(taskId) }),
+      queryClient.invalidateQueries({ queryKey: qk.taskStages(taskId) }),
+      queryClient.invalidateQueries({ queryKey: qk.task(taskId) }),
+      queryClient.invalidateQueries({ queryKey: ['tasks'] }),
+    ])
+  }
+
+  async function run(action: () => Promise<unknown>, okMessage?: string) {
+    setBusy(true)
+    setError(null)
+    try {
+      await action()
+      await refresh()
+      if (okMessage) pushToast({ kind: 'success', title: okMessage })
+      return true
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(t('planning.errorPrefix', { error: message }))
+      pushToast({ kind: 'error', title: t('planning.errorPrefix', { error: message }) })
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const planData = plan.data
+  const baseline = planData?.baseline ?? null
+  const locked = Boolean(planData?.locked)
+  const items = planData?.items ?? []
+  const proposals = planData?.proposals ?? []
+  const superseded = planData?.superseded ?? []
+  const history = planData?.baseline_history ?? []
+  const stageData = stagesQuery.data
+  const stageList = useMemo(
+    () => [...(stageData?.stages ?? [])].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)),
+    [stageData?.stages],
+  )
+  const events = stageData?.events ?? []
+  const awaiting = stageList.find((stage) => stage.status === 'awaiting_review')
+  const reworking = stageList.find((stage) => stage.status === 'reworking')
+  const escalated = stageList.find((stage) => stage.status === 'escalated' || stage.status === 'rejected')
+
+  const producerDefault = ownerSessionId || sessionIds[0] || ''
+  const reviewerDefault = sessionIds.find((sid) => sid !== producerDefault) || producerDefault
+  const sessionLabel = (sid?: string | null) => (sid ? sessionNameById.get(sid) ?? sid : '—')
+
+  function beginEdit() {
+    const source = (baseline?.items ?? items).map((item) => ({
+      id: item.id,
+      title: item.title,
+      criteria: item.criteria ?? '',
+    }))
+    setDraft(source.length ? source : [{ title: '', criteria: '' }])
+    setEditing(true)
+  }
+
+  async function saveBaseline() {
+    const payload = buildBaselinePayload(draft)
+    if (payload.items.length === 0) {
+      setError(t('planning.emptyTitle'))
+      return
+    }
+    const ok = await run(
+      () => api.setTaskPlanBaseline(taskId, payload),
+      t('planning.saved'),
+    )
+    if (ok) setEditing(false)
+  }
+
+  async function submitArtifact() {
+    if (!artifactStage) return
+    const ok = await run(
+      () => api.submitTaskStageArtifact(taskId, artifactStage, {
+        ref: artifactRef.trim(),
+        summary: artifactSummary.trim(),
+        request_review: true,
+      }),
+      t('planning.reviewRequested'),
+    )
+    if (ok) {
+      setArtifactStage(null)
+      setArtifactRef('')
+      setArtifactSummary('')
+    }
+  }
+
+  function openDecision(stage: StageItem, kind: DecisionKind) {
+    setDecisionStage(stage)
+    setDecision(kind)
+    setFeedback('')
+    setReplan(false)
+    const previous = stageList.find((candidate) => (candidate.seq ?? 0) < (stage.seq ?? 0))
+    setRollbackTo(previous?.stage_id ?? '')
+  }
+
+  async function submitDecision() {
+    if (!decisionStage) return
+    const payload = buildDecisionPayload(decisionStage, decision, feedback, rollbackTo, replan)
+    const ok = await run(
+      () => api.decideTaskStage(taskId, decisionStage.stage_id, payload),
+      t('planning.stageSaved'),
+    )
+    if (ok) setDecisionStage(null)
+  }
+
+  if (plan.isLoading && !plan.data) {
+    return null
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      <Panel className="flex flex-col gap-4 px-4 py-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <SectionTitle>{t('planning.title')}</SectionTitle>
+            <p className="mt-1 text-[11px] leading-relaxed text-fg-subtle">{t('planning.hint')}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {baseline ? (
+              <Badge variant={locked ? 'warning' : 'success'}>
+                {locked ? <Lock size={11} className="mr-1 inline" /> : <LockOpen size={11} className="mr-1 inline" />}
+                {t('planning.version', { version: baseline.version })}
+              </Badge>
+            ) : null}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || !baseline}
+              onClick={() => run(() => api.lockTaskPlan(taskId, { locked: !locked }), t('planning.saved'))}
+            >
+              {locked ? <LockOpen size={13} /> : <Lock size={13} />}
+              {locked ? t('planning.unlock') : t('planning.lock')}
+            </Button>
+            <Button size="sm" variant="default" disabled={busy || locked} onClick={beginEdit}>
+              <Pencil size={13} /> {t('planning.edit')}
+            </Button>
+          </div>
+        </div>
+
+        {error ? (
+          <p className="rounded-md border border-danger/40 bg-danger-dim px-2.5 py-1.5 text-[11px] text-danger">{error}</p>
+        ) : null}
+        {locked ? (
+          <p className="rounded-md border border-warning/40 bg-warning-dim px-2.5 py-1.5 text-[11px] text-warning">
+            {t('planning.lockedHint')}
+          </p>
+        ) : null}
+
+        {editing ? (
+          <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 p-3">
+            <div className="text-[12px] font-medium text-fg">{t('planning.edit')}</div>
+            {draft.map((row, index) => (
+              <div key={row.id ?? `new-${index}`} className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                <input
+                  className={inputClass}
+                  value={row.title}
+                  placeholder={t('planning.titlePh')}
+                  onChange={(event) => {
+                    const next = [...draft]
+                    next[index] = { ...row, title: event.target.value }
+                    setDraft(next)
+                  }}
+                />
+                <input
+                  className={inputClass}
+                  value={row.criteria}
+                  placeholder={t('planning.criteriaPh')}
+                  onChange={(event) => {
+                    const next = [...draft]
+                    next[index] = { ...row, criteria: event.target.value }
+                    setDraft(next)
+                  }}
+                />
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={t('planning.cancel')}
+                  onClick={() => setDraft(draft.filter((_, idx) => idx !== index))}
+                >
+                  <Trash2 size={13} />
+                </Button>
+              </div>
+            ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setDraft([...draft, { title: '', criteria: '' }])}>
+                <Plus size={13} /> {t('planning.addItem')}
+              </Button>
+              <Button size="sm" variant="default" disabled={busy} onClick={() => void saveBaseline()}>
+                {t('planning.save')}
+              </Button>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(false)}>
+                {t('planning.cancel')}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_290px]">
+          {/* 主区：人类基线与 Agent 迭代合并视图 */}
+          <div className="flex min-w-0 flex-col gap-3">
+            <div className="text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
+              {t('planning.merged')}
+            </div>
+            {!baseline && items.length === 0 ? (
+              <p className="rounded-lg border border-dashed border-border px-3 py-4 text-[12px] text-fg-subtle">
+                {t('planning.empty')}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {items.map((item) => (
+                  <PlanItemRow key={item.id} item={item} t={t} locked={locked} busy={busy} onLock={(next) => void run(() => api.lockTaskPlan(taskId, { locked: next, item_id: item.id }), t('planning.saved'))} />
+                ))}
+              </ul>
+            )}
+
+            <div className="mt-2 border-t border-border pt-3">
+              <div className="text-[11px] font-medium text-fg-muted">
+                {t('planning.proposals', { count: proposals.length })}
+              </div>
+              {proposals.length === 0 ? (
+                <p className="mt-1 text-[11px] text-fg-subtle">{t('planning.noProposals')}</p>
+              ) : (
+                <ul className="mt-2 flex flex-col gap-2">
+                  {proposals.map((item) => (
+                    <li key={item.id} className="rounded-lg border border-accent/40 bg-accent-dim/40 px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="accent" className="text-[10px]">{t('planning.source.agent')}</Badge>
+                        <span className="text-[12px] font-medium text-fg">{item.title}</span>
+                        <span className="text-[10px] text-fg-subtle">
+                          {String((item.patch as Record<string, unknown> | undefined)?.action ?? 'add')} · {t('planning.revision', { revision: item.revision ?? 1 })}
+                        </span>
+                      </div>
+                      {item.criteria ? <p className="mt-1 text-[11px] text-fg-muted">{item.criteria}</p> : null}
+                      {item.reason ? <p className="mt-1 text-[11px] text-fg-subtle">{t('planning.reason')}: {item.reason}</p> : null}
+                      {rejecting === item.id ? (
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <input
+                            className={inputClass}
+                            value={rejectReason}
+                            placeholder={t('planning.reason')}
+                            onChange={(event) => setRejectReason(event.target.value)}
+                          />
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={busy}
+                            onClick={() => {
+                              void run(
+                                () => api.decideTaskPlanProposal(taskId, item.id, { decision: 'reject', reason: rejectReason.trim() }),
+                                t('planning.saved'),
+                              ).then((ok) => {
+                                if (ok) setRejecting(null)
+                              })
+                            }}
+                          >
+                            {t('planning.reject')}
+                          </Button>
+                          <Button size="sm" variant="ghost" onClick={() => setRejecting(null)}>
+                            <X size={12} />
+                          </Button>
+                        </div>
+                      ) : (
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="default"
+                            disabled={busy}
+                            onClick={() => void run(() => api.decideTaskPlanProposal(taskId, item.id, { decision: 'accept' }), t('planning.saved'))}
+                          >
+                            {t('planning.approve')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={busy}
+                            onClick={() => {
+                              setRejectReason('')
+                              setRejecting(item.id)
+                            }}
+                          >
+                            {t('planning.reject')}
+                          </Button>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {superseded.length > 0 ? (
+              <div className="mt-2 border-t border-border pt-3">
+                <div className="text-[11px] font-medium text-fg-subtle">
+                  {t('planning.superseded', { count: superseded.length })}
+                </div>
+                <ul className="mt-1.5 flex flex-col gap-1">
+                  {superseded.map((item) => (
+                    <li key={item.id} className="flex flex-wrap items-center gap-2 text-[11px] text-fg-subtle">
+                      <span className="line-through">{item.title}</span>
+                      <Badge variant="neutral" className="text-[9px]">
+                        {item.source === 'agent' ? t('planning.source.agent') : t('planning.source.human')} · {t('planning.revision', { revision: item.revision ?? 1 })}
+                      </Badge>
+                      {item.reason ? <span className="truncate">— {item.reason}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+
+          {/* 右侧：只读基线 + 历史 + 锁定 */}
+          <aside className="flex min-w-0 flex-col gap-3 rounded-lg border border-border bg-surface-2/60 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[12px] font-medium text-fg">
+                <ShieldCheck size={14} /> {t('planning.baseline')}
+              </span>
+              {baseline ? (
+                <Badge variant={locked ? 'warning' : 'neutral'} className="text-[10px]">
+                  {t('planning.version', { version: baseline.version })}
+                </Badge>
+              ) : null}
+            </div>
+            {!baseline ? (
+              <p className="text-[11px] text-fg-subtle">{t('planning.empty')}</p>
+            ) : (
+              <>
+                <p className="text-[10px] text-fg-subtle">
+                  {baseline.created_by ?? 'human'} · {baseline.created_at ? formatTime(baseline.created_at) : ''}
+                </p>
+                <ul className="flex flex-col gap-2">
+                  {(baseline.items ?? []).map((item) => (
+                    <li key={item.id} className="rounded-md border border-border bg-surface-1 px-2.5 py-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-[12px] font-medium text-fg">{item.title}</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          aria-label={item.locked ? t('planning.unlock') : t('planning.lock')}
+                          className="shrink-0 text-fg-subtle hover:text-fg disabled:opacity-40"
+                          onClick={() => void run(() => api.lockTaskPlan(taskId, { locked: !item.locked, item_id: item.id }), t('planning.saved'))}
+                        >
+                          {item.locked ? <Lock size={12} /> : <Unlock size={12} />}
+                        </button>
+                      </div>
+                      {item.criteria ? <p className="mt-1 text-[11px] leading-relaxed text-fg-muted">{item.criteria}</p> : null}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            {history.length > 0 ? (
+              <div className="border-t border-border pt-2">
+                <div className="text-[11px] font-medium text-fg-muted">{t('planning.history')}</div>
+                <ul className="mt-1.5 flex flex-col gap-1">
+                  {history.map((entry) => (
+                    <li key={entry.id} className="flex items-center justify-between gap-2 text-[10px] text-fg-subtle">
+                      <span>{t('planning.version', { version: entry.version })}{entry.is_current ? ' · current' : ''}</span>
+                      <span>{entry.item_count ?? 0} 项 · {entry.locked ? t('planning.locked') : t('planning.unlocked')}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </aside>
+        </div>
+      </Panel>
+
+      <Panel className="flex flex-col gap-3 px-4 py-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <SectionTitle hint={t('planning.stageHint')}>
+              <GitBranch size={14} className="mr-1 inline" /> {t('planning.stageTitle')}
+            </SectionTitle>
+            <p className="mt-1 text-[11px] text-fg-subtle">
+              {t('planning.stageHint')}
+              {stageData?.stream_version ? ` · ${t('planning.streamVersion', { version: stageData.stream_version })}` : ''}
+            </p>
+          </div>
+          {!stageData?.has_stage_plan ? (
+            <Button
+              size="sm"
+              variant="default"
+              disabled={busy || items.length === 0}
+              onClick={() => void run(
+                () => api.setTaskStages(taskId, {
+                  from_baseline: true,
+                  producer_session_id: producerDefault || null,
+                  reviewer_session_id: reviewerDefault || null,
+                }),
+                t('planning.stageSaved'),
+              )}
+            >
+              <GitBranch size={13} /> {t('planning.planStages')}
+            </Button>
+          ) : null}
+        </div>
+
+        {awaiting ? (
+          <p className="rounded-md border border-warning/40 bg-warning-dim px-2.5 py-1.5 text-[11px] text-warning">
+            {t('planning.awaiting', { stage: awaiting.title ?? awaiting.stage_id, revision: awaiting.current_revision ?? 1 })}
+          </p>
+        ) : null}
+        {reworking ? (
+          <p className="rounded-md border border-warning/40 bg-warning-dim px-2.5 py-1.5 text-[11px] text-warning">
+            {t('planning.reworkNotice', { stage: reworking.title ?? reworking.stage_id, attempt: reworking.attempt ?? 0 })}
+          </p>
+        ) : null}
+        {escalated ? (
+          <p className="rounded-md border border-danger/40 bg-danger-dim px-2.5 py-1.5 text-[11px] text-danger">
+            {t('planning.escalated', { stage: escalated.title ?? escalated.stage_id })}
+          </p>
+        ) : null}
+
+        {stageList.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-border px-3 py-4 text-[12px] text-fg-subtle">
+            {t('planning.noStages')}
+          </p>
+        ) : (
+          <ul className="grid gap-3 lg:grid-cols-2">
+            {stageList.map((stage) => {
+              const activeProducer = stage.status === 'unlocked' || stage.status === 'in_progress' || stage.status === 'reworking'
+              const canRecover = stage.status === 'escalated' || stage.status === 'rejected'
+              const latestReview = (stage.reviews ?? []).slice(-1)[0]
+              return (
+                <li key={stage.stage_id} className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 px-3 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="text-[10px] text-fg-subtle">#{stage.seq ?? '?'}</span>
+                      <span className="truncate text-[12px] font-medium text-fg">{stage.title ?? stage.stage_id}</span>
+                    </span>
+                    <Badge variant={stageStatusTone(stage.status)} className="text-[10px]">{stage.status}</Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-fg-subtle">
+                    <Badge variant="neutral" className="text-[9px]">{t('planning.revision', { revision: stage.current_revision ?? 0 })}</Badge>
+                    <span>{t('planning.attempt', { attempt: stage.attempt ?? 0, max: stage.max_rework ?? 0 })}</span>
+                    <span>{t('planning.producer')}: {sessionLabel(stage.producer_session_id)}</span>
+                    <span>{t('planning.reviewer')}: {sessionLabel(stage.reviewer_session_id)}</span>
+                  </div>
+                  {stage.depends_on && stage.depends_on.length > 0 ? (
+                    <p className="text-[10px] text-fg-subtle">{t('planning.depends')}: {stage.depends_on.join(', ')}</p>
+                  ) : null}
+                  {(stage.exit_criteria ?? []).length > 0 ? (
+                    <ul className="list-disc pl-4 text-[11px] leading-relaxed text-fg-muted">
+                      {(stage.exit_criteria ?? []).map((criterion, idx) => <li key={idx}>{criterion}</li>)}
+                    </ul>
+                  ) : null}
+                  {(stage.artifacts ?? []).length > 0 ? (
+                    <div className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5">
+                      <div className="text-[10px] font-medium text-fg-muted">{t('planning.submitArtifact')} ({stage.artifacts?.length})</div>
+                      {(stage.artifacts ?? []).slice(-2).map((artifact) => (
+                        <p key={`${artifact.revision}`} className="mt-0.5 text-[10px] text-fg-subtle">
+                          rev {artifact.revision} · {artifact.ref || '—'} {artifact.summary ? `· ${artifact.summary}` : ''}
+                        </p>
+                      ))}
+                    </div>
+                  ) : null}
+                  {latestReview ? (
+                    <p className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[10px] text-fg-muted">
+                      {latestReview.decision} · rev {latestReview.revision}
+                      {reviewReason(latestReview.feedback) ? ` · ${reviewReason(latestReview.feedback)}` : ''}
+                    </p>
+                  ) : null}
+                  <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+                    {activeProducer ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          setArtifactStage(stage.stage_id)
+                          setArtifactRef('')
+                          setArtifactSummary('')
+                        }}
+                      >
+                        {t('planning.submitArtifact')}
+                      </Button>
+                    ) : null}
+                    {stage.status === 'awaiting_review' ? (
+                      <>
+                        <Button size="sm" variant="default" disabled={busy} onClick={() => openDecision(stage, 'pass')}>
+                          {t('planning.pass')}
+                        </Button>
+                        <Button size="sm" variant="secondary" disabled={busy} onClick={() => openDecision(stage, 'rework')}>
+                          {t('planning.rework')}
+                        </Button>
+                        <Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => openDecision(stage, 'reject')}>
+                          {t('planning.rejectStage')}
+                        </Button>
+                      </>
+                    ) : null}
+                    {canRecover ? (
+                      <Button
+                        size="sm"
+                        variant="default"
+                        disabled={busy}
+                        onClick={() => void run(() => api.resumeTaskStage(taskId, stage.stage_id, {}), t('planning.stageSaved'))}
+                      >
+                        <RotateCcw size={13} /> {t('planning.resume')}
+                      </Button>
+                    ) : null}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+
+        <div className="border-t border-border pt-3">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-muted">
+            <Clock3 size={13} /> {t('planning.eventTimeline', { count: events.length })}
+          </div>
+          {events.length === 0 ? (
+            <p className="mt-1 text-[11px] text-fg-subtle">{t('planning.noEvents')}</p>
+          ) : (
+            <ol className="mt-2 flex flex-col gap-1.5">
+              {[...events].reverse().map((event) => (
+                <li key={event.event_id ?? `${event.seq}`} className="flex items-start gap-2 text-[11px]">
+                  <span className={`mt-1.5 size-2 shrink-0 rounded-full ${eventDotTone(event.kind, event)}`} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[10px] text-fg-subtle">#{event.seq}</span>
+                      <Badge variant={eventTone(event.kind)} className="text-[9px]">{event.kind}</Badge>
+                      {event.revision ? <Badge variant="neutral" className="text-[9px]">rev {event.revision}</Badge> : null}
+                      <span className="text-[10px] text-fg-subtle">{event.actor_source ?? 'system'}{event.actor_session_id ? ` · ${sessionLabel(event.actor_session_id)}` : ''}</span>
+                      <span className="text-[10px] text-fg-subtle">{event.created_at ? formatTime(event.created_at) : ''}</span>
+                    </div>
+                    <p className="mt-0.5 break-words text-[11px] leading-relaxed text-fg-muted">{eventSummary(event)}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      </Panel>
+
+      <Dialog open={Boolean(artifactStage)} onOpenChange={(open) => { if (!open) setArtifactStage(null) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t('planning.submitArtifact')}</DialogTitle>
+            <DialogDescription>{artifactStage}</DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2 px-5 py-4">
+            <input
+              className={inputClass}
+              value={artifactRef}
+              placeholder={t('planning.artifactRef')}
+              onChange={(event) => setArtifactRef(event.target.value)}
+            />
+            <textarea
+              className={`${inputClass} min-h-[92px]`}
+              value={artifactSummary}
+              placeholder={t('planning.artifactSummary')}
+              onChange={(event) => setArtifactSummary(event.target.value)}
+            />
+            <div className="flex justify-end gap-2 pt-1">
+              <Button size="sm" variant="ghost" onClick={() => setArtifactStage(null)}>{t('planning.cancel')}</Button>
+              <Button size="sm" variant="default" disabled={busy || !artifactRef.trim()} onClick={() => void submitArtifact()}>
+                {busy ? t('planning.busy') : t('planning.confirm')}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(decisionStage)} onOpenChange={(open) => { if (!open) setDecisionStage(null) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t(`planning.${decision === 'pass' ? 'pass' : decision === 'rework' ? 'rework' : 'rejectStage'}`)}</DialogTitle>
+            <DialogDescription>
+              {decisionStage?.title ?? decisionStage?.stage_id} · {t('planning.revision', { revision: decisionStage?.current_revision ?? 0 })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2 px-5 py-4">
+            <textarea
+              className={`${inputClass} min-h-[84px]`}
+              value={feedback}
+              placeholder={t('planning.feedback')}
+              onChange={(event) => setFeedback(event.target.value)}
+            />
+            {decision === 'reject' ? (
+              <>
+                <label className="flex flex-col gap-1 text-[11px] text-fg-muted">
+                  {t('planning.rollbackTo')}
+                  <select className={inputClass} value={rollbackTo} onChange={(event) => setRollbackTo(event.target.value)}>
+                    <option value="">—</option>
+                    {stageList
+                      .filter((candidate) => candidate.stage_id !== decisionStage?.stage_id)
+                      .map((candidate) => (
+                        <option key={candidate.stage_id} value={candidate.stage_id}>
+                          #{candidate.seq} {candidate.title ?? candidate.stage_id}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-2 text-[11px] text-fg-muted">
+                  <input type="checkbox" checked={replan} onChange={(event) => setReplan(event.target.checked)} />
+                  {t('planning.replan')}
+                </label>
+              </>
+            ) : null}
+            <div className="flex justify-end gap-2 pt-1">
+              <Button size="sm" variant="ghost" onClick={() => setDecisionStage(null)}>{t('planning.cancel')}</Button>
+              <Button size="sm" variant="default" disabled={busy} onClick={() => void submitDecision()}>
+                {busy ? t('planning.busy') : t('planning.confirm')}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}
+
+function PlanItemRow({
+  item,
+  t,
+  locked,
+  busy,
+  onLock,
+}: {
+  item: PlanItem
+  t: ReturnType<typeof useT>
+  locked: boolean
+  busy: boolean
+  onLock: (next: boolean) => void
+}) {
+  return (
+    <li className="rounded-lg border border-border bg-surface-2 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge variant={item.source === 'agent' ? 'accent' : 'success'} className="text-[10px]">
+          {item.source === 'agent' ? t('planning.source.agent') : t('planning.source.human')}
+        </Badge>
+        <span className="text-[12px] font-medium text-fg">{item.title}</span>
+        {item.revision && item.revision > 1 ? (
+          <Badge variant="neutral" className="text-[9px]">{t('planning.revision', { revision: item.revision })}</Badge>
+        ) : null}
+        {item.status ? <Badge variant="neutral" className="text-[9px]">{item.status}</Badge> : null}
+        {item.locked || locked ? <Lock size={11} className="text-warning" /> : null}
+        {!locked && item.source === 'human' ? (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={item.locked ? t('planning.unlock') : t('planning.lock')}
+            className="ml-auto text-fg-subtle hover:text-fg"
+            onClick={() => onLock(!item.locked)}
+          >
+            {item.locked ? <Unlock size={12} /> : <Lock size={12} />}
+          </button>
+        ) : null}
+      </div>
+      {item.criteria ? <p className="mt-1 text-[11px] leading-relaxed text-fg-muted">{item.criteria}</p> : null}
+      {item.source === 'agent' && item.reason ? (
+        <p className="mt-1 text-[10px] text-fg-subtle">{t('planning.reason')}: {item.reason}{item.parent_item_id ? ` · parent ${item.parent_item_id}` : ''}</p>
+      ) : null}
+    </li>
+  )
+}
+

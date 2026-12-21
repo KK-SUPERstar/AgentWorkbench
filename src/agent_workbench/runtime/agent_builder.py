@@ -129,6 +129,7 @@ def build_agent(
             deps.group_verdict is not None
             or deps.group_intent_signal is not None
         ),
+        planning_mode=bool(getattr(deps, "planning", None) is not None and getattr(deps, "planning_task_id", None)),
     )
     tools = [registry.callable_for(spec.name) for spec in specs]
 
@@ -300,6 +301,14 @@ def build_agent(
             "Pinned facts come from runtime tables (open signals, goals, done-criteria, "
             "written paths, verification results). Treat them as authoritative alongside "
             "raw tool results; if a compressed summary conflicts with them, pinned facts win.\n"
+        )
+    if str(getattr(deps, "stage_context", "") or "").strip():
+        instructions += (
+            "\n" + str(deps.stage_context).strip() + "\n"
+            "Stage events are the source of truth; revisions are locked (never reuse an old revision). "
+            "The human baseline is immutable: use propose_plan_update for plan changes (locked entries "
+            "become pending-approval proposals). Producers submit artifacts and request review; only "
+            "the bound reviewer decides pass/rework/reject. Rework feedback history must be applied.\n"
         )
     if deps.memory_context.strip():
         instructions += (

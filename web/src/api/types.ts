@@ -279,6 +279,141 @@ export interface Task {
   [key: string]: unknown
 }
 
+export interface PlanItem {
+  id: string
+  task_id?: string
+  baseline_id?: string | null
+  baseline_item_id?: string | null
+  title: string
+  criteria?: string
+  status?: string
+  source?: 'human' | 'agent' | string
+  parent_item_id?: string | null
+  parent_revision?: number
+  revision?: number
+  approval_status?: string
+  reason?: string
+  patch?: Record<string, unknown>
+  superseded_by?: string | null
+  locked?: boolean
+  seq?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface PlanBaseline {
+  id: string
+  task_id?: string
+  version: number
+  items: PlanItem[]
+  created_by?: string
+  created_at?: string
+  locked?: boolean
+  is_current?: boolean
+}
+
+export interface PlanBaselineHistoryEntry {
+  id: string
+  version: number
+  created_by?: string
+  created_at?: string
+  locked?: boolean
+  is_current?: boolean
+  item_count?: number
+}
+
+export interface PlanEvent {
+  id?: string
+  event_id?: string
+  task_id?: string
+  seq?: number
+  kind: string
+  source?: string
+  actor?: string
+  correlation_id?: string | null
+  caused_by?: string | null
+  payload?: Json
+  created_at?: string
+}
+
+export interface TaskPlan {
+  task_id: string
+  baseline: PlanBaseline | null
+  baseline_history: PlanBaselineHistoryEntry[]
+  items: PlanItem[]
+  proposals: PlanItem[]
+  superseded: PlanItem[]
+  locked: boolean
+  plan_events: PlanEvent[]
+}
+
+export interface StageArtifact {
+  stage_id?: string
+  revision?: number
+  ref?: string
+  summary?: string
+  actor_session_id?: string
+  created_at?: string
+}
+
+export interface StageReview {
+  id?: string
+  stage_id?: string
+  revision?: number
+  decision?: string
+  feedback?: Json | string
+  actor?: string
+  event_id?: string
+  created_at?: string
+}
+
+export interface StageItem {
+  stage_id: string
+  task_id?: string
+  plan_item_id?: string | null
+  seq?: number
+  title?: string
+  status: string
+  attempt?: number
+  reject_count?: number
+  max_rework?: number
+  max_reject?: number
+  current_revision?: number
+  producer_session_id?: string | null
+  reviewer_session_id?: string | null
+  exit_criteria?: string[]
+  depends_on?: string[]
+  rollback_to_stage_id?: string | null
+  artifacts?: StageArtifact[]
+  reviews?: StageReview[]
+  updated_at?: string
+}
+
+export interface StageEvent {
+  event_id?: string
+  stream_id?: string
+  seq?: number
+  kind: string
+  actor_session_id?: string | null
+  actor_source?: string
+  correlation_id?: string | null
+  caused_by?: string | null
+  revision?: number | null
+  payload?: Json
+  created_at?: string
+}
+
+export interface StageSync {
+  task_id: string
+  task_status?: string | null
+  stream_id?: string
+  stream_version?: number
+  stages: StageItem[]
+  events: StageEvent[]
+  completed?: boolean
+  has_stage_plan?: boolean
+}
+
 export interface Collaboration {
   id: string
   mode?: string

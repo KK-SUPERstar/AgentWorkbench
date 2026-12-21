@@ -271,10 +271,25 @@ class ExecutionPipeline:
             group_verdict = _report
 
             async def _done_criteria(satisfied: bool, evidence: str = "") -> dict[str, Any]:
-                return self.manager.record_done_criteria_report(
+                result = self.manager.record_done_criteria_report(
                     group.id, session.id, turn.id,
                     satisfied=satisfied, evidence=evidence,
                 )
+                planning_service = getattr(self.manager, "planning", None)
+                if planning_service is not None and group.task_id:
+                    try:
+                        stage_result = await planning_service.record_artifact_from_done_criteria(
+                            group.task_id, session_id=session.id,
+                            evidence=evidence, satisfied=satisfied, turn_id=turn.id,
+                        )
+                        if stage_result is not None:
+                            result = {**result, "stage_sync": stage_result}
+                    except Exception as exc:  # noqa: BLE001 - legacy D-1 result must survive
+                        self.event_bus.emit(
+                            "error", self.session_id,
+                            message=f"阶段事件联动失败：{redact(str(exc))}",
+                        )
+                return result
 
             done_criteria_report = _done_criteria
             if group.workspace_path:
@@ -389,6 +404,25 @@ class ExecutionPipeline:
             for key, value in (group_tool_policy.get("permissions") or {}).items():
                 effective_permissions[str(key)] = bool(value)
 
+        planning_service = getattr(self.manager, "planning", None)
+        planning_task_id = turn.task_id or (group.task_id if group is not None else None)
+        if not planning_task_id and relay_collaboration_id:
+            relay_collab = self.repo.collaborations.get(relay_collaboration_id)
+            planning_task_id = relay_collab.task_id if relay_collab is not None else None
+        stage_context = ""
+        if planning_service is not None and planning_task_id:
+            try:
+                stage_sync = planning_service.get_stage_sync(planning_task_id)
+                if stage_sync.get("stages"):
+                    from agent_workbench.runtime.task_planning import render_stage_context
+                    stage_context = render_stage_context(
+                        stage_sync, session.id,
+                        plan=planning_service.get_task_plan(planning_task_id),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self.event_bus.emit(
+                    "error", self.session_id, message=f"阶段上下文注入失败：{redact(str(exc))}",
+                )
         ctx_manager = getattr(self.manager, "context_manager", None)
         pinned_facts = ""
         if ctx_manager is not None:
@@ -432,6 +466,9 @@ class ExecutionPipeline:
             canvas_service=getattr(self.manager, "canvas_service", None),
             context_manager=ctx_manager,
             pinned_facts=pinned_facts,
+            planning=planning_service,
+            planning_task_id=planning_task_id,
+            stage_context=stage_context,
         )
         # 结构化意图审计：把本轮实际注入的总目标 / 成员意图 / 本轮 ask /
         # 完成判据写入 context_manifests.intent_audit_json；结构化意图缺

@@ -244,6 +244,37 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
       }
       return
     }
+    if (
+      kind.startsWith('plan.') ||
+      kind.startsWith('stage.') ||
+      kind.startsWith('artifact.') ||
+      kind.startsWith('review.') ||
+      kind === 'task.completed'
+    ) {
+      invalidate(['tasks'], 120)
+      const taskId = asString(data.task_id)
+      if (taskId) {
+        invalidate(qk.task(taskId), 200)
+        invalidate(qk.taskPlan(taskId), 100)
+        invalidate(qk.taskStages(taskId), 100)
+      }
+      if (kind === 'task.completed') invalidate(qk.recovery, 300)
+      if (kind === 'stage.escalated') {
+        store().pushToast({
+          kind: 'warning',
+          title: '阶段升级，需人工处理',
+          detail: [asString(data.stage_id), asString(data.reason)].filter(Boolean).join(' · ') || undefined,
+        })
+      }
+      if (kind === 'stage.awaiting_review_timeout') {
+        store().pushToast({
+          kind: 'warning',
+          title: '阶段评审超时',
+          detail: asString(data.stage_id) ?? undefined,
+        })
+      }
+      return
+    }
 
     switch (kind) {
       case 'turn_started':

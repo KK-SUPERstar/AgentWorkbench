@@ -59,6 +59,7 @@ class ToolSpec:
     parallel_safe: bool = True
     requires_collaboration: bool = False
     requires_group: bool = False
+    requires_planning: bool = False
     capability: str = "workspace"
     summary: str = ""
     source: str = "local"
@@ -168,6 +169,7 @@ class ToolRegistry:
         workspace: Path | None,
         collaboration_mode: str | None,
         group_mode: bool = False,
+        planning_mode: bool = False,
     ) -> list[ToolSpec]:
         """Resolve the specs a session may use, mirroring the old inline gates."""
         selected: list[ToolSpec] = []
@@ -175,6 +177,8 @@ class ToolRegistry:
             if not spec.executable:
                 continue
             if spec.requires_group and not group_mode:
+                continue
+            if spec.requires_planning and not planning_mode:
                 continue
             if spec.requires_collaboration and collaboration_mode != "active":
                 continue
@@ -250,6 +254,12 @@ def build_default_registry() -> ToolRegistry:
         ask_user,
         budget_self_check,
         run_verification,
+    )
+    from agent_workbench.tools.task_planning_tools import (
+        decide_stage_review,
+        propose_plan_update,
+        request_stage_review,
+        submit_stage_artifact,
     )
     from agent_workbench.tools.workspace_tools import (
         apply_patch,
@@ -364,6 +374,27 @@ def build_default_registry() -> ToolRegistry:
             name="run_verification", func=run_verification, permission="terminal",
             side_effect=True, timeout_s=None, capability="terminal",
             summary="Run a unified test/lint/typecheck verification with auto-detected command.",
+        ),
+        # ---- 双层任务规划 + 事件级阶段同步（仅规划任务上下文暴露）----------
+        ToolSpec(
+            name="propose_plan_update", func=propose_plan_update, permission="read",
+            requires_planning=True, side_effect=True, capability="task_planning",
+            summary="Propose add/revise/drop on the task plan (agent iteration; baseline immutable).",
+        ),
+        ToolSpec(
+            name="submit_stage_artifact", func=submit_stage_artifact, permission="read",
+            requires_planning=True, side_effect=True, capability="task_planning",
+            summary="Submit a stage artifact under revision lock (artifact.submitted).",
+        ),
+        ToolSpec(
+            name="request_stage_review", func=request_stage_review, permission="read",
+            requires_planning=True, side_effect=True, capability="task_planning",
+            summary="Request review for the current stage revision (review.requested).",
+        ),
+        ToolSpec(
+            name="decide_stage_review", func=decide_stage_review, permission="read",
+            requires_planning=True, side_effect=True, capability="task_planning",
+            summary="Submit a bound review decision: pass / rework / reject (review.decided).",
         ),
         # ---- 画布 / 代码图谱（规格 §9）------------------------------------
         ToolSpec(

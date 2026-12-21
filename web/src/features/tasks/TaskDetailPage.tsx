@@ -17,6 +17,7 @@ import { Button } from '../../components/ui/button'
 import { LoadingBlock } from '../../components/ui/spinner'
 import { PageHeader, Panel, SectionTitle } from '../../components/ui/page'
 import { taskPercent, taskStatusTone } from './task-utils'
+import { TaskPlanningPanel } from './TaskPlanningPanel'
 
 export function TaskDetailPage() {
   const t = useT()
@@ -50,7 +51,7 @@ export function TaskDetailPage() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-[980px] flex-col gap-4 px-[var(--page-pad)] py-5">
+      <div className="mx-auto flex max-w-[1180px] flex-col gap-4 px-[var(--page-pad)] py-5">
         <PageHeader
           title={entry.title}
           description={entry.id}
@@ -97,6 +98,13 @@ export function TaskDetailPage() {
             </p>
           ) : null}
         </Panel>
+
+        <TaskPlanningPanel
+          taskId={entry.id}
+          sessionIds={participantSessions.map((session) => session.id)}
+          ownerSessionId={entry.owner_session_id}
+          sessionNameById={new Map((sessions.data ?? []).map((session) => [session.id, session.name]))}
+        />
 
         <div className="grid gap-4 lg:grid-cols-2">
           {/* Execution members */}

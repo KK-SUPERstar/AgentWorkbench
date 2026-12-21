@@ -1,0 +1,518 @@
+"""双层任务规划（基线不可变 + agent 迭代）与事件级阶段同步测试。"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from agent_workbench.domain.entities import ModelConfig, Session, Task
+from agent_workbench.runtime.task_planning import (
+    PlanLockedError,
+    PlanningError,
+    RevisionLockError,
+    StageStateError,
+    StreamVersionConflict,
+    TaskPlanningService,
+)
+from agent_workbench.storage.database import Database
+from agent_workbench.storage.migrations import apply_migrations
+from agent_workbench.storage.repositories import Repository
+
+
+def _setup(tmp_path: Path, *, constraints: dict | None = None):
+    db = Database(tmp_path / "plan.db")
+    applied = apply_migrations(db)
+    assert 31 in applied.applied
+    repo = Repository(db)
+    model = repo.models.create(ModelConfig(
+        id="m1", display_name="T", provider="deepseek",
+        base_url="https://api.deepseek.com", model_id="deepseek-chat", context_limit=8000,
+    ))
+    for sid in ("s1", "s2"):
+        repo.sessions.create(Session(
+            id=sid, name=f"session {sid}", model_config_id=model.id,
+            model_snapshot=model.snapshot(),
+        ))
+    repo.tasks.create(Task(
+        id="t1", title="发布 v0.2.0", goal="双层任务规划 + 事件级阶段同步",
+        owner_session_id="s1", constraints=constraints or {},
+    ), session_ids=["s1", "s2"])
+    deliveries: list[dict] = []
+    escalations: list[dict] = []
+    completed: list[dict] = []
+
+    async def sink(delivery):
+        deliveries.append(delivery)
+
+    async def esc_sink(esc):
+        escalations.append(esc)
+
+    async def done_sink(done):
+        completed.append(done)
+
+    svc = TaskPlanningService(
+        repo, delivery_sink=sink, escalation_sink=esc_sink, task_complete_sink=done_sink,
+    )
+    return repo, svc, deliveries, escalations, completed
+
+
+def _items():
+    return [
+        {"id": "pi1", "title": "实现规划层", "criteria": "单测通过"},
+        {"id": "pi2", "title": "实现事件同步", "criteria": "投影可重建"},
+    ]
+
+
+def _stages(*, max_rework: int = 2, max_reject: int = 1):
+    return [
+        {
+            "stage_id": "st1", "title": "实现规划层", "plan_item_id": "pi1",
+            "producer_session_id": "s1", "reviewer_session_id": "s2",
+            "exit_criteria": ["单测通过"], "depends_on": [],
+            "max_rework": max_rework, "max_reject": max_reject,
+        },
+        {
+            "stage_id": "st2", "title": "实现事件同步", "plan_item_id": "pi2",
+            "producer_session_id": "s1", "reviewer_session_id": "s2",
+            "exit_criteria": ["投影可重建"], "depends_on": ["st1"],
+            "max_rework": max_rework, "max_reject": max_reject,
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 规划层
+# ---------------------------------------------------------------------------
+def test_baseline_is_versioned_and_immutable(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    with pytest.raises(PlanningError):
+        svc.set_baseline("t1", [])
+    with pytest.raises(PlanningError):
+        svc.set_baseline("t1", [{"id": "pi1", "title": "A"}, {"id": "pi1", "title": "B"}])
+
+    v1 = svc.set_baseline("t1", _items())
+    assert v1["baseline"]["version"] == 1
+    assert [i["id"] for i in v1["items"]] == ["pi1", "pi2"]
+
+    v2 = svc.set_baseline("t1", [
+        {"id": "pi1", "title": "实现规划层（修订）", "criteria": "单测与审计通过"},
+        {"id": "pi2", "title": "实现事件同步", "criteria": "投影可重建"},
+        {"id": "pi3", "title": "前端接线", "criteria": "双栏可见"},
+    ])
+    assert v2["baseline"]["version"] == 2
+    assert len(v2["baseline_history"]) == 2
+    assert all("items" not in h for h in v2["baseline_history"])
+    assert [i["id"] for i in v2["items"]] == ["pi1", "pi2", "pi3"]
+    assert v2["items"][0]["revision"] == 2
+    assert v2["items"][0]["title"] == "实现规划层（修订）"
+    assert [e["kind"] for e in v2["plan_events"]] == ["plan.created", "plan.created"]
+
+    # 数据库层不可变触发器：历史基线内容不可被改写。
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.db.execute("UPDATE plan_baselines SET items_json='[]' WHERE task_id='t1' AND version=1")
+    # 允许切换 is_current / locked。
+    repo.db.execute("UPDATE plan_baselines SET is_current=is_current WHERE task_id='t1' AND version=1")
+
+
+def test_locking_baseline_forces_agent_proposals_to_pending_approval(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    locked = svc.lock_baseline("t1", True)
+    assert locked["locked"] is True
+    assert all(i["locked"] for i in locked["items"])
+    with pytest.raises(PlanLockedError):
+        svc.set_baseline("t1", [{"id": "pi1", "title": "覆盖"}])
+
+    p = svc.propose_plan_item("t1", action="add", title="补验收脚本", criteria="脚本可跑", auto_accept=True)
+    assert p["item"]["approval_status"] == "pending_approval"
+    assert len(p["plan"]["items"]) == 2
+    assert [i["id"] for i in p["plan"]["proposals"]] == [p["item"]["id"]]
+
+    rejected = svc.decide_plan_proposal("t1", p["item"]["id"], decision="reject", reason="不需要")
+    assert rejected["items"] and len(rejected["items"]) == 2
+    assert repo.planning.get_plan_item("t1", p["item"]["id"])["approval_status"] == "rejected"
+
+    revised = svc.propose_plan_item(
+        "t1", action="revise", target_item_id="pi1", title="实现规划层 v2",
+        criteria="含审批", reason="发现遗漏", actor_session_id="s1", auto_accept=True,
+    )
+    assert revised["item"]["approval_status"] == "pending_approval"
+    accepted = svc.decide_plan_proposal("t1", revised["item"]["id"], decision="accept")
+    active_ids = [i["id"] for i in accepted["items"]]
+    assert "pi1" not in active_ids
+    assert revised["item"]["id"] in active_ids
+    agent_item = next(i for i in accepted["items"] if i["id"] == revised["item"]["id"])
+    assert agent_item["source"] == "agent"
+    assert agent_item["revision"] == 2
+    assert agent_item["parent_item_id"] == "pi1"
+    kinds = [e["kind"] for e in accepted["plan_events"]]
+    assert "plan.baseline_locked" in kinds and "plan.proposal_decided" in kinds and "plan.status_changed" in kinds
+
+    dropped = svc.propose_plan_item("t1", action="drop", target_item_id="pi2", reason="合并到 v2", auto_accept=True)
+    assert dropped["item"]["approval_status"] == "pending_approval"
+    after_drop = svc.decide_plan_proposal("t1", dropped["item"]["id"], decision="accept")
+    assert all(i["id"] != "pi2" for i in after_drop["items"])
+    assert all((i.get("patch") or {}).get("action") != "drop" for i in after_drop["items"])
+    assert repo.planning.get_plan_item("t1", "pi2")["superseded_by"] == dropped["item"]["id"]
+
+
+def test_unlocked_agent_iteration_auto_accepts_and_tracks_history(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    added = svc.propose_plan_item(
+        "t1", action="add", title="新增条目", criteria="可验证", actor_session_id="s1", auto_accept=True,
+    )
+    assert added["item"]["approval_status"] == "approved"
+    assert added["item"]["source"] == "agent"
+    added_id = added["item"]["id"]
+    assert added_id in [i["id"] for i in added["plan"]["items"]]
+    ev = [e for e in added["plan"]["plan_events"] if e["kind"] == "plan.item_added"][-1]
+    assert ev["source"] == "agent" and ev["actor"] == "s1"
+    assert "plan.status_changed" in [e["kind"] for e in added["plan"]["plan_events"]]
+
+    dropped = svc.propose_plan_item("t1", action="drop", target_item_id="pi2", actor_session_id="s1", auto_accept=True)
+    assert all(i["id"] != "pi2" for i in dropped["plan"]["items"])
+    assert all((i.get("patch") or {}).get("action") != "drop" for i in dropped["plan"]["items"])
+
+    # 锁定到单个条目：只影响目标条目。
+    svc.lock_baseline("t1", True, item_id="pi1")
+    p = svc.propose_plan_item("t1", action="revise", target_item_id="pi1", title="改标题", auto_accept=True)
+    assert p["item"]["approval_status"] == "pending_approval"
+
+
+# ---------------------------------------------------------------------------
+# 阶段事件与投影
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_stage_pass_unlock_and_task_completed(tmp_path: Path):
+    repo, svc, deliveries, escalations, completed = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    planned = await svc.plan_stages("t1", _stages())
+    assert [e["kind"] for e in planned["events"]] == ["stage.planned", "stage.unlocked"]
+    assert [d["metadata"]["kind"] for d in deliveries] == ["unlock"]
+    sync = svc.get_stage_sync("t1")
+    assert sync["completed"] is False and sync["has_stage_plan"] is True
+    by_id = {s["stage_id"]: s for s in sync["stages"]}
+    assert by_id["st1"]["status"] == "unlocked" and by_id["st2"]["status"] == "pending"
+    assert by_id["st1"]["seq"] == 1 and by_id["st2"]["seq"] == 2
+
+    sub = await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", summary="done", actor_session_id="s1", request_review=True,
+    )
+    assert [e["kind"] for e in sub["events"]] == ["artifact.submitted", "review.requested"]
+    assert [d["metadata"]["kind"] for d in deliveries] == ["unlock", "review_requested"]
+    assert deliveries[-1]["recipient_session_id"] == "s2"
+    assert svc.get_stage_sync("t1")["stages"][0]["status"] == "awaiting_review"
+
+    decided = await svc.decide_review_async(
+        "t1", "st1", 1, "pass", actor_session_id="s2", actor_source="agent",
+    )
+    assert [e["kind"] for e in decided["events"]] == ["review.decided", "stage.passed", "stage.unlocked"]
+    assert deliveries[-1]["metadata"]["kind"] == "unlock" and deliveries[-1]["metadata"]["stage_id"] == "st2" and deliveries[-1]["recipient_session_id"] == "s1"
+    sync = svc.get_stage_sync("t1")
+    by_id = {s["stage_id"]: s for s in sync["stages"]}
+    assert by_id["st1"]["status"] == "passed" and by_id["st1"]["current_revision"] == 1
+    assert len(by_id["st1"]["artifacts"]) == 1 and len(by_id["st1"]["reviews"]) == 1
+    assert by_id["st2"]["status"] == "unlocked"
+    plan = svc.get_task_plan("t1")
+    item_status = {i["id"]: i["status"] for i in plan["items"]}
+    assert item_status["pi1"] == "done" and item_status["pi2"] == "in_progress"
+
+    await svc.submit_artifact_async("t1", "st2", ref="artifact://st2/v1", summary="done", actor_session_id="s1", request_review=True)
+    final = await svc.decide_review_async("t1", "st2", 1, "pass", actor_session_id="s2", actor_source="agent")
+    assert [e["kind"] for e in final["events"]] == ["review.decided", "stage.passed", "task.completed"]
+    assert len(completed) == 1
+    assert repo.tasks.get("t1").status == "completed"
+    sync = svc.get_stage_sync("t1")
+    assert sync["completed"] is True
+    assert {i["id"]: i["status"] for i in svc.get_task_plan("t1")["items"]} == {"pi1": "done", "pi2": "done"}
+
+    # 从事件流重建投影必须与在线投影等价。
+    before = {s["stage_id"]: (s["status"], s["attempt"], s["reject_count"], s["current_revision"], len(s["artifacts"]), len(s["reviews"])) for s in sync["stages"]}
+    after_sync = svc.rebuild_projection("t1")
+    after = {s["stage_id"]: (s["status"], s["attempt"], s["reject_count"], s["current_revision"], len(s["artifacts"]), len(s["reviews"])) for s in after_sync["stages"]}
+    assert after == before
+    assert [e["seq"] for e in after_sync["events"]] == list(range(1, len(after_sync["events"]) + 1))
+
+
+@pytest.mark.asyncio
+async def test_revision_lock_stream_version_and_idempotency(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages("t1", _stages())
+    first = svc.submit_artifact(
+        "t1", "st1", ref="a1", summary="v1", revision=1, actor_session_id="s1", event_id="evt-idem-1",
+    )
+    assert first["created"] is True
+    dup = svc.submit_artifact(
+        "t1", "st1", ref="a1", summary="v1", revision=1, actor_session_id="s1", event_id="evt-idem-1",
+    )
+    assert dup["created"] is False and len(dup["events"]) == 1
+    assert len(svc.get_stage_sync("t1")["stages"][0]["artifacts"]) == 1
+    # 过期 revision 拒绝
+    with pytest.raises(RevisionLockError):
+        svc.submit_artifact("t1", "st1", ref="a2", summary="dup", revision=1)
+    with pytest.raises(RevisionLockError):
+        svc.submit_artifact("t1", "st1", ref="a2", summary="bad expected", expected_revision=0)
+    # 乐观并发 expected_stream_version 过期冲突
+    with pytest.raises(StreamVersionConflict):
+        svc.submit_artifact("t1", "st1", ref="a2", summary="conflict", expected_stream_version=1)
+    # 评审只能针对当前 revision
+    with pytest.raises(RevisionLockError):
+        svc.decide_review("t1", "st1", 2, "pass", actor_session_id="s2", actor_source="agent")
+    # agent 评审人必须是 reviewer
+    with pytest.raises(StageStateError):
+        svc.decide_review("t1", "st1", 1, "pass", actor_session_id="s1", actor_source="agent")
+    events = svc.list_stage_events("t1")
+    assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+    assert len({e["event_id"] for e in events}) == len(events)
+    assert all(e["stream_id"] == "task-t1" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_rework_feedback_history_and_escalation_pause(tmp_path: Path):
+    repo, svc, deliveries, escalations, completed = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages("t1", _stages(max_rework=1, max_reject=1))
+    await svc.submit_artifact_async("t1", "st1", ref="v1", summary="v1", actor_session_id="s1", request_review=True)
+    rw = await svc.decide_review_async(
+        "t1", "st1", 1, "rework", actor_session_id="s2", actor_source="agent",
+        feedback={"reason": "缺少 rollback 测试", "failed_criteria": ["投影可重建"], "expected_change": "补 rollback 用例"},
+    )
+    assert [e["kind"] for e in rw["events"]] == ["review.decided", "rework.requested"]
+    rework_delivery = deliveries[-1]
+    assert rework_delivery["metadata"]["kind"] == "rework" and rework_delivery["metadata"]["stage_id"] == "st1"
+    assert "缺少 rollback 测试" in rework_delivery["body"] and "<stage-feedback>" in rework_delivery["body"]
+    st1 = svc.get_stage_sync("t1")["stages"][0]
+    assert st1["status"] == "reworking" and st1["attempt"] == 1
+
+    # 第二次返工超过 max_rework=1 -> 升级，不投返工
+    await svc.submit_artifact_async("t1", "st1", ref="v2", summary="v2", actor_session_id="s1", request_review=True)
+    before_deliveries = len(deliveries)
+    esc = await svc.decide_review_async(
+        "t1", "st1", 2, "rework", actor_session_id="s2", actor_source="agent",
+        feedback={"reason": "仍不达标"},
+    )
+    assert [e["kind"] for e in esc["events"]] == ["review.decided", "stage.escalated"]
+    assert len(deliveries) == before_deliveries
+    assert len(escalations) == 1 and escalations[0]["reason"] == "max_rework"
+    st1 = svc.get_stage_sync("t1")["stages"][0]
+    assert st1["status"] == "escalated" and st1["attempt"] == 2
+    signals = repo.db.query("SELECT * FROM group_intent_signals WHERE kind='need_info'")
+    assert len(signals) == 1 and "st1" in signals[0]["reason"]
+    plan = svc.get_task_plan("t1")
+    assert {i["id"]: i["status"] for i in plan["items"]}["pi1"] == "blocked"
+
+    # 人工恢复：解锁并清空计数，可重新提交
+    resumed = await svc.resume_stage("t1", "st1", actor="user", reason="人工确认继续")
+    assert [e["kind"] for e in resumed["events"]] == ["stage.unlocked"]
+    st1 = svc.get_stage_sync("t1")["stages"][0]
+    assert st1["status"] == "unlocked" and st1["attempt"] == 0 and st1["reject_count"] == 0
+    assert deliveries[-1]["metadata"]["kind"] == "unlock" and deliveries[-1]["metadata"]["stage_id"] == "st1" and deliveries[-1]["recipient_session_id"] == "s1"
+
+
+@pytest.mark.asyncio
+async def test_reject_requires_rollback_and_rollback_resets_downstream(tmp_path: Path):
+    repo, svc, deliveries, escalations, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages("t1", _stages(max_reject=1))
+    await svc.submit_artifact_async("t1", "st1", ref="v1", summary="v1", request_review=True)
+    await svc.decide_review_async("t1", "st1", 1, "pass", actor_source="human")
+    await svc.submit_artifact_async("t1", "st2", ref="v1", summary="v1", request_review=True)
+    with pytest.raises(StageStateError):
+        svc.decide_review("t1", "st2", 1, "reject", feedback={"reason": "无回滚目标"})
+    # 无 rollback 的拒绝不应留下半截评审记录（事务回滚）
+    assert len(svc.get_stage_sync("t1")["stages"][1]["reviews"]) == 0
+
+    rejected = await svc.decide_review_async(
+        "t1", "st2", 1, "reject", rollback_to_stage_id="st1",
+        feedback={"reason": "底层接口变更，回到 st1"},
+    )
+    assert [e["kind"] for e in rejected["events"]] == ["review.decided", "stage.rejected", "stage.rolled_back", "stage.unlocked"]
+    by_id = {s["stage_id"]: s for s in svc.get_stage_sync("t1")["stages"]}
+    assert by_id["st1"]["status"] == "unlocked" and by_id["st2"]["status"] == "pending"
+    assert deliveries[-1]["metadata"]["stage_id"] == "st1" and deliveries[-1]["metadata"]["kind"] == "unlock"
+
+
+@pytest.mark.asyncio
+async def test_reject_over_max_or_replan_escalates(tmp_path: Path):
+    repo, svc, deliveries, escalations, _ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages("t1", _stages(max_reject=0))
+    await svc.submit_artifact_async("t1", "st1", ref="v1", summary="v1", request_review=True)
+    esc = await svc.decide_review_async(
+        "t1", "st1", 1, "reject", rollback_to_stage_id="st1", feedback={"reason": "驳回一次"},
+    )
+    assert [e["kind"] for e in esc["events"]] == ["review.decided", "stage.escalated"]
+    assert escalations[-1]["reason"] == "max_reject"
+    assert svc.get_stage_sync("t1")["stages"][0]["status"] == "escalated"
+
+    # 另一任务：replan 无 rollback 直接升级
+    repo.tasks.create(Task(id="t2", title="replan", goal="replan", owner_session_id="s1"), session_ids=["s1", "s2"])
+    svc.set_baseline("t2", _items())
+    await svc.plan_stages("t2", _stages(max_reject=2))
+    await svc.submit_artifact_async("t2", "st1", ref="v1", summary="v1", request_review=True)
+    replan = await svc.decide_review_async(
+        "t2", "st1", 1, "reject", replan=True, feedback={"reason": "需要重规划"},
+    )
+    assert [e["kind"] for e in replan["events"]] == ["review.decided", "stage.escalated"]
+    assert escalations[-1]["reason"] == "replan_requested"
+
+
+@pytest.mark.asyncio
+async def test_parallel_stages_with_explicit_depends_on(tmp_path: Path):
+    repo, svc, deliveries, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    stages = [
+        {"stage_id": "p1", "title": "A", "producer_session_id": "s1", "reviewer_session_id": "s2"},
+        {"stage_id": "p2", "title": "B", "producer_session_id": "s1", "reviewer_session_id": "s2"},
+        {"stage_id": "p3", "title": "C", "producer_session_id": "s1", "reviewer_session_id": "s2", "depends_on": ["p1", "p2"]},
+    ]
+    planned = await svc.plan_stages("t1", stages)
+    assert [e["kind"] for e in planned["events"]] == ["stage.planned", "stage.unlocked", "stage.unlocked"]
+    by_id = {s["stage_id"]: s["status"] for s in svc.get_stage_sync("t1")["stages"]}
+    assert by_id == {"p1": "unlocked", "p2": "unlocked", "p3": "pending"}
+
+    await svc.submit_artifact_async("t1", "p1", ref="a", summary="a", request_review=True)
+    done1 = await svc.decide_review_async("t1", "p1", 1, "pass", actor_source="human")
+    assert [e["kind"] for e in done1["events"]] == ["review.decided", "stage.passed"]
+    by_id = {s["stage_id"]: s["status"] for s in svc.get_stage_sync("t1")["stages"]}
+    assert by_id == {"p1": "passed", "p2": "unlocked", "p3": "pending"}
+
+    await svc.submit_artifact_async("t1", "p2", ref="b", summary="b", request_review=True)
+    done2 = await svc.decide_review_async("t1", "p2", 1, "pass", actor_source="human")
+    assert [e["kind"] for e in done2["events"]] == ["review.decided", "stage.passed", "stage.unlocked"]
+    by_id = {s["stage_id"]: s["status"] for s in svc.get_stage_sync("t1")["stages"]}
+    assert by_id == {"p1": "passed", "p2": "passed", "p3": "unlocked"}
+
+
+@pytest.mark.asyncio
+async def test_done_criteria_merge_preserves_existing_behavior(tmp_path: Path):
+    repo, svc, deliveries, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages_from_baseline("t1", producer_session_id="s1", reviewer_session_id="s2")
+    stages = svc.get_stage_sync("t1")["stages"]
+    assert len(stages) == 2 and stages[1]["depends_on"] == [stages[0]["stage_id"]]
+
+    skipped = await svc.record_artifact_from_done_criteria(
+        "t1", session_id="s1", evidence="", satisfied=False, turn_id="turn-1",
+    )
+    assert skipped["status"] == "skipped"
+    assert svc.get_stage_sync("t1")["stages"][0]["status"] == "unlocked"
+
+    merged = await svc.record_artifact_from_done_criteria(
+        "t1", session_id="s1", evidence="pytest passed 15", satisfied=True, turn_id="turn-2",
+    )
+    assert merged["status"] == "submitted"
+    assert merged["events"] == ["artifact.submitted", "review.requested"]
+    stage = svc.get_stage_sync("t1")["stages"][0]
+    assert stage["status"] == "awaiting_review" and stage["current_revision"] == 1
+    assert stage["artifacts"][0]["ref"] == "done_criteria"
+    # 无阶段计划的任务返回 None，旧 D-1 流程 unaware。
+    repo.tasks.create(Task(id="legacy", title="legacy", goal="legacy"), session_ids=[])
+    assert await svc.record_artifact_from_done_criteria("legacy", session_id="s1", evidence="x", satisfied=True) is None
+
+
+@pytest.mark.asyncio
+async def test_review_timeout_sweep_and_metrics(tmp_path: Path):
+    repo, svc, deliveries, *_ = _setup(tmp_path, constraints={"review_timeout_s": 60})
+    svc.set_baseline("t1", _items())
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async("t1", "st1", ref="v1", summary="v1", request_review=True)
+    assert await svc.sweep_review_timeouts() == []
+    repo.db.execute(
+        "UPDATE stage_projection SET updated_at='2020-01-01T00:00:00+00:00' WHERE stage_id='st1'",
+    )
+    emitted = await svc.sweep_review_timeouts()
+    assert len(emitted) == 1 and emitted[0]["stage_id"] == "st1"
+    kinds = [e["kind"] for e in svc.list_stage_events("t1")]
+    assert kinds[-1] == "stage.awaiting_review_timeout"
+    assert deliveries[-1]["metadata"]["kind"] == "review_timeout" and deliveries[-1]["recipient_session_id"] == "s2" and "timed out" in deliveries[-1]["body"]
+    m = svc.metrics()
+    assert m["awaiting_review"] == 1 and m["events_total"] >= 4
+
+
+@pytest.mark.asyncio
+async def test_http_api_plan_stage_contract_and_409(tmp_path: Path):
+    import httpx
+    from agent_workbench.api.app import create_app
+    from agent_workbench.api.logging_setup import LogHub
+    from agent_workbench.api.state import RuntimeState
+
+    repo, pl, deliveries, *_ = _setup(tmp_path)
+
+    class _Svc:
+        def task_plan(self, task_id): return pl.get_task_plan(task_id)
+        def set_task_baseline(self, task_id, payload, actor="user"):
+            return pl.set_baseline(task_id, payload.get("items") or [], locked=bool(payload.get("locked", False)))
+        def lock_task_baseline(self, task_id, *, locked, item_id=None, actor="user"):
+            return pl.lock_baseline(task_id, locked, item_id=item_id)
+        def decide_task_plan_proposal(self, task_id, item_id, *, decision, reason="", actor="user"):
+            return pl.decide_plan_proposal(task_id, item_id, decision=decision, reason=reason)
+        def task_stage_sync(self, task_id): return pl.get_stage_sync(task_id)
+        async def set_task_stages(self, task_id, payload, actor="user"):
+            if payload.get("from_baseline"):
+                return await pl.plan_stages_from_baseline(
+                    task_id, producer_session_id=payload.get("producer_session_id"),
+                    reviewer_session_id=payload.get("reviewer_session_id"),
+                )
+            return await pl.plan_stages(task_id, payload.get("stages") or [])
+        async def submit_task_artifact(self, task_id, stage_id, payload, actor_session_id=None, actor_source="human"):
+            return await pl.submit_artifact_async(
+                task_id, stage_id, ref=str(payload.get("ref") or ""), summary=str(payload.get("summary") or ""),
+                request_review=bool(payload.get("request_review", True)),
+                expected_stream_version=payload.get("expected_stream_version"),
+            )
+        async def decide_task_stage(self, task_id, stage_id, payload, actor_session_id=None):
+            return await pl.decide_review_async(
+                task_id, stage_id, int(payload.get("revision", 0)), str(payload.get("decision") or ""),
+                feedback=payload.get("feedback"), rollback_to_stage_id=payload.get("rollback_to_stage_id"),
+                replan=bool(payload.get("replan", False)),
+            )
+        async def resume_task_stage(self, task_id, stage_id, *, actor="user", reason="human_resume"):
+            return await pl.resume_stage(task_id, stage_id, reason=reason)
+
+    state = RuntimeState(service=_Svc(), hub=None, log=LogHub(tmp_path), token="tok", host="127.0.0.1")
+    app = create_app(state)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers={"Authorization": "Bearer tok"}) as client:
+        r = await client.put("/tasks/t1/plan/baseline", json={"items": _items()})
+        assert r.status_code == 200
+        assert r.json()["baseline"]["version"] == 1
+        r = await client.post("/tasks/t1/plan/lock", json={"locked": True})
+        assert r.status_code == 200 and r.json()["locked"] is True
+        r = await client.put("/tasks/t1/stages", json={"from_baseline": True, "producer_session_id": "s1", "reviewer_session_id": "s2"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["stage_sync"]["has_stage_plan"] is True
+        assert len(body["stage_sync"]["stages"]) == 2
+        st1 = body["stage_sync"]["stages"][0]["stage_id"]
+        r = await client.post(f"/tasks/t1/stages/{st1}/artifact", json={"ref": "a1", "summary": "v1", "request_review": True})
+        assert r.status_code == 200
+        r = await client.post(f"/tasks/t1/stages/{st1}/artifact", json={"ref": "a1", "summary": "dup", "expected_stream_version": 1})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "stream_version_conflict"
+        r = await client.post(f"/tasks/t1/stages/{st1}/decision", json={"revision": 99, "decision": "pass"})
+        assert r.status_code == 400
+        r = await client.post(f"/tasks/t1/stages/{st1}/decision", json={"revision": 1, "decision": "rework", "feedback": {"reason": "fix"}})
+        assert r.status_code == 200
+        r = await client.post(f"/tasks/t1/stages/{st1}/artifact", json={"ref": "a2", "summary": "v2", "request_review": True})
+        assert r.status_code == 200
+        r = await client.post(f"/tasks/t1/stages/{st1}/decision", json={"revision": 2, "decision": "rework", "feedback": {"reason": "again"}})
+        assert r.status_code == 200
+        r = await client.post(f"/tasks/t1/stages/{st1}/artifact", json={"ref": "a3", "summary": "v3", "request_review": True})
+        assert r.status_code == 200
+        r = await client.post(f"/tasks/t1/stages/{st1}/decision", json={"revision": 3, "decision": "rework", "feedback": {"reason": "third"}})
+        assert r.status_code == 200
+        assert r.json()["stage_sync"]["stages"][0]["status"] == "escalated"
+        r = await client.post(f"/tasks/t1/stages/{st1}/decision", json={"revision": 3, "decision": "pass"})
+        assert r.status_code == 400  # escalated, cannot review further
+        r = await client.post(f"/tasks/t1/stages/{st1}/resume", json={})
+        assert r.status_code == 200
+        assert r.json()["stage_sync"]["stages"][0]["status"] == "unlocked"
+        r = await client.get("/tasks/t1/plan")
+        assert r.status_code == 200 and r.json()["locked"] is True
+        r = await client.get("/tasks/t1/stages")
+        assert r.status_code == 200 and r.json()["stream_version"] >= 4

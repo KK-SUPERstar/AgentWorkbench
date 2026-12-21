@@ -3898,4 +3898,7 @@ class Repository:
         self.harness = HarnessRepository(db)
         self.sdk_bindings = SdkBindingRepository(db)
         self.session_deletions = SessionDeletionRepository(db)
+        from agent_workbench.storage.task_planning_repo import TaskPlanningRepository
+
+        self.planning = TaskPlanningRepository(db)
 

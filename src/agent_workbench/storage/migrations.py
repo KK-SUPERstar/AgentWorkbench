@@ -1227,6 +1227,142 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_gfw_group_path
             ON group_file_writes(group_id, round_no, path, created_at);
     """),
+    (31, """
+        -- 任务规划双层模型（人定基线不可变 + agent 迭代可见可追溯）
+        -- 与事件级同步（append-only stage_events 为真相，stage_projection 为投影）。
+        CREATE TABLE IF NOT EXISTS plan_events (
+            id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('human','agent','system')),
+            actor TEXT NOT NULL DEFAULT '',
+            correlation_id TEXT,
+            caused_by TEXT,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            UNIQUE(task_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_plan_events_task
+            ON plan_events(task_id, seq);
+
+        CREATE TABLE IF NOT EXISTS plan_baselines (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL,
+            items_json TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)),
+            is_current INTEGER NOT NULL DEFAULT 1 CHECK(is_current IN (0,1)),
+            UNIQUE(task_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_plan_baselines_task
+            ON plan_baselines(task_id, version DESC);
+
+        -- 基线原文一旦写入不可改；只允许切换 is_current / locked。
+        CREATE TRIGGER IF NOT EXISTS trg_plan_baselines_immutable
+        BEFORE UPDATE OF task_id, version, items_json, created_by, created_at ON plan_baselines
+        BEGIN
+            SELECT RAISE(ABORT, 'plan baseline is immutable');
+        END;
+
+        CREATE TABLE IF NOT EXISTS plan_items (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            baseline_id TEXT,
+            baseline_item_id TEXT,
+            title TEXT NOT NULL,
+            criteria TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            source TEXT NOT NULL CHECK(source IN ('human','agent')),
+            parent_item_id TEXT,
+            parent_revision INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 1,
+            approval_status TEXT NOT NULL DEFAULT 'approved'
+                CHECK(approval_status IN ('approved','pending_approval','rejected')),
+            reason TEXT NOT NULL DEFAULT '',
+            patch_json TEXT NOT NULL DEFAULT '{}',
+            superseded_by TEXT,
+            locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)),
+            seq INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_plan_items_task
+            ON plan_items(task_id, seq, updated_at);
+
+        CREATE TABLE IF NOT EXISTS stream_versions (
+            stream_id TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS stage_events (
+            id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE,
+            stream_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            actor_session_id TEXT,
+            actor_source TEXT NOT NULL DEFAULT 'system'
+                CHECK(actor_source IN ('human','agent','system')),
+            correlation_id TEXT,
+            caused_by TEXT,
+            revision INTEGER,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            UNIQUE(stream_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_stage_events_stream
+            ON stage_events(stream_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_stage_events_correlation
+            ON stage_events(stream_id, correlation_id, seq);
+
+        CREATE TABLE IF NOT EXISTS stage_projection (
+            stage_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            plan_item_id TEXT,
+            seq INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempt INTEGER NOT NULL DEFAULT 0,
+            reject_count INTEGER NOT NULL DEFAULT 0,
+            max_rework INTEGER NOT NULL DEFAULT 2,
+            max_reject INTEGER NOT NULL DEFAULT 1,
+            current_revision INTEGER NOT NULL DEFAULT 0,
+            producer_session_id TEXT,
+            reviewer_session_id TEXT,
+            exit_criteria_json TEXT NOT NULL DEFAULT '[]',
+            depends_on_json TEXT NOT NULL DEFAULT '[]',
+            rollback_to_stage_id TEXT,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_stage_projection_task
+            ON stage_projection(task_id, seq);
+
+        CREATE TABLE IF NOT EXISTS stage_artifacts (
+            stage_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            ref TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            actor_session_id TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(stage_id, revision)
+        );
+
+        CREATE TABLE IF NOT EXISTS stage_reviews (
+            id TEXT PRIMARY KEY,
+            stage_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            decision TEXT NOT NULL CHECK(decision IN ('pass','rework','reject')),
+            feedback_json TEXT NOT NULL DEFAULT '{}',
+            actor TEXT NOT NULL DEFAULT '',
+            event_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(stage_id, revision)
+        );
+    """),
 ]
 
 

@@ -40,6 +40,8 @@ export const qk = {
   taskDeliveries: (id: string) => ['task-deliveries', id] as const,
   taskBudgetEvents: (id: string) => ['task-budget-events', id] as const,
   taskSessions: (id: string) => ['task-sessions', id] as const,
+  taskPlan: (id: string) => ['task-plan', id] as const,
+  taskStages: (id: string) => ['task-stages', id] as const,
   recovery: ['recovery'] as const,
   uncertain: ['uncertain'] as const,
   verifications: ['verifications'] as const,
@@ -418,6 +420,24 @@ export function useTaskDeliveries(id: string | null) {
     queryKey: qk.taskDeliveries(id ?? ''),
     queryFn: () => api.taskDeliveries(id as string).then((r) => r.items),
     enabled: Boolean(id),
+  })
+}
+
+export function useTaskPlan(id: string | null) {
+  return useQuery({
+    queryKey: qk.taskPlan(id ?? ''),
+    queryFn: () => api.taskPlan(id as string),
+    enabled: Boolean(id),
+    staleTime: 2_000,
+  })
+}
+
+export function useTaskStages(id: string | null) {
+  return useQuery({
+    queryKey: qk.taskStages(id ?? ''),
+    queryFn: () => api.taskStages(id as string),
+    enabled: Boolean(id),
+    staleTime: 2_000,
   })
 }
 

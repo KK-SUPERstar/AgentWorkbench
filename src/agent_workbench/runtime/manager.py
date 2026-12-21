@@ -33,6 +33,7 @@ from agent_workbench.runtime.observability import ObservabilityMixin
 from agent_workbench.runtime.outbox import OutboxMixin
 from agent_workbench.runtime.signal_hub import CollaborationSignalHub
 from agent_workbench.runtime.subscriptions import SubscriptionRuntime
+from agent_workbench.runtime.task_planning_ops import TaskPlanningOpsMixin
 from agent_workbench.security.credentials import CredentialStore
 from agent_workbench.storage.repositories import Repository
 from agent_workbench.utils.redact import redact
@@ -42,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 class RuntimeManager(
     CollaborationOpsMixin, GroupOpsMixin, ControlPlaneMixin, OutboxMixin,
-    ObservabilityMixin,
+    ObservabilityMixin, TaskPlanningOpsMixin,
 ):
     """Owns session workers, the global inference limit and collaboration relay.
 
@@ -101,6 +102,7 @@ class RuntimeManager(
         self.bus.set_wake(self._wake)
         self.signals = CollaborationSignalHub(repo, event_bus)
         self.subscriptions = SubscriptionRuntime(repo, event_bus, wake=self._wake_subscription)
+        self._init_task_planning()
         self.index_builder = IndexBuildCoordinator(event_bus)
         self._started = False
 

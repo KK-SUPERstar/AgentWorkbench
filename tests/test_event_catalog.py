@@ -46,6 +46,8 @@ DYNAMIC_EMIT_ALLOWED = {
     ("runtime/index_builder.py", "_emit"),
     # A08 事务事件箱：事件类型由落库的业务行决定，无法静态登记（见 scripts/check_boundaries.py 同一条豁免）。
     ("runtime/outbox.py", "drain_outbox"),
+    # 双层规划 + 事件级同步：kind 在 _emit 内按 PLAN_EVENT_KINDS / STAGE_EVENT_KINDS 白名单校验。
+    ("runtime/task_planning.py", "_emit"),
 }
 
 

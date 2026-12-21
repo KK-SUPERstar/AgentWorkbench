@@ -148,6 +148,12 @@ class ObservabilityMixin:
             try:
                 woken = await self.scan_pending()
                 paused_notified = self.scan_pause_timeouts()
+                stage_timeouts: list[dict[str, Any]] = []
+                if getattr(self, "planning", None) is not None:
+                    try:
+                        stage_timeouts = await self.planning.sweep_review_timeouts()
+                    except Exception:  # noqa: BLE001 - timeout sweep is best effort
+                        stage_timeouts = []
                 self.metrics.inc("watchdog.scans_total")
                 self.metrics.inc("watchdog.compensated_sessions_total", len(woken))
                 self.metrics.set_gauge("watchdog.last_woken_sessions", len(woken))
@@ -157,6 +163,7 @@ class ObservabilityMixin:
                     "runtime", None, status="idle_scan",
                     interval_s=self.idle_scan_interval, woken_sessions=woken,
                     pause_timeouts=len(paused_notified),
+                    stage_review_timeouts=len(stage_timeouts),
                 )
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit("error", None, message=f"空闲扫描失败：{redact(str(exc))}")
@@ -278,6 +285,11 @@ class ObservabilityMixin:
                     else None
                 ),
             },
+            "stage_sync": (
+                self.planning.metrics()
+                if getattr(self, "planning", None) is not None
+                else {}
+            ),
             "turns": {
                 "duration_ms": self.metrics.timing_summary("turn.duration_ms"),
             },

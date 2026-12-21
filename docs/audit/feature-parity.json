@@ -1209,6 +1209,60 @@
    "kind": "user_action",
    "ui": "web/src/features/canvas/CodeGraphView.tsx",
    "via": "canvasRelations"
+  },
+  {
+   "method": "GET",
+   "path": "/tasks/{}/plan",
+   "kind": "status",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "PUT",
+   "path": "/tasks/{}/plan/baseline",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/plan/lock",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/plan/proposals/{}/decision",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "GET",
+   "path": "/tasks/{}/stages",
+   "kind": "status",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "PUT",
+   "path": "/tasks/{}/stages",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/stages/{}/artifact",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/stages/{}/decision",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/stages/{}/resume",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
   }
  ],
  "exemptions": [],

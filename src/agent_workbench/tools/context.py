@@ -64,3 +64,7 @@ class SessionDeps:
     context_manager: Any | None = None
     pinned_facts: str = ""
     active_user_message: str = ""
+    # 任务规划/事件级同步：共享 TaskPlanningService 与当前任务/阶段快照文本。
+    planning: Any | None = None
+    planning_task_id: str | None = None
+    stage_context: str = ""

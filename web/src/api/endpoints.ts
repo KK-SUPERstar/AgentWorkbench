@@ -24,11 +24,13 @@ import type {
   RuntimeMetrics,
   Session,
   SessionContext,
+  StageSync,
   Subscription,
   Supervisor,
   SupervisorAlert,
   Task,
   TaskBudgetSnapshot,
+  TaskPlan,
   ToolCall,
   TurnError,
   UnifiedMessage,
@@ -225,6 +227,22 @@ export const api = {
   taskTurns: (id: string) => http.get<{ items: Json[] }>(`/tasks/${id}/turns`),
   taskDeliveries: (id: string) => http.get<{ items: Json[] }>(`/tasks/${id}/deliveries`),
   taskBudgetEvents: (id: string) => http.get<{ items: Json[] }>(`/tasks/${id}/budget-events`),
+  taskPlan: (id: string) => http.get<TaskPlan>(`/tasks/${id}/plan`),
+  setTaskPlanBaseline: (id: string, body: Json) =>
+    http.put<TaskPlan>(`/tasks/${id}/plan/baseline`, body),
+  lockTaskPlan: (id: string, body: { locked: boolean; item_id?: string | null }) =>
+    http.post<TaskPlan>(`/tasks/${id}/plan/lock`, body),
+  decideTaskPlanProposal: (id: string, itemId: string, body: { decision: string; reason?: string }) =>
+    http.post<TaskPlan>(`/tasks/${id}/plan/proposals/${itemId}/decision`, body),
+  taskStages: (id: string) => http.get<StageSync>(`/tasks/${id}/stages`),
+  setTaskStages: (id: string, body: Json) =>
+    http.put<StageSync & Json>(`/tasks/${id}/stages`, body),
+  submitTaskStageArtifact: (id: string, stageId: string, body: Json) =>
+    http.post<StageSync & Json>(`/tasks/${id}/stages/${stageId}/artifact`, body),
+  decideTaskStage: (id: string, stageId: string, body: Json) =>
+    http.post<StageSync & Json>(`/tasks/${id}/stages/${stageId}/decision`, body),
+  resumeTaskStage: (id: string, stageId: string, body: Json = {}) =>
+    http.post<StageSync & Json>(`/tasks/${id}/stages/${stageId}/resume`, body),
   pauseTask: (id: string) => http.post<Task>(`/tasks/${id}/pause`),
   resumeTask: (id: string, budgetAction?: string | null, budgetPercent = 50) =>
     http.post<Task>(`/tasks/${id}/resume`, { budget_action: budgetAction, budget_percent: budgetPercent }),

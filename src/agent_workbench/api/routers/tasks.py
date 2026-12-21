@@ -219,3 +219,116 @@ async def resolve_verification(turn_id: str, payload: ResolveVerificationPayload
     service.resolve_turn_verification(turn_id, payload.status, note=payload.note)
     log.write("audit", "turn_verification_resolved", level="warn", turn_id=turn_id, status=payload.status)
     return {"ok": True}
+
+
+# ---- 双层任务规划 + 事件级阶段同步 -----------------------------------------
+@router.get("/tasks/{task_id}/plan")
+async def get_task_plan(task_id: str, service: AppService = Depends(get_service)) -> dict:
+    return to_jsonable(service.task_plan(task_id))
+
+
+@router.put("/tasks/{task_id}/plan/baseline")
+async def set_task_plan_baseline(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    result = service.set_task_baseline(task_id, payload)
+    log.write("agent", "plan_baseline_set", task_id=task_id, version=(result.get("baseline") or {}).get("version"))
+    return to_jsonable(result)
+
+
+@router.post("/tasks/{task_id}/plan/lock")
+async def lock_task_plan(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    result = service.lock_task_baseline(
+        task_id, locked=bool(payload.get("locked", True)), item_id=payload.get("item_id"),
+    )
+    log.write("agent", "plan_baseline_lock", task_id=task_id, locked=bool(payload.get("locked", True)), item_id=payload.get("item_id"))
+    return to_jsonable(result)
+
+
+@router.post("/tasks/{task_id}/plan/proposals/{item_id}/decision")
+async def decide_task_plan_proposal(
+    task_id: str, item_id: str, payload: dict,
+    service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    result = service.decide_task_plan_proposal(
+        task_id, item_id,
+        decision=str(payload.get("decision") or ""),
+        reason=str(payload.get("reason") or ""),
+    )
+    log.write("audit", "plan_proposal_decided", task_id=task_id, item_id=item_id, decision=payload.get("decision"))
+    return to_jsonable(result)
+
+
+@router.get("/tasks/{task_id}/stages")
+async def get_task_stages(task_id: str, service: AppService = Depends(get_service)) -> dict:
+    return to_jsonable(service.task_stage_sync(task_id))
+
+
+@router.put("/tasks/{task_id}/stages")
+async def set_task_stages(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from agent_workbench.runtime.task_planning import StreamVersionConflict
+    from fastapi import HTTPException
+
+    try:
+        result = await service.set_task_stages(task_id, payload)
+    except StreamVersionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "stream_version_conflict", "message": str(exc)}) from exc
+    log.write("agent", "task_stages_planned", task_id=task_id, events=len(result.get("events") or []))
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
+
+
+@router.post("/tasks/{task_id}/stages/{stage_id}/artifact")
+async def submit_task_stage_artifact(
+    task_id: str, stage_id: str, payload: dict,
+    service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from agent_workbench.runtime.task_planning import StreamVersionConflict
+    from fastapi import HTTPException
+
+    try:
+        result = await service.submit_task_artifact(task_id, stage_id, payload)
+    except StreamVersionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "stream_version_conflict", "message": str(exc)}) from exc
+    log.write("agent", "stage_artifact_submitted", task_id=task_id, stage_id=stage_id)
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
+
+
+@router.post("/tasks/{task_id}/stages/{stage_id}/decision")
+async def decide_task_stage(
+    task_id: str, stage_id: str, payload: dict,
+    service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from agent_workbench.runtime.task_planning import StreamVersionConflict
+    from fastapi import HTTPException
+
+    try:
+        result = await service.decide_task_stage(task_id, stage_id, payload)
+    except StreamVersionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "stream_version_conflict", "message": str(exc)}) from exc
+    log.write(
+        "audit", "stage_review_decided", level="warn", task_id=task_id,
+        stage_id=stage_id, decision=payload.get("decision"), revision=payload.get("revision"),
+    )
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
+
+
+@router.post("/tasks/{task_id}/stages/{stage_id}/resume")
+async def resume_task_stage(
+    task_id: str, stage_id: str, payload: dict | None = None,
+    service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from agent_workbench.runtime.task_planning import StreamVersionConflict
+    from fastapi import HTTPException
+
+    try:
+        result = await service.resume_task_stage(
+            task_id, stage_id, reason=str((payload or {}).get("reason") or "human_resume"),
+        )
+    except StreamVersionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "stream_version_conflict", "message": str(exc)}) from exc
+    log.write("audit", "stage_resumed", level="warn", task_id=task_id, stage_id=stage_id)
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})

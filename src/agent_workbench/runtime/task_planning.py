@@ -1,0 +1,1547 @@
+"""Double-layer task planning + event-sourced stage synchronization.
+
+Architecture:
+- Planning: human baseline is immutable (`plan_baselines` history + triggers);
+  agent iterations append `plan_items` proposals/revisions (`plan.*` events).
+  The merged view is a projection over plan_items; the baseline panel reads
+  only the immutable baseline history.
+- Stage sync: `stage_events` is the append-only source of truth with
+  per-stream monotonic seq and optimistic concurrency (`stream_versions`).
+  `stage_projection` / `stage_artifacts` / `stage_reviews` are rebuildable
+  folds. Reactions (pass/rework/reject/rollback/escalate) append *new events*
+  rather than mutating history; deliveries reuse existing messaging sinks.
+
+This module is a service (not an agent): no own turn loop, budget or tools.
+"""
+
+from __future__ import annotations
+
+import inspect
+import sqlite3
+from typing import Any, Awaitable, Callable
+
+from agent_workbench.domain.entities import utc_now
+from agent_workbench.utils.ids import new_id
+
+PLAN_EVENT_KINDS = {
+    "plan.created",
+    "plan.item_added",
+    "plan.item_revised",
+    "plan.item_dropped",
+    "plan.proposal_decided",
+    "plan.baseline_locked",
+    "plan.baseline_unlocked",
+    "plan.status_changed",
+}
+
+STAGE_EVENT_KINDS = {
+    "stage.planned",
+    "artifact.submitted",
+    "review.requested",
+    "review.decided",
+    "rework.requested",
+    "stage.passed",
+    "stage.rejected",
+    "stage.rolled_back",
+    "stage.escalated",
+    "stage.unlocked",
+    "stage.awaiting_review_timeout",
+    "task.completed",
+}
+
+STAGE_STATUSES = {
+    "pending", "unlocked", "in_progress", "awaiting_review", "reworking",
+    "passed", "rejected", "rolled_back", "escalated",
+}
+
+PLAN_STATUS_FOR_STAGE = {
+    "unlocked": "in_progress",
+    "in_progress": "in_progress",
+    "reworking": "needs_rework",
+    "awaiting_review": "awaiting_review",
+    "passed": "done",
+    "rejected": "needs_rework",
+    "rolled_back": "needs_rework",
+    "escalated": "blocked",
+}
+
+
+def render_stage_context(sync: dict[str, Any], session_id: str, *, plan: dict[str, Any] | None = None) -> str:
+    stages = sync.get("stages") or []
+    if not stages:
+        return ""
+    lines = [
+        '<stage-sync source="runtime-stage-events">',
+        f"Task status: {sync.get('task_status') or 'unknown'}; stream_version={sync.get('stream_version', 0)}.",
+        "Stages (events are truth; do not edit the human baseline directly):",
+    ]
+    for stage in stages:
+        marker = ""
+        if stage.get("producer_session_id") == session_id:
+            marker += " [you=producer]"
+        if stage.get("reviewer_session_id") == session_id:
+            marker += " [you=reviewer]"
+        criteria = "; ".join(stage.get("exit_criteria") or []) or "-"
+        lines.append(
+            f"- {stage['stage_id']} «{stage.get('title')}» status={stage['status']} "
+            f"r{stage.get('current_revision', 0)} attempt={stage.get('attempt', 0)}/"
+            f"{stage.get('max_rework', 0)} reject={stage.get('reject_count', 0)}/"
+            f"{stage.get('max_reject', 0)}{marker} | criteria: {criteria}"
+        )
+    active = [
+        p for p in stages
+        if p.get("status") in ("unlocked", "in_progress", "reworking")
+        and (not p.get("producer_session_id") or p["producer_session_id"] == session_id)
+    ]
+    if active:
+        a = active[0]
+        lines.append(
+            f"Your action: produce stage {a['stage_id']} revision {a['current_revision'] + 1}, "
+            "then call submit_stage_artifact(...) and request_stage_review(...). "
+            "In group relay, report_done_criteria(satisfied=true, evidence=...) also submits artifact + requests review."
+        )
+    awaiting = [
+        p for p in stages if p.get("status") == "awaiting_review"
+        and (not p.get("reviewer_session_id") or p["reviewer_session_id"] == session_id)
+    ]
+    if awaiting:
+        a = awaiting[0]
+        lines.append(
+            f"Your review: stage {a['stage_id']} revision {a['current_revision']} is awaiting review. "
+            "Call decide_stage_review(stage_id, revision, decision=pass|rework|reject, ...); "
+            "reject requires rollback_to_stage_id or replan=true."
+        )
+    if plan and plan.get("items"):
+        active_titles = [str(i.get("title") or "") for i in plan["items"][:8]]
+        lines.append("Current merged plan items: " + " | ".join(active_titles))
+    lines.append("</stage-sync>")
+    return "\n".join(lines)
+
+
+class PlanningError(ValueError):
+    """Domain-level planning/stage error (mapped to HTTP 400/409 by routers)."""
+
+
+class PlanLockedError(PlanningError):
+    pass
+
+
+class StreamVersionConflict(PlanningError):
+    pass
+
+
+class RevisionLockError(PlanningError):
+    pass
+
+
+class StageStateError(PlanningError):
+    pass
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+class TaskPlanningService:
+    def __init__(
+        self,
+        repo: Any,
+        *,
+        event_bus: Any | None = None,
+        delivery_sink: Callable[[dict[str, Any]], Any] | None = None,
+        escalation_sink: Callable[[dict[str, Any]], Any] | None = None,
+        task_complete_sink: Callable[[dict[str, Any]], Any] | None = None,
+    ):
+        self.repo = repo
+        self.event_bus = event_bus
+        self.delivery_sink = delivery_sink
+        self.escalation_sink = escalation_sink
+        self.task_complete_sink = task_complete_sink
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+    def _emit(self, kind: str, payload: dict[str, Any], *, session_id: str | None = None) -> None:
+        if kind not in PLAN_EVENT_KINDS and kind not in STAGE_EVENT_KINDS:
+            raise PlanningError(f"未登记的规划/阶段事件 kind：{kind}")
+        if self.event_bus is None:
+            return
+        fields = {k: v for k, v in payload.items() if k not in ("event_id", "payload")}
+        self.event_bus.emit(kind, session_id, **fields)
+
+    def _require_task(self, task_id: str) -> Any:
+        task = self.repo.tasks.get(task_id)
+        if task is None:
+            raise KeyError("任务不存在")
+        return task
+
+    def _require_stage(self, task_id: str, stage_id: str) -> dict[str, Any]:
+        proj = self.repo.planning.get_projection(stage_id)
+        if proj is None or proj["task_id"] != task_id:
+            raise PlanningError(f"阶段不存在：{stage_id}")
+        return proj
+
+    def _proj_conn(self, conn: sqlite3.Connection, task_id: str, stage_id: str) -> dict[str, Any]:
+        proj = self.repo.planning.get_projection_conn(conn, stage_id)
+        if proj is None or proj["task_id"] != task_id:
+            raise PlanningError(f"阶段不存在：{stage_id}")
+        return proj
+
+    def _feedback_text_conn(self, conn: sqlite3.Connection, task_id: str, stage_id: str) -> str:
+        rows = self.repo.planning.list_reviews_conn(conn, stage_id)
+        if not rows:
+            return ""
+        lines = ["Feedback history (apply every item):"]
+        for row in rows:
+            fb = row.get("feedback") or {}
+            reason = fb.get("reason") or fb.get("notes") or ""
+            failed = fb.get("failed_criteria") or []
+            expected = fb.get("expected_change") or ""
+            lines.append(
+                f"- [{row['decision']} @r{row['revision']}] {reason}"
+                + (f"; failed_criteria={failed}" if failed else "")
+                + (f"; expected_change={expected}" if expected else "")
+            )
+        return "\n".join(lines)
+
+    def _plan_view(self, task_id: str) -> dict[str, Any]:
+        baseline = self.repo.planning.current_baseline(task_id)
+        baselines = self.repo.planning.list_baselines(task_id)
+        rows = self.repo.planning.list_plan_items(task_id)
+        active = [
+            item for item in rows
+            if item["approval_status"] == "approved"
+            and not item["superseded_by"]
+            and (item.get("patch") or {}).get("action") != "drop"
+        ]
+        proposals = [item for item in rows if item["approval_status"] == "pending_approval"]
+        superseded = [
+            item for item in rows
+            if item["superseded_by"] and item["approval_status"] == "approved"
+            and (item.get("patch") or {}).get("action") != "drop"
+        ]
+        return {
+            "task_id": task_id,
+            "baseline": baseline,
+            "baseline_history": [
+                {
+                    "id": b["id"], "version": b["version"], "created_by": b["created_by"],
+                    "created_at": b["created_at"], "locked": b["locked"],
+                    "is_current": b["is_current"], "item_count": len(b["items"]),
+                }
+                for b in baselines
+            ],
+            "items": active,
+            "proposals": proposals,
+            "superseded": superseded,
+            "locked": bool(baseline and baseline["locked"]),
+            "plan_events": self.repo.planning.list_plan_events(task_id, limit=200),
+        }
+
+    # ------------------------------------------------------------------
+    # planning: immutable human baseline + agent iterations
+    # ------------------------------------------------------------------
+    def get_task_plan(self, task_id: str) -> dict[str, Any]:
+        self._require_task(task_id)
+        return self._plan_view(task_id)
+
+    def set_baseline(
+        self,
+        task_id: str,
+        items: list[dict[str, Any]],
+        *,
+        actor: str = "user",
+        locked: bool = False,
+        source_event: bool = True,
+    ) -> dict[str, Any]:
+        self._require_task(task_id)
+        clean: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for idx, raw in enumerate(items or [], start=1):
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                raise PlanningError(f"第 {idx} 条计划缺少标题")
+            item_id = str(raw.get("id") or "").strip() or new_id("pit")
+            if item_id in seen:
+                raise PlanningError(f"计划条目 id 重复：{item_id}")
+            seen.add(item_id)
+            clean.append({
+                "id": item_id,
+                "title": title[:300],
+                "criteria": str(raw.get("criteria") or "").strip()[:2000],
+                "status": str(raw.get("status") or "pending")[:30],
+                "seq": idx,
+            })
+        if not clean:
+            raise PlanningError("基线至少需要一条计划条目")
+
+        with self.repo.db.transaction() as conn:
+            prior_locked = self.repo.planning.baseline_locked_conn(conn, task_id)
+            if prior_locked:
+                raise PlanLockedError("当前基线已锁定，请先解锁再编辑（会生成新的基线版本）")
+            baseline = self.repo.planning.create_baseline(
+                conn, task_id=task_id, items=clean, created_by=actor, locked=locked,
+            )
+            keep_ids = {item["id"] for item in clean}
+            existing_rows = self.repo.planning.list_plan_item_rows_conn(conn, task_id)
+            existing = {str(r["id"]): r for r in existing_rows}
+            for row in existing_rows:
+                rid = str(row["id"])
+                if (
+                    row["source"] == "human" and rid not in keep_ids
+                    and not row["superseded_by"]
+                ):
+                    self.repo.planning.update_plan_item(
+                        conn, rid, superseded_by=f"baseline:{baseline['version']}",
+                    )
+            for item in clean:
+                row = existing.get(item["id"])
+                if row is not None and row["source"] == "human":
+                    self.repo.planning.update_plan_item(
+                        conn, item["id"],
+                        baseline_id=baseline["id"], baseline_item_id=item["id"],
+                        title=item["title"], criteria=item["criteria"], seq=item["seq"],
+                        status=item["status"], approval_status="approved",
+                        superseded_by=None, locked=1 if (locked or bool(row["locked"])) else 0,
+                        revision=int(row["revision"]) + 1,
+                    )
+                elif row is not None:
+                    # id collision with an agent iteration row: keep the agent row, create a new human row.
+                    new_item = dict(item, id=new_id("pit"), task_id=task_id)
+                    self.repo.planning.insert_plan_item(
+                        conn, {
+                            **new_item, "baseline_id": baseline["id"],
+                            "baseline_item_id": new_item["id"], "source": "human",
+                            "approval_status": "approved", "locked": locked,
+                        },
+                    )
+                else:
+                    other_task = self.repo.planning.task_id_for_plan_item_conn(conn, item["id"])
+                    insert_item = dict(item)
+                    if other_task is not None:
+                        # plan_items.id 全局唯一：其他任务已占用同一逻辑 id 时给本任务新行 id，
+                        # baseline_item_id 仍保留人类基线条目 id。
+                        insert_item["id"] = new_id("pit")
+                    self.repo.planning.insert_plan_item(
+                        conn, {
+                            **insert_item, "task_id": task_id, "baseline_id": baseline["id"],
+                            "baseline_item_id": item["id"], "source": "human",
+                            "approval_status": "approved", "locked": locked,
+                        },
+                    )
+            event_payload = {
+                "baseline_id": baseline["id"], "version": baseline["version"],
+                "items": clean, "locked": baseline["locked"],
+            }
+            event = self.repo.planning.append_plan_event(
+                conn, task_id=task_id, kind="plan.created", source="human",
+                actor=actor, payload=event_payload,
+            ) if source_event else None
+            if locked:
+                lock_event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.baseline_locked", source="human",
+                    actor=actor, payload={"version": baseline["version"], "locked": True},
+                )
+            else:
+                lock_event = None
+        if event is not None:
+            self._emit("plan.created", {**event, "baseline_id": baseline["id"], "version": baseline["version"]})
+        if lock_event is not None:
+            self._emit("plan.baseline_locked", lock_event)
+        view = self._plan_view(task_id)
+        view["baseline_created"] = baseline
+        return view
+
+    def lock_baseline(self, task_id: str, locked: bool, *, item_id: str | None = None, actor: str = "user") -> dict[str, Any]:
+        self._require_task(task_id)
+        if self.repo.planning.current_baseline(task_id) is None:
+            raise PlanningError("尚未设置基线，无法锁定")
+        changed = self.repo.planning.set_baseline_locked(task_id, locked, item_id=item_id)
+        kind = "plan.baseline_locked" if locked else "plan.baseline_unlocked"
+        event_payload = {"locked": bool(locked), "item_id": item_id, "changed": changed}
+        with self.repo.db.transaction() as conn:
+            event = self.repo.planning.append_plan_event(
+                conn, task_id=task_id, kind=kind, source="human", actor=actor,
+                payload=event_payload,
+            )
+        self._emit(kind, event)
+        view = self._plan_view(task_id)
+        view["locked_changed"] = changed
+        return view
+
+    def _apply_plan_item(self, conn: sqlite3.Connection, item: dict[str, Any]) -> None:
+        action = (item.get("patch") or {}).get("action") or "add"
+        if action in ("revise", "drop"):
+            target = self.repo.planning.get_plan_item(item["task_id"], item.get("parent_item_id") or "")
+            if target is None:
+                raise PlanningError("提案指向的目标条目不存在")
+            self.repo.planning.update_plan_item(
+                conn, target["id"], superseded_by=item["id"],
+                status="dropped" if action == "drop" else target["status"],
+            )
+
+    def propose_plan_item(
+        self,
+        task_id: str,
+        *,
+        action: str,
+        title: str = "",
+        criteria: str = "",
+        target_item_id: str | None = None,
+        reason: str = "",
+        actor_session_id: str | None = None,
+        auto_accept: bool = False,
+        patch: dict[str, Any] | None = None,
+        correlation_id: str | None = None,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_task(task_id)
+        if action not in ("add", "revise", "drop"):
+            raise PlanningError("action 必须是 add / revise / drop")
+        baseline = self.repo.planning.current_baseline(task_id)
+        baseline_locked = bool(baseline and baseline["locked"])
+        target = None
+        if action in ("revise", "drop"):
+            if not target_item_id:
+                raise PlanningError(f"{action} 必须提供 target_item_id")
+            target = self.repo.planning.get_plan_item(task_id, target_item_id)
+            if target is None or target["superseded_by"]:
+                raise PlanningError("目标计划条目不存在或已被替换")
+            if target["approval_status"] != "approved":
+                raise PlanningError("不能修改仍待审批的提案")
+            if target.get("locked") and auto_accept:
+                auto_accept = False
+
+        if baseline_locked and auto_accept:
+            auto_accept = False
+
+        kind = {"add": "plan.item_added", "revise": "plan.item_revised", "drop": "plan.item_dropped"}[action]
+        new_title = (title or (target["title"] if target else "")).strip()
+        if action == "drop":
+            new_title = target["title"] if target else new_title
+        if not new_title:
+            raise PlanningError("计划条目缺少标题")
+        new_criteria = criteria if criteria else (target["criteria"] if target else "")
+        applied = bool(auto_accept)
+        approval = "approved" if applied else "pending_approval"
+        parent_revision = int(target["revision"]) if target else 0
+        with self.repo.db.transaction() as conn:
+            seq = self.repo.planning.next_item_seq(conn, task_id)
+            item = self.repo.planning.insert_plan_item(conn, {
+                "task_id": task_id,
+                "title": new_title[:300],
+                "criteria": str(new_criteria or "").strip()[:2000],
+                "status": target["status"] if target else "pending",
+                "source": "agent",
+                "parent_item_id": target["id"] if target else None,
+                "parent_revision": parent_revision,
+                "revision": parent_revision + 1,
+                "approval_status": approval,
+                "reason": (reason or "").strip()[:1000],
+                "patch": {"action": action, **(patch or {})},
+                "seq": 1000 + seq,
+            })
+            if applied:
+                self._apply_plan_item(conn, item)
+            event = self.repo.planning.append_plan_event(
+                conn, task_id=task_id, kind=kind, source="agent",
+                actor=actor_session_id or "agent", correlation_id=correlation_id,
+                payload={
+                    "item_id": item["id"], "item": item, "action": action,
+                    "reason": item["reason"], "approval_status": approval,
+                    "target_item_id": target["id"] if target else None,
+                    "locked_forced_pending": bool(
+                        target and target.get("locked") and not applied and auto_accept is False,
+                    ),
+                },
+                event_id=event_id,
+            )
+            if applied:
+                status_event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.status_changed", source="system",
+                    actor="system", caused_by=event["event_id"],
+                    payload={"item_id": item["id"], "status": item["status"], "reason": "auto_accepted"},
+                )
+            else:
+                status_event = None
+        self._emit(kind, event)
+        if status_event is not None:
+            self._emit("plan.status_changed", status_event)
+        return {
+            "item": item,
+            "applied": applied,
+            "pending_approval": not applied,
+            "event": event,
+            "plan": self._plan_view(task_id),
+        }
+
+    def decide_plan_proposal(
+        self,
+        task_id: str,
+        item_id: str,
+        *,
+        decision: str,
+        actor: str = "user",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        self._require_task(task_id)
+        if decision not in ("accept", "reject"):
+            raise PlanningError("decision 必须是 accept 或 reject")
+        item = self.repo.planning.get_plan_item(task_id, item_id)
+        if item is None:
+            raise PlanningError("提案不存在")
+        if item["approval_status"] != "pending_approval":
+            raise PlanningError("该条目不是待审批提案")
+        accepted = decision == "accept"
+        with self.repo.db.transaction() as conn:
+            self.repo.planning.update_plan_item(
+                conn, item_id, approval_status="approved" if accepted else "rejected",
+            )
+            item = self.repo.planning.get_plan_item(task_id, item_id) or item
+            if accepted:
+                self._apply_plan_item(conn, item)
+            event = self.repo.planning.append_plan_event(
+                conn, task_id=task_id, kind="plan.proposal_decided", source="human",
+                actor=actor,
+                payload={
+                    "item_id": item_id, "decision": decision, "accepted": accepted,
+                    "reason": reason or "", "action": (item.get("patch") or {}).get("action"),
+                },
+            )
+            status_event = None
+            if accepted:
+                status_event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.status_changed", source="system",
+                    actor="system", caused_by=event["event_id"],
+                    payload={"item_id": item_id, "status": item["status"], "reason": "proposal_accepted"},
+                )
+        self._emit("plan.proposal_decided", event)
+        if status_event is not None:
+            self._emit("plan.status_changed", status_event)
+        view = self._plan_view(task_id)
+        view["event"] = event
+        return view
+
+    # ------------------------------------------------------------------
+    # stage events: append + optimistic concurrency + projection
+    # ------------------------------------------------------------------
+    def list_stage_events(self, task_id: str, *, limit: int = 500, ascending: bool = True) -> list[dict[str, Any]]:
+        self._require_task(task_id)
+        return self.repo.planning.list_stage_events(task_id, limit=limit, ascending=ascending)
+
+    def get_stage_sync(self, task_id: str) -> dict[str, Any]:
+        self._require_task(task_id)
+        task = self.repo.tasks.get(task_id)
+        projections = self.repo.planning.list_projections(task_id)
+        for proj in projections:
+            proj["artifacts"] = self.repo.planning.list_artifacts(proj["stage_id"])
+            proj["reviews"] = self.repo.planning.list_reviews(proj["stage_id"])
+        events = self.repo.planning.list_stage_events(task_id, limit=500, ascending=True)
+        stream_id = f"task-{task_id}"
+        version = self.repo.planning.get_stream_version(stream_id)
+        return {
+            "task_id": task_id,
+            "task_status": getattr(task, "status", None),
+            "stream_id": stream_id,
+            "stream_version": int(version),
+            "stages": projections,
+            "events": events,
+            "completed": bool(projections) and all(p["status"] == "passed" for p in projections),
+            "has_stage_plan": bool(projections),
+        }
+
+    async def plan_stages(self, task_id: str, stages: list[dict[str, Any]], *, actor: str = "user", correlation_id: str | None = None) -> dict[str, Any]:
+        self._require_task(task_id)
+        if not stages:
+            raise PlanningError("至少需要一个阶段")
+        clean: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for idx, raw in enumerate(stages, start=1):
+            stage_id = str(raw.get("stage_id") or raw.get("id") or f"stage-{task_id[:8]}-{idx}")
+            if stage_id in seen:
+                raise PlanningError(f"阶段 id 重复：{stage_id}")
+            seen.add(stage_id)
+            criteria = raw.get("exit_criteria") or []
+            if isinstance(criteria, str):
+                criteria = [line.strip() for line in criteria.splitlines() if line.strip()]
+            deps = raw.get("depends_on") or []
+            if isinstance(deps, str):
+                deps = [deps]
+            clean.append({
+                "stage_id": stage_id,
+                "title": str(raw.get("title") or stage_id)[:300],
+                "plan_item_id": raw.get("plan_item_id"),
+                "producer_session_id": raw.get("producer_session_id"),
+                "reviewer_session_id": raw.get("reviewer_session_id"),
+                "exit_criteria": [str(c)[:500] for c in criteria],
+                "depends_on": [str(d) for d in deps],
+                "max_rework": max(0, int(raw.get("max_rework", 2))),
+                "max_reject": max(0, int(raw.get("max_reject", 1))),
+                "seq": idx,
+            })
+        known = {s["stage_id"] for s in clean}
+        for stage in clean:
+            missing = [d for d in stage["depends_on"] if d not in known]
+            if missing:
+                raise PlanningError(f"阶段 {stage['stage_id']} 依赖未知阶段：{missing}")
+        result = self._run_append_sync(
+            task_id,
+            kind="stage.planned",
+            payload={"stages": clean},
+            actor_session_id=actor,
+            actor_source="human",
+            correlation_id=correlation_id,
+            revision=None,
+            expected_stream_version=None,
+            event_id=None,
+        )
+        await self._finish_side_effects(result)
+        return result
+
+    async def plan_stages_from_baseline(
+        self,
+        task_id: str,
+        *,
+        producer_session_id: str | None = None,
+        reviewer_session_id: str | None = None,
+        max_rework: int = 2,
+        max_reject: int = 1,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        task = self._require_task(task_id)
+        if self.repo.planning.has_stage_plan(task_id):
+            raise StageStateError("该任务已存在阶段计划，不能重复生成")
+        plan = self._plan_view(task_id)
+        items = plan.get("items") or []
+        if not items:
+            raise PlanningError("请先设置任务基线，再生成阶段计划")
+        sessions = self.repo.tasks.sessions(task_id)
+        owner = getattr(task, "owner_session_id", None)
+        ordered = ([owner] if owner else []) + [s for s in sessions if s != owner]
+        producer = producer_session_id or (ordered[0] if ordered else None)
+        reviewer = reviewer_session_id or (ordered[1] if len(ordered) > 1 else producer)
+        if not producer:
+            raise PlanningError("任务没有可分配的 producer 会话，请传入 producer_session_id")
+        stages: list[dict[str, Any]] = []
+        previous: str | None = None
+        for idx, item in enumerate(items, start=1):
+            sid = f"stage-{idx}-{str(item['id'])[-6:]}"
+            criteria = [item["criteria"]] if item.get("criteria") else [
+                f"完成计划条目「{item['title']}」并提交可核验证据",
+            ]
+            stages.append({
+                "stage_id": sid,
+                "title": item["title"],
+                "plan_item_id": item["id"],
+                "producer_session_id": producer,
+                "reviewer_session_id": reviewer,
+                "exit_criteria": criteria,
+                "depends_on": [previous] if previous else [],
+                "max_rework": max_rework,
+                "max_reject": max_reject,
+                "seq": idx,
+            })
+            previous = sid
+        return await self.plan_stages(task_id, stages, actor=actor)
+
+    def _latest_correlation(self, conn: sqlite3.Connection, stream_id: str) -> str | None:
+        return self.repo.planning.latest_correlation_conn(conn, stream_id)
+
+    def _run_append_sync(
+        self,
+        task_id: str,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        actor_session_id: str | None,
+        actor_source: str,
+        correlation_id: str | None,
+        revision: int | None,
+        expected_stream_version: int | None,
+        event_id: str | None,
+        caused_by: str | None = None,
+    ) -> dict[str, Any]:
+        stream_id = f"task-{task_id}"
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self.repo.planning  # facade sanity
+            if event_id:
+                existing = self.repo.planning.find_stage_event_conn(conn, event_id)
+                if existing is not None:
+                    return {
+                        "created": False, "events": [existing],
+                        "stream_version": self.repo.planning.stream_version(conn, stream_id),
+                        "deliveries": [], "escalations": [], "task_completed": [],
+                        "plan_events": [],
+                    }
+            version = self.repo.planning.stream_version(conn, stream_id)
+            if expected_stream_version is not None and int(expected_stream_version) != version:
+                raise StreamVersionConflict(
+                    f"流的当前版本为 {version}，expected={expected_stream_version}（并发冲突）",
+                )
+            corr = correlation_id or self._latest_correlation(conn, stream_id) or new_id("corr")
+            new_events: list[dict[str, Any]] = []
+            deliveries: list[dict[str, Any]] = []
+            escalations: list[dict[str, Any]] = []
+            completed: list[dict[str, Any]] = []
+            plan_events: list[dict[str, Any]] = []
+            queue: list[dict[str, Any]] = [{
+                "kind": kind, "payload": payload, "actor_session_id": actor_session_id,
+                "actor_source": actor_source, "correlation_id": corr,
+                "caused_by": caused_by, "revision": revision,
+                "event_id": event_id, "task_id": task_id,
+            }]
+            guard = 0
+            while queue:
+                guard += 1
+                if guard > 200:
+                    raise StageStateError("阶段事件反应链过长，已中止")
+                spec = queue.pop(0)
+                version += 1
+                ev = self.repo.planning.insert_stage_event(
+                    conn,
+                    stream_id=stream_id,
+                    seq=version,
+                    event_id=spec["event_id"] or new_id("sevt"),
+                    kind=spec["kind"],
+                    payload=spec["payload"],
+                    actor_session_id=spec.get("actor_session_id"),
+                    actor_source=spec.get("actor_source", "system"),
+                    correlation_id=spec.get("correlation_id"),
+                    caused_by=spec.get("caused_by"),
+                    revision=spec.get("revision"),
+                )
+                new_events.append(ev)
+                outcome = self._project_event(conn, ev)
+                for derived in outcome["derived"]:
+                    derived.setdefault("correlation_id", corr)
+                    derived.setdefault("caused_by", ev["event_id"])
+                    derived.setdefault("actor_session_id", None)
+                    derived.setdefault("actor_source", "system")
+                    derived.setdefault("event_id", None)
+                    derived["task_id"] = task_id
+                    queue.append(derived)
+                deliveries.extend(outcome["deliveries"])
+                escalations.extend(outcome["escalations"])
+                completed.extend(outcome["task_completed"])
+                plan_events.extend(outcome["plan_events"])
+            self.repo.planning.set_stream_version(conn, stream_id, version)
+            return {
+                "created": True,
+                "events": new_events,
+                "stream_version": version,
+                "deliveries": deliveries,
+                "escalations": escalations,
+                "task_completed": completed,
+                "plan_events": plan_events,
+            }
+
+        result = self.repo.db.run_transaction(_tx)
+        # Side effects only after the append transaction committed.
+        for ev in result.get("events", []):
+            if result["created"]:
+                self._emit(ev["kind"], {
+                    "task_id": task_id, "stream_id": ev["stream_id"],
+                    "seq": ev["seq"], "event_id": ev["event_id"],
+                    "stage_id": ev["payload"].get("stage_id"),
+                    "revision": ev.get("revision"), "status": ev["payload"].get("status"),
+                }, session_id=ev.get("actor_session_id"))
+        for pe in result.get("plan_events", []):
+            if result["created"]:
+                self._emit(pe["kind"], pe)
+        return result
+
+    async def _finish_side_effects(self, result: dict[str, Any]) -> None:
+        if result.get("created"):
+            for delivery in result.get("deliveries", []):
+                if self.delivery_sink is not None:
+                    try:
+                        await _maybe_await(self.delivery_sink(delivery))
+                    except Exception:  # noqa: BLE001 - delivery failure must not lose events
+                        pass
+            for esc in result.get("escalations", []):
+                self._write_escalation_signal(esc)
+                if self.escalation_sink is not None:
+                    try:
+                        await _maybe_await(self.escalation_sink(esc))
+                    except Exception:  # noqa: BLE001
+                        pass
+            for done in result.get("task_completed", []):
+                await self._finalize_task_completed(done)
+
+    def _write_escalation_signal(self, esc: dict[str, Any]) -> None:
+        task_id = esc["task_id"]
+        group_id = self.repo.planning.group_id_for_task(task_id)
+        try:
+            signal_id = self.repo.planning.add_task_intent_signal(
+                task_id=task_id, group_id=group_id,
+                session_id=str(esc.get("producer_session_id") or ""),
+                turn_id=None, kind="need_info",
+                reason=f"阶段 {esc.get('stage_id')} 升级：{esc.get('reason')}",
+                details={
+                    "source": "stage_sync", "task_id": task_id,
+                    "stage_id": esc.get("stage_id"), "reason": esc.get("reason"),
+                    "attempt": esc.get("attempt"), "reject_count": esc.get("reject_count"),
+                },
+            )
+            esc["signal_id"] = signal_id
+        except Exception:  # noqa: BLE001 - signal is best effort
+            pass
+
+    async def _finalize_task_completed(self, done: dict[str, Any]) -> None:
+        task_id = done["task_id"]
+        task = self.repo.tasks.get(task_id)
+        if task is not None and task.status not in ("completed", "cancelled"):
+            acceptance = dict(getattr(task, "acceptance", {}) or {})
+            acceptance["stage_sync"] = {
+                "completed": True, "stages": done.get("payload", {}).get("stages", []),
+                "at": utc_now(),
+            }
+            self.repo.tasks.set_status(task_id, "completed", acceptance=acceptance, finished=True)
+        if self.task_complete_sink is not None:
+            try:
+                await _maybe_await(self.task_complete_sink(done))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _list_proj_conn(self, conn: sqlite3.Connection, task_id: str) -> list[dict[str, Any]]:
+        return self.repo.planning.list_projections_conn(conn, task_id)
+
+    def _update_proj_conn(self, conn: sqlite3.Connection, proj: dict[str, Any]) -> None:
+        self.repo.planning.upsert_projection(conn, proj)
+
+    def _delivery_for_stage(
+        self, task_id: str, proj: dict[str, Any], *, kind: str, extra: str = "",
+        revision: int | None = None, role: str = "producer",
+    ) -> dict[str, Any] | None:
+        recipient = proj.get("producer_session_id")
+        if role == "reviewer":
+            recipient = proj.get("reviewer_session_id") or recipient
+        if not recipient:
+            return None
+        task = self.repo.tasks.get(task_id)
+        title = getattr(task, "title", "") or task_id
+        goal = getattr(task, "goal", "") or ""
+        criteria = proj.get("exit_criteria") or []
+        lines = [
+            f'<stage-ask stage_id="{proj["stage_id"]}" task_id="{task_id}" action="{kind}" attempt="{proj.get("attempt", 0)}">',
+            f"Task: {title}",
+            f"Goal: {goal}" if goal else "",
+            f"Stage: {proj.get('title') or proj['stage_id']} (plan_item_id={proj.get('plan_item_id') or '-'})",
+            "Exit criteria:",
+            *[f"- {c}" for c in criteria],
+        ]
+        if revision is not None:
+            label = "Revision to review" if role == "reviewer" else "Revision to produce"
+            lines.append(f"{label}: {revision}")
+        if extra:
+            lines.append(extra)
+        if role == "reviewer":
+            lines.append(
+                "Review the submitted artifact, then call decide_stage_review(stage_id=..., revision=..., "
+                "decision='pass'|'rework'|'reject', ...) or decide it in the task planning UI."
+            )
+        else:
+            lines.append(
+                "Produce the stage artifact, then call submit_stage_artifact(stage_id=..., ref=..., summary=...) "
+                "and request_stage_review(stage_id=..., revision=...) with evidence. In group relay, "
+                "report_done_criteria(satisfied=true, evidence=...) also submits artifact + requests review."
+            )
+        lines.append("</stage-ask>")
+        body = "\n".join(line for line in lines if line)
+        return {
+            "recipient_session_id": recipient,
+            "body": body,
+            "metadata": {
+                "task_id": task_id, "stage_id": proj["stage_id"], "kind": kind,
+                "revision": revision, "attempt": proj.get("attempt", 0),
+                "plan_item_id": proj.get("plan_item_id"),
+            },
+        }
+
+    def _feedback_text(self, task_id: str, stage_id: str) -> str:
+        reviews = self.repo.planning.list_reviews(stage_id)
+        if not reviews:
+            return ""
+        lines = ["Feedback history (apply every item):"]
+        for review in reviews:
+            fb = review.get("feedback") or {}
+            reason = fb.get("reason") or fb.get("notes") or ""
+            failed = fb.get("failed_criteria") or []
+            expected = fb.get("expected_change") or ""
+            lines.append(
+                f"- [{review.get('decision')} @r{review.get('revision')}] {reason}"
+                + (f"; failed_criteria={failed}" if failed else "")
+                + (f"; expected_change={expected}" if expected else "")
+            )
+        return "\n".join(lines)
+
+    def _sync_plan_status(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        proj: dict[str, Any],
+        *,
+        caused_by: str | None,
+    ) -> list[dict[str, Any]]:
+        item_id = proj.get("plan_item_id")
+        if not item_id:
+            return []
+        status = PLAN_STATUS_FOR_STAGE.get(proj["status"])
+        if not status:
+            return []
+        item = self.repo.planning.get_plan_item(task_id, item_id)
+        if item is None or item["status"] == status:
+            return []
+        self.repo.planning.update_item_status(conn, item_id, status)
+        pe = self.repo.planning.append_plan_event(
+            conn, task_id=task_id, kind="plan.status_changed", source="system",
+            actor="system", caused_by=caused_by,
+            payload={"item_id": item_id, "status": status, "stage_id": proj["stage_id"]},
+        )
+        return [pe]
+
+    def _project_event(self, conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, Any]:
+        """Fold one event into projections; return derived events/deliveries/actions.
+
+        Must be deterministic and idempotent so `rebuild_projection` can replay
+        the whole stream into empty projection tables.
+        """
+        kind = event["kind"]
+        payload = event.get("payload") or {}
+        task_id = event["stream_id"].removeprefix("task-")
+        out: dict[str, Any] = {
+            "derived": [], "deliveries": [], "escalations": [],
+            "task_completed": [], "plan_events": [],
+        }
+        stage_id = payload.get("stage_id")
+
+        if kind == "stage.planned":
+            stages = payload.get("stages") or []
+            existing = {p["stage_id"] for p in self._list_proj_conn(conn, task_id)}
+            for idx, stage in enumerate(stages, start=1):
+                sid = str(stage["stage_id"])
+                if sid in existing:
+                    continue
+                proj = {
+                    "stage_id": sid, "task_id": task_id,
+                    "plan_item_id": stage.get("plan_item_id"),
+                    "seq": int(stage.get("seq") or idx),
+                    "title": stage.get("title") or sid,
+                    "status": "pending", "attempt": 0, "reject_count": 0,
+                    "max_rework": int(stage.get("max_rework", 2)),
+                    "max_reject": int(stage.get("max_reject", 1)),
+                    "current_revision": 0,
+                    "producer_session_id": stage.get("producer_session_id"),
+                    "reviewer_session_id": stage.get("reviewer_session_id"),
+                    "exit_criteria": stage.get("exit_criteria") or [],
+                    "depends_on": stage.get("depends_on") or [],
+                }
+                self._update_proj_conn(conn, proj)
+            # Explicit dependency graphs unlock roots in parallel; with no explicit
+            # dependencies the default is serial: only the first stage unlocks.
+            has_explicit_deps = any(bool(s.get("depends_on")) for s in stages)
+            for proj in self._list_proj_conn(conn, task_id):
+                if proj["status"] != "pending":
+                    continue
+                if has_explicit_deps:
+                    if not proj.get("depends_on"):
+                        out["derived"].append({
+                            "kind": "stage.unlocked",
+                            "payload": {"stage_id": proj["stage_id"], "reason": "initial"},
+                        })
+                elif proj["seq"] == 1:
+                    out["derived"].append({
+                        "kind": "stage.unlocked",
+                        "payload": {"stage_id": proj["stage_id"], "reason": "initial"},
+                    })
+            return out
+
+        if kind == "artifact.submitted":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            incoming = payload.get("revision")
+            expected_next = proj["current_revision"] + 1
+            if incoming is None:
+                incoming = expected_next
+            incoming = int(incoming)
+            if incoming != expected_next:
+                raise RevisionLockError(
+                    f"artifact 修订号过期：当前 revision={proj['current_revision']}，期望 {expected_next}，收到 {incoming}",
+                )
+            if proj["status"] not in ("unlocked", "in_progress", "reworking", "awaiting_review"):
+                raise StageStateError(f"阶段 {stage_id} 当前状态 {proj['status']} 不能提交产出")
+            if payload.get("expected_revision") is not None and int(payload["expected_revision"]) != proj["current_revision"]:
+                raise RevisionLockError("提交所依据的 revision 已过期")
+            self.repo.planning.upsert_artifact(
+                conn, stage_id=proj["stage_id"], revision=incoming,
+                ref=str(payload.get("ref") or ""), summary=str(payload.get("summary") or ""),
+                actor_session_id=event.get("actor_session_id"),
+            )
+            proj["current_revision"] = incoming
+            proj["status"] = "awaiting_review"
+            self._update_proj_conn(conn, proj)
+            if payload.get("request_review"):
+                out["derived"].append({
+                    "kind": "review.requested",
+                    "payload": {
+                        "stage_id": proj["stage_id"], "revision": incoming,
+                        "exit_criteria_snapshot": proj.get("exit_criteria") or [],
+                    },
+                    "revision": incoming,
+                })
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "review.requested":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            revision = int(payload.get("revision") or 0)
+            if proj["status"] != "awaiting_review":
+                raise StageStateError(f"阶段 {stage_id} 状态 {proj['status']} 不能发起评审")
+            if revision and revision != proj["current_revision"]:
+                raise RevisionLockError(
+                    f"只能对当前 revision={proj['current_revision']} 发起评审，收到 {revision}",
+                )
+            if payload.get("exit_criteria_snapshot") is None:
+                payload["exit_criteria_snapshot"] = proj.get("exit_criteria") or []
+            delivery = self._delivery_for_stage(
+                task_id, proj, kind="review_requested", role="reviewer",
+                revision=proj["current_revision"],
+                extra=f"Artifact revision {proj['current_revision']} is awaiting your review.",
+            )
+            if delivery:
+                out["deliveries"].append(delivery)
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "review.decided":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            decision = str(payload.get("decision") or "")
+            if decision not in ("pass", "rework", "reject"):
+                raise PlanningError("decision 必须是 pass / rework / reject")
+            revision = int(payload.get("revision") or proj["current_revision"])
+            if proj["status"] != "awaiting_review":
+                raise StageStateError(f"阶段 {stage_id} 当前状态 {proj['status']} 不能评审")
+            if revision != proj["current_revision"]:
+                raise RevisionLockError(
+                    f"评审修订号过期：当前 revision={proj['current_revision']}，收到 {revision}",
+                )
+            reviewer = proj.get("reviewer_session_id")
+            actor_sid = event.get("actor_session_id")
+            if event.get("actor_source") == "agent" and reviewer and actor_sid and actor_sid != reviewer:
+                raise StageStateError(f"仅指定 reviewer（{reviewer}）可评审该阶段")
+            raw_feedback = payload.get("feedback")
+            if isinstance(raw_feedback, dict):
+                feedback = dict(raw_feedback)
+            else:
+                feedback = {"reason": str(raw_feedback or payload.get("reason") or "")}
+            feedback.setdefault("reason", str(payload.get("reason") or ""))
+            self.repo.planning.insert_review(
+                conn, stage_id=proj["stage_id"], revision=revision,
+                decision=decision, feedback=feedback,
+                actor=str(actor_sid or payload.get("actor") or event.get("actor_source") or "user"),
+                event_id=event["event_id"],
+            )
+            if decision == "pass":
+                proj["status"] = "passed"
+                self._update_proj_conn(conn, proj)
+                out["derived"].append({
+                    "kind": "stage.passed",
+                    "payload": {
+                        "stage_id": proj["stage_id"], "revision": revision,
+                        "plan_item_id": proj.get("plan_item_id"),
+                        "title": proj.get("title"), "feedback": feedback,
+                    },
+                    "revision": revision,
+                })
+            elif decision == "rework":
+                attempt = proj["attempt"] + 1
+                proj["attempt"] = attempt
+                if attempt > proj["max_rework"]:
+                    proj["status"] = "escalated"
+                    self._update_proj_conn(conn, proj)
+                    out["derived"].append({
+                        "kind": "stage.escalated",
+                        "payload": {
+                            "stage_id": proj["stage_id"], "reason": "max_rework",
+                            "attempt": attempt, "max_rework": proj["max_rework"],
+                            "revision": revision, "feedback": feedback,
+                            "producer_session_id": proj.get("producer_session_id"),
+                        },
+                        "revision": revision,
+                    })
+                else:
+                    proj["status"] = "reworking"
+                    self._update_proj_conn(conn, proj)
+                    out["derived"].append({
+                        "kind": "rework.requested",
+                        "payload": {
+                            "stage_id": proj["stage_id"], "revision": revision,
+                            "attempt": attempt, "feedback": feedback,
+                            "exit_criteria": proj.get("exit_criteria") or [],
+                            "producer_session_id": proj.get("producer_session_id"),
+                        },
+                        "revision": revision,
+                    })
+            else:  # reject
+                rollback_to = payload.get("rollback_to_stage_id")
+                replan = bool(payload.get("replan"))
+                if not rollback_to and not replan:
+                    raise StageStateError("reject 必须提供 rollback_to_stage_id 或 replan=true")
+                if rollback_to:
+                    target = self.repo.planning.get_projection_conn(conn, str(rollback_to))
+                    if target is None or target["task_id"] != task_id:
+                        raise PlanningError(f"rollback_to_stage_id 不属于当前任务：{rollback_to}")
+                reject_count = proj["reject_count"] + 1
+                proj["reject_count"] = reject_count
+                if reject_count > proj["max_reject"]:
+                    proj["status"] = "escalated"
+                    self._update_proj_conn(conn, proj)
+                    out["derived"].append({
+                        "kind": "stage.escalated",
+                        "payload": {
+                            "stage_id": proj["stage_id"], "reason": "max_reject",
+                            "reject_count": reject_count, "max_reject": proj["max_reject"],
+                            "revision": revision, "feedback": feedback,
+                            "rollback_to_stage_id": rollback_to,
+                            "producer_session_id": proj.get("producer_session_id"),
+                        },
+                        "revision": revision,
+                    })
+                elif replan and not rollback_to:
+                    proj["status"] = "escalated"
+                    self._update_proj_conn(conn, proj)
+                    out["derived"].append({
+                        "kind": "stage.escalated",
+                        "payload": {
+                            "stage_id": proj["stage_id"], "reason": "replan_requested",
+                            "revision": revision, "feedback": feedback,
+                            "producer_session_id": proj.get("producer_session_id"),
+                        },
+                        "revision": revision,
+                    })
+                else:
+                    proj["status"] = "rejected"
+                    proj["rollback_to_stage_id"] = rollback_to
+                    self._update_proj_conn(conn, proj)
+                    out["derived"].append({
+                        "kind": "stage.rejected",
+                        "payload": {
+                            "stage_id": proj["stage_id"], "revision": revision,
+                            "rollback_to_stage_id": rollback_to, "replan": replan,
+                            "feedback": feedback,
+                        },
+                        "revision": revision,
+                    })
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "rework.requested":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            if proj["status"] != "escalated":
+                proj["status"] = "reworking"
+                proj["attempt"] = int(payload.get("attempt") or proj["attempt"])
+                self._update_proj_conn(conn, proj)
+                extra = "<stage-feedback>\n" + self._feedback_text_conn(conn, task_id, proj["stage_id"]) + "\n</stage-feedback>"
+                delivery = self._delivery_for_stage(
+                    task_id, proj, kind="rework", extra=extra,
+                    revision=proj["current_revision"] + 1,
+                )
+                if delivery:
+                    out["deliveries"].append(delivery)
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "stage.rejected":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            proj["status"] = "rejected"
+            proj["rollback_to_stage_id"] = payload.get("rollback_to_stage_id")
+            self._update_proj_conn(conn, proj)
+            if payload.get("rollback_to_stage_id"):
+                out["derived"].append({
+                    "kind": "stage.rolled_back",
+                    "payload": {
+                        "stage_id": payload.get("rollback_to_stage_id"),
+                        "rejected_stage_id": proj["stage_id"],
+                        "rollback_to_stage_id": payload.get("rollback_to_stage_id"),
+                        "reason": (payload.get("feedback") or {}).get("reason") or "rejected",
+                        "feedback": payload.get("feedback") or {},
+                    },
+                    "revision": event.get("revision"),
+                })
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "stage.rolled_back":
+            target_id = str(payload.get("rollback_to_stage_id") or stage_id or "")
+            target = self._proj_conn(conn, task_id, target_id)
+            projections = self._list_proj_conn(conn, task_id)
+            for proj in projections:
+                if proj["stage_id"] == target["stage_id"]:
+                    proj["status"] = "unlocked"
+                    proj["rollback_to_stage_id"] = None
+                    self._update_proj_conn(conn, proj)
+                elif proj["seq"] > target["seq"] and proj["status"] not in ("escalated",):
+                    proj["status"] = "pending"
+                    self._update_proj_conn(conn, proj)
+            out["derived"].append({
+                "kind": "stage.unlocked",
+                "payload": {
+                    "stage_id": target["stage_id"], "reason": "rollback",
+                    "rollback_from": payload.get("rejected_stage_id"),
+                    "feedback": payload.get("feedback") or {},
+                },
+            })
+            refreshed = self._proj_conn(conn, task_id, target["stage_id"])
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, refreshed, caused_by=event["event_id"]))
+            return out
+
+        if kind == "stage.passed":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            proj["status"] = "passed"
+            self._update_proj_conn(conn, proj)
+            projections = self._list_proj_conn(conn, task_id)
+            by_id = {p["stage_id"]: p for p in projections}
+            for cand in projections:
+                if cand["status"] != "pending":
+                    continue
+                deps = cand.get("depends_on") or []
+                if deps:
+                    if all(by_id.get(d, {}).get("status") == "passed" for d in deps):
+                        out["derived"].append({
+                            "kind": "stage.unlocked",
+                            "payload": {"stage_id": cand["stage_id"], "reason": "deps_satisfied"},
+                        })
+                elif cand["seq"] > proj["seq"]:
+                    # No explicit dependencies: default serial order after the passed stage.
+                    # Only unlock if no earlier stage is still unfinished.
+                    earlier_unfinished = any(
+                        other["seq"] < cand["seq"] and other["status"] not in ("passed",)
+                        for other in projections
+                    )
+                    if not earlier_unfinished:
+                        out["derived"].append({
+                            "kind": "stage.unlocked",
+                            "payload": {"stage_id": cand["stage_id"], "reason": "serial_next"},
+                        })
+            if projections and all(p["status"] == "passed" for p in projections):
+                out["derived"].append({
+                    "kind": "task.completed",
+                    "payload": {
+                        "task_id": task_id,
+                        "stages": [
+                            {
+                                "stage_id": p["stage_id"], "revision": p["current_revision"],
+                                "attempt": p["attempt"],
+                            }
+                            for p in projections
+                        ],
+                    },
+                })
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "stage.unlocked":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            if proj["status"] == "pending":
+                proj["status"] = "unlocked"
+                self._update_proj_conn(conn, proj)
+            elif payload.get("force") and proj["status"] == "escalated":
+                proj["status"] = "unlocked"
+                if payload.get("reset_counts"):
+                    proj["attempt"] = 0
+                    proj["reject_count"] = 0
+                proj["rollback_to_stage_id"] = None
+                self._update_proj_conn(conn, proj)
+            extra = ""
+            if payload.get("feedback"):
+                feedback = payload["feedback"]
+                extra = (
+                    "<stage-feedback>\n"
+                    f"Rollback reason: {feedback.get('reason', '')}\n"
+                    f"{self._feedback_text_conn(conn, task_id, proj['stage_id'])}\n"
+                    "</stage-feedback>"
+                )
+            delivery = self._delivery_for_stage(
+                task_id, proj, kind="unlock", extra=extra,
+                revision=proj["current_revision"] + 1,
+            )
+            if delivery:
+                out["deliveries"].append(delivery)
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "stage.escalated":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            proj["status"] = "escalated"
+            self._update_proj_conn(conn, proj)
+            out["escalations"].append({
+                "task_id": task_id,
+                "group_id": self.repo.planning.group_id_for_task(task_id),
+                "stage_id": proj["stage_id"],
+                "title": proj.get("title"),
+                "reason": payload.get("reason") or "escalated",
+                "attempt": payload.get("attempt", proj["attempt"]),
+                "reject_count": payload.get("reject_count", proj["reject_count"]),
+                "producer_session_id": proj.get("producer_session_id"),
+                "payload": payload,
+            })
+            out["plan_events"].extend(self._sync_plan_status(conn, task_id, proj, caused_by=event["event_id"]))
+            return out
+
+        if kind == "stage.awaiting_review_timeout":
+            proj = self._proj_conn(conn, task_id, str(stage_id or ""))
+            if proj["status"] == "awaiting_review":
+                delivery = self._delivery_for_stage(
+                    task_id, proj, kind="review_timeout", role="reviewer",
+                    extra=f"Review timed out after {payload.get('wait_seconds')}s; please submit an updated review or rework.",
+                    revision=proj["current_revision"],
+                )
+                if delivery:
+                    out["deliveries"].append(delivery)
+            return out
+
+        if kind == "task.completed":
+            out["task_completed"].append({"task_id": task_id, "payload": payload})
+            return out
+
+        raise PlanningError(f"未知阶段事件 kind：{kind}")
+
+    def submit_artifact(
+        self,
+        task_id: str,
+        stage_id: str,
+        *,
+        ref: str = "",
+        summary: str = "",
+        revision: int | None = None,
+        actor_session_id: str | None = None,
+        actor_source: str = "agent",
+        correlation_id: str | None = None,
+        request_review: bool = False,
+        expected_revision: int | None = None,
+        expected_stream_version: int | None = None,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        result = self._run_append_sync(
+            task_id, kind="artifact.submitted",
+            payload={
+                "stage_id": stage_id, "ref": ref, "summary": summary,
+                "revision": revision, "request_review": request_review,
+                "expected_revision": expected_revision,
+            },
+            actor_session_id=actor_session_id, actor_source=actor_source,
+            correlation_id=correlation_id, revision=revision,
+            expected_stream_version=expected_stream_version, event_id=event_id,
+        )
+        return result
+
+    async def submit_artifact_async(self, task_id: str, stage_id: str, **kwargs: Any) -> dict[str, Any]:
+        result = self.submit_artifact(task_id, stage_id, **kwargs)
+        await self._finish_side_effects(result)
+        return result
+
+    def request_review(
+        self,
+        task_id: str,
+        stage_id: str,
+        *,
+        revision: int | None = None,
+        actor_session_id: str | None = None,
+        actor_source: str = "agent",
+        correlation_id: str | None = None,
+        expected_stream_version: int | None = None,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        result = self._run_append_sync(
+            task_id, kind="review.requested",
+            payload={"stage_id": stage_id, "revision": revision},
+            actor_session_id=actor_session_id, actor_source=actor_source,
+            correlation_id=correlation_id, revision=revision,
+            expected_stream_version=expected_stream_version, event_id=event_id,
+        )
+        return result
+
+    async def request_review_async(self, task_id: str, stage_id: str, **kwargs: Any) -> dict[str, Any]:
+        result = self.request_review(task_id, stage_id, **kwargs)
+        await self._finish_side_effects(result)
+        return result
+
+    def decide_review(
+        self,
+        task_id: str,
+        stage_id: str,
+        revision: int,
+        decision: str,
+        *,
+        feedback: dict[str, Any] | str | None = None,
+        rollback_to_stage_id: str | None = None,
+        replan: bool = False,
+        actor_session_id: str | None = None,
+        actor_source: str = "human",
+        correlation_id: str | None = None,
+        expected_stream_version: int | None = None,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            "stage_id": stage_id, "revision": int(revision), "decision": decision,
+            "feedback": feedback, "rollback_to_stage_id": rollback_to_stage_id,
+            "replan": replan,
+        }
+        result = self._run_append_sync(
+            task_id, kind="review.decided", payload=payload,
+            actor_session_id=actor_session_id, actor_source=actor_source,
+            correlation_id=correlation_id, revision=int(revision),
+            expected_stream_version=expected_stream_version, event_id=event_id,
+        )
+        return result
+
+    async def decide_review_async(self, task_id: str, stage_id: str, revision: int, decision: str, **kwargs: Any) -> dict[str, Any]:
+        result = self.decide_review(task_id, stage_id, revision, decision, **kwargs)
+        await self._finish_side_effects(result)
+        return result
+
+    def append_stage_event(self, task_id: str, kind: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if kind not in STAGE_EVENT_KINDS:
+            raise PlanningError(f"未知阶段事件 kind：{kind}")
+        return self._run_append_sync(
+            task_id, kind=kind, payload=payload,
+            actor_session_id=kwargs.get("actor_session_id"),
+            actor_source=kwargs.get("actor_source", "system"),
+            correlation_id=kwargs.get("correlation_id"),
+            revision=kwargs.get("revision"),
+            expected_stream_version=kwargs.get("expected_stream_version"),
+            event_id=kwargs.get("event_id"),
+            caused_by=kwargs.get("caused_by"),
+        )
+
+    # ------------------------------------------------------------------
+    # projection rebuild (events are truth; projection is disposable)
+    # ------------------------------------------------------------------
+    def rebuild_projection(self, task_id: str) -> dict[str, Any]:
+        self._require_task(task_id)
+        events = self.repo.planning.list_all_stage_events(task_id)
+        with self.repo.db.transaction() as conn:
+            self.repo.planning.clear_task_projection(conn, task_id)
+            for event in events:
+                self._project_event(conn, event)
+        return self.get_stage_sync(task_id)
+
+    # ------------------------------------------------------------------
+    # D-1 integration: done_criteria self-report triggers artifact + review
+    # ------------------------------------------------------------------
+    async def record_artifact_from_done_criteria(
+        self,
+        task_id: str,
+        *,
+        session_id: str,
+        evidence: str,
+        satisfied: bool,
+        turn_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.repo.planning.has_stage_plan(task_id):
+            return None
+        projections = self.repo.planning.list_projections(task_id)
+        candidates = [
+            p for p in projections
+            if p["status"] in ("unlocked", "reworking", "in_progress")
+            and (not p.get("producer_session_id") or p["producer_session_id"] == session_id)
+        ]
+        if not candidates:
+            return None
+        proj = candidates[0]
+        if not satisfied:
+            return {
+                "status": "skipped", "reason": "satisfied_false",
+                "stage_id": proj["stage_id"], "revision": proj["current_revision"],
+            }
+        corr = new_id("corr")
+        result = self.submit_artifact(
+            task_id, proj["stage_id"],
+            ref="done_criteria", summary=evidence or "",
+            revision=proj["current_revision"] + 1,
+            actor_session_id=session_id, actor_source="agent",
+            correlation_id=corr, request_review=True,
+        )
+        await self._finish_side_effects(result)
+        return {
+            "status": "submitted",
+            "stage_id": proj["stage_id"],
+            "revision": proj["current_revision"] + 1,
+            "correlation_id": corr,
+            "stream_version": result.get("stream_version"),
+            "events": [e["kind"] for e in result.get("events", [])],
+        }
+
+    # ------------------------------------------------------------------
+    # metrics / timeout sweep
+    # ------------------------------------------------------------------
+    async def resume_stage(self, task_id: str, stage_id: str, *, actor: str = "user", reason: str = "human_resume") -> dict[str, Any]:
+        """Human resume after escalation: unlock the stage with fresh attempt/reject budgets."""
+        proj = self._require_stage(task_id, stage_id)
+        if proj["status"] not in ("escalated", "rejected"):
+            raise StageStateError(f"阶段 {stage_id} 当前状态 {proj['status']} 无需人工恢复")
+        result = self._run_append_sync(
+            task_id, kind="stage.unlocked",
+            payload={
+                "stage_id": stage_id, "reason": reason, "force": True,
+                "reset_counts": True, "actor": actor,
+            },
+            actor_session_id=actor, actor_source="human",
+            correlation_id=None, revision=proj["current_revision"],
+            expected_stream_version=None, event_id=None,
+        )
+        await self._finish_side_effects(result)
+        return result
+
+    # ------------------------------------------------------------------
+    # metrics / timeout sweep
+    # ------------------------------------------------------------------
+    def metrics(self) -> dict[str, Any]:
+        return self.repo.planning.stage_metrics()
+
+    async def sweep_review_timeouts(self, *, max_age_seconds: int | None = None) -> list[dict[str, Any]]:
+        """Emit `stage.awaiting_review_timeout` for stale reviews (opt-in by task constraints)."""
+        emitted: list[dict[str, Any]] = []
+        rows = self.repo.planning.stale_review_candidates()
+        from datetime import datetime, timezone
+        import json
+
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            try:
+                constraints = json.loads(row["constraints_json"] or "{}")
+            except ValueError:
+                constraints = {}
+            limit = constraints.get("review_timeout_s") if isinstance(constraints, dict) else None
+            if limit is None:
+                limit = max_age_seconds
+            if not limit or int(limit) <= 0:
+                continue
+            try:
+                updated = datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00"))
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            age = (now - updated).total_seconds()
+            if age < int(limit):
+                continue
+            task_id = str(row["task_id"])
+            stage_id = str(row["stage_id"])
+            corr = new_id("corr")
+            result = self.append_stage_event(
+                task_id, "stage.awaiting_review_timeout",
+                {
+                    "stage_id": stage_id, "revision": int(row["current_revision"]),
+                    "wait_seconds": int(age), "timeout_seconds": int(limit),
+                },
+                actor_source="system", correlation_id=corr,
+            )
+            await self._finish_side_effects(result)
+            emitted.append({
+                "task_id": task_id, "stage_id": stage_id,
+                "wait_seconds": int(age), "event_id": result["events"][0]["event_id"],
+            })
+        return emitted

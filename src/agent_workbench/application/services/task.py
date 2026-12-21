@@ -237,3 +237,75 @@ class TaskService(ServiceBase):
                 self.runtime.stop_collaboration(collab.id, reason)
         return self.repo.tasks.set_status(task_id, "cancelled", finished=True,
                                           progress={**task.progress, "cancel_reason": reason}) or task
+
+    # ---- 双层任务规划 + 事件级阶段同步（ContextManager 同级的 Runtime 服务）----
+    @property
+    def _planning(self):
+        planning = getattr(self.runtime, "planning", None)
+        if planning is None:
+            from agent_workbench.runtime.task_planning import TaskPlanningService
+            planning = TaskPlanningService(self.repo, event_bus=self.event_bus)
+            self.runtime.planning = planning
+        return planning
+
+    def task_plan(self, task_id: str) -> dict[str, Any]:
+        return self._planning.get_task_plan(task_id)
+
+    def set_task_baseline(self, task_id: str, payload: dict[str, Any], actor: str = "user") -> dict[str, Any]:
+        return self._planning.set_baseline(
+            task_id, payload.get("items") or [], actor=actor,
+            locked=bool(payload.get("locked", False)),
+        )
+
+    def lock_task_baseline(self, task_id: str, *, locked: bool, item_id: str | None = None, actor: str = "user") -> dict[str, Any]:
+        return self._planning.lock_baseline(task_id, locked, item_id=item_id, actor=actor)
+
+    def decide_task_plan_proposal(self, task_id: str, item_id: str, *, decision: str, reason: str = "", actor: str = "user") -> dict[str, Any]:
+        return self._planning.decide_plan_proposal(task_id, item_id, decision=decision, actor=actor, reason=reason)
+
+    def task_stage_sync(self, task_id: str) -> dict[str, Any]:
+        return self._planning.get_stage_sync(task_id)
+
+    async def set_task_stages(self, task_id: str, payload: dict[str, Any], actor: str = "user") -> dict[str, Any]:
+        if payload.get("from_baseline"):
+            return await self._planning.plan_stages_from_baseline(
+                task_id,
+                producer_session_id=payload.get("producer_session_id"),
+                reviewer_session_id=payload.get("reviewer_session_id"),
+                max_rework=int(payload.get("max_rework", 2)),
+                max_reject=int(payload.get("max_reject", 1)),
+                actor=actor,
+            )
+        return await self._planning.plan_stages(task_id, payload.get("stages") or [], actor=actor)
+
+    async def submit_task_artifact(self, task_id: str, stage_id: str, payload: dict[str, Any], actor_session_id: str | None = None, actor_source: str = "human") -> dict[str, Any]:
+        return await self._planning.submit_artifact_async(
+            task_id, stage_id,
+            ref=str(payload.get("ref") or ""), summary=str(payload.get("summary") or ""),
+            revision=payload.get("revision"),
+            expected_revision=payload.get("expected_revision"),
+            expected_stream_version=payload.get("expected_stream_version"),
+            actor_session_id=actor_session_id, actor_source=actor_source,
+            request_review=bool(payload.get("request_review", True)),
+        )
+
+    async def decide_task_stage(self, task_id: str, stage_id: str, payload: dict[str, Any], actor_session_id: str | None = None) -> dict[str, Any]:
+        feedback = payload.get("feedback")
+        if feedback is None:
+            feedback = {
+                "reason": str(payload.get("reason") or ""),
+                "failed_criteria": payload.get("failed_criteria") or [],
+                "expected_change": str(payload.get("expected_change") or ""),
+            }
+        return await self._planning.decide_review_async(
+            task_id, stage_id, int(payload.get("revision", 0)),
+            str(payload.get("decision") or ""),
+            feedback=feedback,
+            rollback_to_stage_id=payload.get("rollback_to_stage_id"),
+            replan=bool(payload.get("replan", False)),
+            actor_session_id=actor_session_id, actor_source="human",
+            expected_stream_version=payload.get("expected_stream_version"),
+        )
+
+    async def resume_task_stage(self, task_id: str, stage_id: str, *, actor: str = "user", reason: str = "human_resume") -> dict[str, Any]:
+        return await self._planning.resume_stage(task_id, stage_id, actor=actor, reason=reason)

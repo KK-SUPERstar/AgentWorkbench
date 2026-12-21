@@ -144,8 +144,9 @@ def test_migration_30_from_29_preserves_rows_and_uses_new_tables(tmp_path):
                       'open','2026-01-01T00:00:00Z','group')"""
         )
     result = apply_migrations(db)
-    assert result.from_version == 29 and result.applied == [30]
+    assert result.from_version == 29 and result.applied[:1] == [30]
     assert current_version(db) == max(v for v, _ in MIGRATIONS)
+    assert 30 in result.applied
     repo = Repository(db)
     rows = repo.groups.list_intent_signals("grp_old", scope="group")
     assert len(rows) == 1 and rows[0]["reason"] == "旧信号"
