@@ -472,3 +472,45 @@
 
 - 不捆绑：Context Retriever + Embedding（RAG 独立立项）、`/system/metrics` 独立监控图表页。
 - v0.1.0 之后：D-3 同群跨轮写冲突与 scope 文本重叠启发式；`FileIndex.status()` 并发竞争修复；`test_v37_acceptance.py` warning 清理；混合路线协作取证。
+
+---
+
+## 13. 双层任务规划 + 事件级阶段同步（2026-12-22）
+
+### 13.1 目标与边界
+
+- **目标**：把任务规划拆为“人定、不可变、带版本的基线”与“agent 可追加、可见可追溯的迭代”，并用追加式阶段事件流驱动可重建投影，按订阅 + 因果序投递解锁/评审/返工/升级通知。
+- **不改旧业务**：无阶段投影任务继续走既有任务/群组/relay/D-1；有阶段投影的任务抑制旧群组轮转；`done_criteria` 只做 artifact/review 合流，不覆盖原 D-1 结果；不改外部压缩执行器、不引入 RAG/Embedding。
+- **安全口径**：基线由 SQLite 触发器保持不可变；基线锁定时 agent 变更一律转 pending；reject 必须提供 rollback 目标或 replan；revision 必须 current+1；stream version 冲突 409。
+
+### 13.2 任务分解与落地
+
+| 工作包 | 文件（新增/修改） | 结果 |
+|---|---|---|
+| Migration 31 + 仓储 | `storage/migrations.py`、`storage/task_planning_repo.py`、`storage/repositories.py` | 8 张表 + 不可变触发器；全部 planning/stage SQL 收敛到 repo |
+| 核心服务 | `runtime/task_planning.py` | 基线版本/锁定、proposal 决策、阶段规划、artifact/review 状态机、投影重建、resume、timeout sweep、metrics、`<stage-sync>` 渲染 |
+| 运行时与工具接入 | `runtime/task_planning_ops.py`、`runtime/manager.py`、`execution_pipeline.py`、`agent_builder.py`、`group_ops.py`、`observability.py`、`tools/context.py`、`tools/task_planning_tools.py`、`tools/registry.py` | mixin 初始化 planning；stage-sync 注入；4 个工具；done_criteria 合流；阶段任务抑制旧 relay；watchdog 超时扫描；metrics `stage_sync` |
+| 事件目录/门禁 | `events/catalog.py`、`scripts/check_boundaries.py`、`docs/audit/feature-parity.json` | 20 个新事件登记；dynamic emit allowlist；9 路由 parity 登记 |
+| 应用层/API | `application/services/task.py`、`api/routers/tasks.py` | 9 个应用委托方法与 9 条 HTTP 路由，409 冲突映射 |
+| 前端接线 | `web/src/api/types.ts`、`endpoints.ts`、`queries.ts`、`features/tasks/TaskPlanningPanel.tsx`、`task-planning-utils.ts`、`TaskDetailPage.tsx`、`events/dispatcher.ts`、`lib/i18n.ts` | 双栏规划视图 + 阶段/事件时间线 + 审批/锁定/提交评审/恢复交互；真实 API 调用；WS 事件失效与 toast；zh/en 文案 |
+| 测试 | `tests/test_task_planning.py`、`tests/test_v010_followups.py`、`tests/test_event_catalog.py`、`web/src/features/tasks/*.test.ts(x)`、`web/src/events/dispatcher.test.ts` | 后端 13 项（含真实 EventBus 回归）；前端新增 9 项测试；既有迁移断言适配 |
+
+### 13.3 验证表
+
+| 项 | 结果 |
+|---|---|
+| 代码提交 | `f9fc041`（功能/测试/前端/parity）；`e146a4d`（EventBus 撞参修复 + 回归） |
+| 干净快照 | `%TEMP%\aw-v0.1.0-e146a4d5`（`git archive`，独立 `AGENT_WORKBENCH_DATA_DIR`） |
+| 后端全量 | **776 passed, 3 skipped, 1 warning in 845.77s**；日志 `%TEMP%\aw-snap-e146a4d5-pytest.log`；唯一 warning 为既有 `test_v37_acceptance.py` shutdown 未 await |
+| 定向测试 | `tests/test_task_planning.py` 13 passed |
+| 门禁 | `check_boundaries.py --strict-size` PASS（routes 197 / event kinds 57 unregistered 0 / cycles 0 / size 在基线内）；`check_feature_parity.py --root .` PASS（routes 197 / ui calls 204 / missing 0 / exemptions 14） |
+| 真实库迁移 | 备份后 30→31（`applied=[31]`），8 新表 + 1 触发器；sessions 9 / messages 77 / turns 21 / collaborations 2 / group_intent_signals 0 / tasks 2 不变 |
+| 活服务（8766） | 真实库 v31，`ready=true`；`/system/metrics.stage_sync` 存在；旧任务 plan/stages GET 正常；SPA `/tasks/{id}` 及 `index-CfU7cl6z.js` / `index-DwFE71Bu.css` 200 |
+| 临时库 HTTP+WS 全链路（8767） | 创建模型/会话/任务→基线 v1/v2→锁定→按基线生成阶段→提交/评审 pass/解锁/返工/pass/完成→升级/resume；metrics 累计 events 16、artifacts 3、reviews 3、pass 2、rework 1；WS 收 40 条事件覆盖 12 类；未知提案 400；验收后停止并清理 |
+| 前端 | typecheck 通过；vitest 17 files / 98 tests passed；build 成功（`index-CfU7cl6z.js` 1,578,300 bytes、`index-DwFE71Bu.css` 78,451 bytes） |
+
+### 13.4 未纳入与下一步
+
+- 不纳入：RAG / Context Retriever + Embedding 独立立项；外部压缩执行器改造；旧任务自动迁移为阶段计划。
+- 既有稳定性项保持不动：`FileIndex.status()` 并发竞争、`test_v37_acceptance.py` warning、`INTENT_REQUIRE_STRUCTURED` 默认关闭、R-04 严格模式兼容保留。
+- 后续候选（独立排期）：阶段评审超时默认值产品化配置、阶段时间线筛选/分页、跨任务规划模板。

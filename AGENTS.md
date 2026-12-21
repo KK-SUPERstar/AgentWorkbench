@@ -112,3 +112,12 @@ Release 产物：`frontend\build\windows\x64\runner\Release\agent_workbench_ui.e
 - 不允许静默重放 `uncertain` 的外部操作。
 - 不允许把本地缓存当作所有外部操作的幂等证明；必须按策略说明保证边界。
 - 不允许在日志、数据库明文、导出配置中出现 API Key。
+
+## 7. 双层任务规划 + 事件级阶段同步（2026-12-22）
+
+- 迁移 31：`plan_baselines`（版本不可变，`trg_plan_baselines_immutable`）、`plan_items`、`plan_events`、`stage_events`、`stage_projection`、`stage_artifacts`、`stage_reviews`、`stream_versions`。planning/stage 的 SQL 全部在 `storage/task_planning_repo.py`，`runtime/` 不写裸 SQL。
+- 规划是双层：人类基线只追加新版本并保留旧行；agent 的 add/revise/drop 走提案；基线锁定时提案强制 `pending_approval`。合并视图 `get_task_plan` 返回 active approved 条目 + proposals + superseded + locked + plan_events。
+- 阶段同步是事件溯源：`stage_events` 为唯一真相，`stream_id=task-<task_id>`、单调 `seq`、`event_id` 幂等；乐观并发 `expected_stream_version` 冲突由 API 映射 409；`stage_projection/stage_artifacts/stage_reviews` 是投影，`rebuild_projection` 可从事件流重建。
+- 服务入口：`runtime/task_planning.py::TaskPlanningService`；运行时接入在 `runtime/task_planning_ops.py`、`runtime/manager.py`；工具在 `tools/task_planning_tools.py`；API 在 `api/routers/tasks.py` 的 9 条 `/tasks/{id}/plan|stages...` 路由；前端入口 `web/src/features/tasks/TaskPlanningPanel.tsx`，事件消费在 `web/src/events/dispatcher.ts`。
+- 兼容约束：无阶段投影任务走旧任务/群组/relay/D-1；有阶段投影的群组在 `group_ops.py` 跳过旧 relay；`done_criteria` 仅合流 artifact/review，不覆盖现有 D-1；`EventBus.emit` 调用必须过滤 payload 中的 `kind/session_id/event_id`，`test_task_planning.py` 有真实 EventBus 回归。
+- 验收要求：功能提交后用干净快照全量 `pytest`；真实库迁移前必须停服务并备份；仅显式设置基线锁/stages 才启用规划，不自动改旧任务。
