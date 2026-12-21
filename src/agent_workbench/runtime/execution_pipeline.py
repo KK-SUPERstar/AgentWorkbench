@@ -430,6 +430,7 @@ class ExecutionPipeline:
 
             verifier_stage = resolve_verifier_stage(stage_sync, session.id)
         verifier_mode = verifier_stage is not None
+        audit_readonly = False
         if verifier_mode:
             # 只读隔离：verifier 不继承写/终端权限；run_verification 通过自身白名单放行。
             effective_permissions = {"read": True, "write": False, "terminal": False}
@@ -439,6 +440,25 @@ class ExecutionPipeline:
                 "allow": [],
                 "deny": ["write_file", "apply_patch", "run_command"],
             }
+        elif group is not None:
+            # 审计/评审角色自动只读（不依赖人工手配权限），也不能 commit/push。
+            from agent_workbench.runtime.verification import is_readonly_audit_member
+
+            member_role = next(
+                (getattr(m, "role", None) for m in self.repo.groups.members(group.id)
+                 if getattr(m, "session_id", None) == session.id),
+                None,
+            )
+            stage_roles = (group_tool_policy or {}).get("stage_roles") or {}
+            if is_readonly_audit_member(member_role, stage_roles):
+                audit_readonly = True
+                effective_permissions = {"read": True, "write": False, "terminal": False}
+                group_tool_policy = {
+                    **(group_tool_policy or {}),
+                    "permissions": {"read": True, "write": False, "terminal": False},
+                    "allow": [],
+                    "deny": ["write_file", "apply_patch", "run_command"],
+                }
         ctx_manager = getattr(self.manager, "context_manager", None)
         pinned_facts = ""
         if ctx_manager is not None:
@@ -479,6 +499,7 @@ class ExecutionPipeline:
             group_intent_signal=group_intent_signal,
             relay_collaboration_id=relay_collaboration_id,
             group_tool_policy=group_tool_policy,
+            audit_readonly=audit_readonly,
             canvas_service=getattr(self.manager, "canvas_service", None),
             context_manager=ctx_manager,
             pinned_facts=pinned_facts,

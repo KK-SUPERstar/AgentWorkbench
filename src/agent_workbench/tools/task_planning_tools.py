@@ -77,6 +77,7 @@ async def submit_stage_artifact(
     stage_id: str,
     ref: str = "",
     summary: str = "",
+    commit_sha: str | None = None,
     revision: int | None = None,
     request_review: bool = False,
 ) -> str:
@@ -95,7 +96,8 @@ async def submit_stage_artifact(
     service, task_id = guarded
     try:
         result = await service.submit_artifact_async(
-            task_id, stage_id, ref=ref, summary=summary, revision=revision,
+            task_id, stage_id, ref=ref, summary=summary,
+            commit_sha=commit_sha, revision=revision,
             actor_session_id=ctx.deps.session_id, actor_source="agent",
             request_review=request_review,
         )

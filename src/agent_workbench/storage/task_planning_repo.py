@@ -405,6 +405,16 @@ class TaskPlanningRepository:
         )
         return [_stage_event(r) for r in rows]
 
+    def find_stage_events_by_kind(self, task_id: str, kinds: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
+        if not kinds:
+            return []
+        marks = ",".join("?" for _ in kinds)
+        rows = self.db.query(
+            f"SELECT * FROM stage_events WHERE stream_id=? AND kind IN ({marks}) ORDER BY seq ASC",
+            (f"task-{task_id}", *kinds),
+        )
+        return [_stage_event(r) for r in rows]
+
     def insert_stage_event(
         self,
         conn: sqlite3.Connection,
@@ -507,16 +517,18 @@ class TaskPlanningRepository:
         ref: str,
         summary: str,
         actor_session_id: str | None,
+        commit_sha: str | None = None,
     ) -> None:
         conn.execute(
             """
-            INSERT INTO stage_artifacts(stage_id, revision, ref, summary, actor_session_id, created_at)
-            VALUES (?,?,?,?,?,?)
+            INSERT INTO stage_artifacts(stage_id, revision, ref, summary, actor_session_id, commit_sha, created_at)
+            VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(stage_id, revision) DO UPDATE SET
                 ref=excluded.ref, summary=excluded.summary,
-                actor_session_id=excluded.actor_session_id, created_at=excluded.created_at
+                actor_session_id=excluded.actor_session_id, commit_sha=excluded.commit_sha,
+                created_at=excluded.created_at
             """,
-            (stage_id, int(revision), ref or "", summary or "", actor_session_id, utc_now()),
+            (stage_id, int(revision), ref or "", summary or "", actor_session_id, commit_sha, utc_now()),
         )
 
     def list_artifacts(self, stage_id: str) -> list[dict[str, Any]]:

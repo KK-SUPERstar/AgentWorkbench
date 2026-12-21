@@ -286,8 +286,13 @@ class CollaborationService(ServiceBase):
     def reorder_members(self, group_id: str, ordered_session_ids: list[str]):
         return self.runtime.reorder_members(group_id, ordered_session_ids)
 
-    def set_group_workspace(self, group_id: str, workspace_path: str | None):
-        return self.runtime.set_group_workspace(group_id, workspace_path)
+    def set_group_workspace(
+        self, group_id: str, workspace_path: str | None,
+        *, repo_root: str | None = None, repo_required: bool | None = None,
+    ):
+        return self.runtime.set_group_workspace(
+            group_id, workspace_path, repo_root=repo_root, repo_required=repo_required,
+        )
 
     def set_member_policy(self, group_id: str, session_id: str, **kwargs):
         return self.runtime.set_member_policy(group_id, session_id, **kwargs)

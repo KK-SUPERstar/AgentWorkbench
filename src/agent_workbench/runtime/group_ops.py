@@ -743,7 +743,14 @@ class GroupOpsMixin(GroupReadMixin):
                     self.repo.collab_edges.add(collab.id, member.session_id, members[index + 1].session_id)
         self.event_bus.emit("group", None, status="reordered", group_id=group_id)
 
-    def set_group_workspace(self, group_id: str, workspace_path: str | None) -> AgentGroup:
+    def set_group_workspace(
+        self,
+        group_id: str,
+        workspace_path: str | None,
+        *,
+        repo_root: str | None = None,
+        repo_required: bool | None = None,
+    ) -> AgentGroup:
         """G2：群组工作区切换——一致性下发成员（禁止只改群组展示字段）。
 
         - 解析 + 校验目录（复用 SessionService 的 resolve_workspace）；
@@ -767,7 +774,23 @@ class GroupOpsMixin(GroupReadMixin):
             event_bus=self.event_bus,
             runtime=self,
         )
+        required = bool(group.repo_required if repo_required is None else repo_required)
+        effective_repo = repo_root if repo_root is not None else getattr(group, "repo_root", None)
+        if required or repo_root:
+            from agent_workbench.runtime.push_gate import validate_repo_mapping
+            try:
+                ws_path, root_path = validate_repo_mapping(
+                    workspace_path or group.workspace_path, effective_repo or workspace_path, required,
+                )
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            if root_path is not None:
+                effective_repo = str(root_path)
+            if not workspace_path and ws_path is not None:
+                workspace_path = str(ws_path)
         group.workspace_path = workspace_path
+        group.repo_root = effective_repo if effective_repo else None
+        group.repo_required = required
         # 成员会话工作区同步（各自 revoke 旧工作区授权、绑定新工作区）
         for session_id in self.repo.groups.member_session_ids(group_id):
             session = self.repo.sessions.get(session_id)
@@ -779,8 +802,22 @@ class GroupOpsMixin(GroupReadMixin):
                 session.workspace_path = None
                 self.repo.sessions.update(session)
         self.repo.groups.update(group)
+        if getattr(group, "task_id", None):
+            try:
+                task = self.repo.tasks.get(group.task_id)
+                if task is not None:
+                    self.repo.tasks.set_repo_mapping(
+                        group.task_id,
+                        repo_root=group.repo_root,
+                        repo_required=bool(group.repo_required),
+                        push_remote=getattr(task, "push_remote", None) or "origin",
+                        push_branch=getattr(task, "push_branch", None),
+                    )
+            except Exception:  # noqa: BLE001 - mapping sync is best effort
+                pass
         self.event_bus.emit("group", None, status="workspace_changed", group_id=group_id,
-                            workspace_path=workspace_path)
+                            workspace_path=workspace_path, repo_root=group.repo_root,
+                            repo_required=bool(group.repo_required))
         return group
 
     # ---- 用户消息与 @指定成员 ---------------------------------------------

@@ -316,6 +316,66 @@ async def decide_task_stage(
     return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
 
 
+@router.get("/tasks/{task_id}/repo")
+async def get_task_repo(task_id: str, service: AppService = Depends(get_service)) -> dict:
+    from fastapi import HTTPException
+    try:
+        return to_jsonable(service.get_task_repo(task_id))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "repo_mapping_invalid", "message": str(exc)}) from exc
+
+
+@router.put("/tasks/{task_id}/repo")
+async def set_task_repo(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from fastapi import HTTPException
+    try:
+        result = service.set_task_repo(task_id, payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "repo_mapping_invalid", "message": str(exc)}) from exc
+    log.write("audit", "task_repo_mapping_set", task_id=task_id, repo_required=bool(payload.get("repo_required")))
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
+
+
+@router.post("/tasks/{task_id}/push")
+async def push_task_gate(
+    task_id: str, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from fastapi import HTTPException
+    try:
+        result = await service.push_task(task_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": str(exc)}) from exc
+    log.write(
+        "audit", "task_push_gate", level="info" if result.get("status") in ("pushed", "already_pushed") else "warn",
+        task_id=task_id, status=result.get("status"), reasons=result.get("reasons") or [],
+    )
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
+
+
+@router.post("/tasks/{task_id}/revert")
+async def revert_task_push(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    from fastapi import HTTPException
+    try:
+        result = await service.revert_task_push(task_id, payload)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={"code": "revert_rejected", "message": str(exc)}) from exc
+    log.write(
+        "audit", "task_push_reverted", level="warn", task_id=task_id,
+        commit=payload.get("commit"), new_commit=result.get("new_commit"),
+    )
+    return to_jsonable({**result, "stage_sync": service.task_stage_sync(task_id)})
+
+
 @router.post("/tasks/{task_id}/stages/{stage_id}/resume")
 async def resume_task_stage(
     task_id: str, stage_id: str, payload: dict | None = None,

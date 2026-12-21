@@ -69,7 +69,15 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
 
   const [artifactStage, setArtifactStage] = useState<string | null>(null)
   const [artifactRef, setArtifactRef] = useState('')
+  const [artifactCommit, setArtifactCommit] = useState('')
   const [artifactSummary, setArtifactSummary] = useState('')
+
+  const [repoRoot, setRepoRoot] = useState('')
+  const [repoRequired, setRepoRequired] = useState(false)
+  const [pushRemote, setPushRemote] = useState('origin')
+  const [pushBranch, setPushBranch] = useState('')
+  const [revertingCommit, setRevertingCommit] = useState<string | null>(null)
+  const [revertReason, setRevertReason] = useState('')
 
   const [decisionStage, setDecisionStage] = useState<StageItem | null>(null)
   const [decision, setDecision] = useState<DecisionKind>('pass')
@@ -80,6 +88,32 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   useEffect(() => {
     setError(null)
     setEditing(false)
+    setRevertingCommit(null)
+    setRevertReason('')
+  }, [taskId])
+
+  const stageData = stagesQuery.data
+  useEffect(() => {
+    const mapping = stageData?.repo_mapping
+    if (!mapping) return
+    setRepoRoot(mapping.repo_root ?? '')
+    setRepoRequired(Boolean(mapping.repo_required))
+    setPushRemote(mapping.push_remote || 'origin')
+    setPushBranch(mapping.push_branch ?? '')
+  }, [taskId, stageData?.repo_mapping?.repo_root, stageData?.repo_mapping?.repo_required, stageData?.repo_mapping?.push_remote, stageData?.repo_mapping?.push_branch])
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.resolve(api.taskRepo(taskId))
+      .then((mapping) => {
+        if (cancelled || !mapping) return
+        if (mapping.repo_root !== undefined) setRepoRoot(mapping.repo_root ?? '')
+        if (mapping.repo_required !== undefined) setRepoRequired(Boolean(mapping.repo_required))
+        if (mapping.push_remote) setPushRemote(mapping.push_remote)
+        if (mapping.push_branch !== undefined) setPushBranch(mapping.push_branch ?? '')
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
   }, [taskId])
 
   async function refresh() {
@@ -116,7 +150,6 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const proposals = planData?.proposals ?? []
   const superseded = planData?.superseded ?? []
   const history = planData?.baseline_history ?? []
-  const stageData = stagesQuery.data
   const stageList = useMemo(
     () => [...(stageData?.stages ?? [])].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)),
     [stageData?.stages],
@@ -125,6 +158,38 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const awaiting = stageList.find((stage) => stage.status === 'awaiting_review')
   const reworking = stageList.find((stage) => stage.status === 'reworking')
   const escalated = stageList.find((stage) => stage.status === 'escalated' || stage.status === 'rejected')
+
+  const gate = stageData?.push_gate
+  const mapping = stageData?.repo_mapping
+  const latestPushEvent = gate?.latest_event ?? null
+  const latestPushedEvent = gate?.last_pushed ?? null
+  const pushPayload = (latestPushEvent?.payload ?? {}) as Record<string, unknown>
+  const pushedPayload = (latestPushedEvent?.payload ?? {}) as Record<string, unknown>
+  const pushReasons = gate?.reasons ?? []
+
+  async function saveRepoMapping() {
+    await run(
+      () => api.setTaskRepo(taskId, {
+        repo_root: repoRoot.trim() || null,
+        repo_required: repoRequired,
+        push_remote: pushRemote.trim() || 'origin',
+        push_branch: pushBranch.trim() || null,
+      }),
+      t('planning.repoSaved'),
+    )
+  }
+
+  async function revertPush() {
+    if (!revertingCommit) return
+    const ok = await run(
+      () => api.revertTaskPush(taskId, { commit: revertingCommit, reason: revertReason.trim() }),
+      t('planning.pushReverted'),
+    )
+    if (ok) {
+      setRevertingCommit(null)
+      setRevertReason('')
+    }
+  }
 
   const producerDefault = ownerSessionId || sessionIds[0] || ''
   const reviewerDefault = sessionIds.find((sid) => sid !== producerDefault) || producerDefault
@@ -158,6 +223,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
     const ok = await run(
       () => api.submitTaskStageArtifact(taskId, artifactStage, {
         ref: artifactRef.trim(),
+        commit_sha: artifactCommit.trim() || undefined,
         summary: artifactSummary.trim(),
         request_review: true,
       }),
@@ -166,6 +232,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
     if (ok) {
       setArtifactStage(null)
       setArtifactRef('')
+      setArtifactCommit('')
       setArtifactSummary('')
     }
   }
@@ -498,6 +565,131 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
           </p>
         ) : null}
 
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 px-3 py-3" data-testid="push-gate-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium text-fg">
+              <ShieldCheck size={14} /> {t('planning.pushGate')}
+              <Badge variant={!gate?.enabled ? 'neutral' : gate?.ok ? 'success' : gate?.all_passed ? 'danger' : 'warning'}>
+                {!gate?.enabled
+                  ? t('planning.pushDisabled')
+                  : gate?.ok
+                    ? t('planning.pushEligible')
+                    : t('planning.pushBlocked')}
+              </Badge>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy || !repoRequired}
+                onClick={() => void run(() => api.pushTaskGate(taskId), t('planning.pushChecked'))}
+              >
+                {t('planning.pushAttempt')}
+              </Button>
+              <Button size="sm" variant="default" disabled={busy} onClick={() => void saveRepoMapping()}>
+                {t('planning.repoSave')}
+              </Button>
+            </div>
+          </div>
+          <div className="grid gap-2 md:grid-cols-2 lg:grid-cols-4">
+            <label className="flex flex-col gap-1 text-[10px] text-fg-muted">
+              {t('planning.repoRoot')}
+              <input
+                className={inputClass}
+                value={repoRoot}
+                placeholder={mapping?.workspace_path ?? '/path/to/repo'}
+                onChange={(event) => setRepoRoot(event.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[10px] text-fg-muted">
+              {t('planning.pushRemote')}
+              <input
+                className={inputClass}
+                value={pushRemote}
+                placeholder="origin"
+                onChange={(event) => setPushRemote(event.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[10px] text-fg-muted">
+              {t('planning.pushBranch')}
+              <input
+                className={inputClass}
+                value={pushBranch}
+                placeholder={gate?.branch ?? 'main'}
+                onChange={(event) => setPushBranch(event.target.value)}
+              />
+            </label>
+            <label className="flex items-center gap-2 self-end pb-1.5 text-[11px] text-fg-muted">
+              <input
+                type="checkbox"
+                checked={repoRequired}
+                onChange={(event) => setRepoRequired(event.target.checked)}
+              />
+              {t('planning.repoRequired')}
+            </label>
+          </div>
+          <p className="text-[10px] leading-relaxed text-fg-subtle">
+            {t('planning.pushGateHint')}
+            {gate?.repo_root ? ` · repo: ${gate.repo_root}` : ''}
+            {gate?.workspace_scope && gate.workspace_scope !== '.' ? ` · scope: ${gate.workspace_scope}` : ''}
+            {gate?.commit ? ` · commit: ${gate.commit.slice(0, 12)}` : ''}
+          </p>
+          {pushReasons.length > 0 && gate?.enabled ? (
+            <ul className="list-disc pl-4 text-[10px] leading-relaxed text-warning">
+              {pushReasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
+            </ul>
+          ) : null}
+          {latestPushEvent ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[10px] text-fg-muted">
+              <Badge variant={eventTone(latestPushEvent.kind)} className="text-[9px]">{latestPushEvent.kind}</Badge>
+              <span>commit: <span className="font-mono">{String(pushPayload.commit ?? '—')}</span></span>
+              {pushPayload.remote_ref ? <span>ref: <span className="font-mono">{String(pushPayload.remote_ref)}</span></span> : null}
+              {pushPayload.mode ? <span>mode: {String(pushPayload.mode)}</span> : null}
+              {Array.isArray(pushPayload.reasons) && pushPayload.reasons.length > 0 ? (
+                <span className="text-danger">{pushPayload.reasons.map(String).join('; ')}</span>
+              ) : null}
+            </div>
+          ) : null}
+          {latestPushedEvent ? (
+            <div className="flex flex-wrap items-center gap-2 text-[10px] text-fg-subtle">
+              <span>{t('planning.revertTip')}</span>
+              {revertingCommit === String(pushedPayload.commit ?? '') ? (
+                <>
+                  <input
+                    className={`${inputClass} max-w-[260px]`}
+                    value={revertReason}
+                    placeholder={t('planning.revertReason')}
+                    onChange={(event) => setRevertReason(event.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={busy || !revertReason.trim()}
+                    onClick={() => void revertPush()}
+                  >
+                    {t('planning.revertConfirm')}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => { setRevertingCommit(null); setRevertReason('') }}>
+                    {t('planning.cancel')}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy || !pushedPayload.commit}
+                  onClick={() => {
+                    setRevertingCommit(String(pushedPayload.commit ?? ''))
+                    setRevertReason('')
+                  }}
+                >
+                  <RotateCcw size={12} /> {t('planning.revertPush')}
+                </Button>
+              )}
+            </div>
+          ) : null}
+        </div>
+
         {stageList.length === 0 ? (
           <p className="rounded-lg border border-dashed border-border px-3 py-4 text-[12px] text-fg-subtle">
             {t('planning.noStages')}
@@ -635,6 +827,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         onClick={() => {
                           setArtifactStage(stage.stage_id)
                           setArtifactRef('')
+                          setArtifactCommit('')
                           setArtifactSummary('')
                         }}
                       >
@@ -711,6 +904,12 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
               value={artifactRef}
               placeholder={t('planning.artifactRef')}
               onChange={(event) => setArtifactRef(event.target.value)}
+            />
+            <input
+              className={inputClass}
+              value={artifactCommit}
+              placeholder={t('planning.artifactCommit')}
+              onChange={(event) => setArtifactCommit(event.target.value)}
             />
             <textarea
               className={`${inputClass} min-h-[92px]`}

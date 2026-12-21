@@ -13,6 +13,7 @@ from pydantic_ai import RunContext
 from agent_workbench.runtime.verification import validate_verifier_command
 from agent_workbench.tools.context import SessionDeps
 from agent_workbench.tools.patch import PatchError, apply_unified_diff
+from agent_workbench.utils.git_policy import git_push_denied_reason
 from agent_workbench.utils.ids import new_id
 from agent_workbench.utils.redact import redact
 
@@ -203,6 +204,43 @@ def _shared_state_warning(deps: SessionDeps, target: Path, tool: str) -> Any | N
     return None
 
 
+def _locked_baseline_reason(deps: SessionDeps, target: Path) -> str | None:
+    """Return a reason when target falls under a locked stage baseline path."""
+    planning = getattr(deps, "planning", None)
+    task_id = getattr(deps, "planning_task_id", None)
+    root = deps.workspace_root
+    if planning is None or not task_id or root is None:
+        return None
+    try:
+        rel = target.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return None
+    try:
+        sync = planning.get_stage_sync(task_id)
+    except Exception:  # noqa: BLE001 - fail open only when planning snapshot unavailable
+        return None
+    repo_planning = getattr(getattr(planning, "repo", None), "planning", None)
+    for stage in sync.get("stages") or []:
+        paths = [str(p).replace("\\", "/").strip("/") for p in (stage.get("baseline_paths") or [])]
+        if not paths or str(stage.get("status") or "") == "pending":
+            continue
+        if repo_planning is not None:
+            try:
+                if repo_planning.get_stage_baseline(str(stage.get("stage_id") or "")) is None:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+        for raw in paths:
+            if not raw:
+                continue
+            if rel == raw or rel.startswith(raw.rstrip("/") + "/"):
+                return (
+                    f"BASELINE_TESTS_LOCKED: 路径 {rel} 属于阶段 {stage.get('stage_id')} "
+                    "已锁定的基线测试范围，writer 不能修改基线测试"
+                )
+    return None
+
+
 async def write_file(ctx: RunContext[SessionDeps], path: str, content: str) -> str:
     """Write UTF-8 text to a file inside the session workspace.
 
@@ -221,6 +259,9 @@ async def write_file(ctx: RunContext[SessionDeps], path: str, content: str) -> s
         target = _resolve_inside(deps.workspace_root, path)
     except ValueError as exc:
         return _denied("write_file", str(exc))
+    locked_reason = _locked_baseline_reason(deps, target)
+    if locked_reason:
+        return _denied("write_file", locked_reason)
     if target.is_dir():
         return _error("write_file", f"目标是目录：{target}")
 
@@ -281,6 +322,9 @@ async def run_command(
     deps = ctx.deps
     if deps.workspace_root is None:
         return _no_workspace("run_command")
+    push_denied = git_push_denied_reason(command)
+    if push_denied:
+        return _denied("run_command", push_denied)
     if not deps.permissions.get("terminal", False):
         verifier_allowed = (
             bool(getattr(deps, "verifier_mode", False))
@@ -400,6 +444,9 @@ async def apply_patch(ctx: RunContext[SessionDeps], path: str, patch: str) -> st
         target = _resolve_inside(deps.workspace_root, path)
     except ValueError as exc:
         return _denied("apply_patch", str(exc))
+    locked_reason = _locked_baseline_reason(deps, target)
+    if locked_reason:
+        return _denied("apply_patch", locked_reason)
     if target.is_dir():
         return _error("apply_patch", f"目标是目录：{target}")
 

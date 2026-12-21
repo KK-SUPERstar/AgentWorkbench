@@ -24,6 +24,12 @@ class TaskPlanningOpsMixin:
             escalation_sink=self._on_stage_escalated,
             task_complete_sink=self._on_stage_task_completed,
         )
+        from agent_workbench.runtime.push_gate import PushGateService
+
+        self.push_gate = PushGateService(
+            self.repo, planning=self.planning, event_bus=self.event_bus,
+        )
+        self.planning.push_gate = self.push_gate
 
     def _stage_plan_active_for_group(self, group_id: str) -> bool:
         if not hasattr(self, "planning"):

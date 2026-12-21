@@ -172,9 +172,10 @@ class ToolRegistry:
         group_mode: bool = False,
         planning_mode: bool = False,
         verifier_mode: bool = False,
+        audit_only: bool = False,
     ) -> list[ToolSpec]:
         """Resolve the specs a session may use, mirroring the old inline gates."""
-        from agent_workbench.runtime.verification import VERIFIER_TOOLS
+        from agent_workbench.runtime.verification import READONLY_AUDIT_TOOLS, VERIFIER_TOOLS
 
         selected: list[ToolSpec] = []
         for spec in self._specs.values():
@@ -183,6 +184,8 @@ class ToolRegistry:
             if spec.verifier_only and not verifier_mode:
                 continue
             if verifier_mode and spec.name not in VERIFIER_TOOLS:
+                continue
+            if audit_only and not verifier_mode and spec.name not in READONLY_AUDIT_TOOLS:
                 continue
             if spec.requires_group and not group_mode:
                 continue
@@ -193,7 +196,7 @@ class ToolRegistry:
             if spec.permission is not None:
                 if workspace is None:
                     continue
-                verifier_whitelisted = verifier_mode and spec.name == "run_verification"
+                verifier_whitelisted = (verifier_mode or audit_only) and spec.name == "run_verification"
                 if not verifier_whitelisted and not session.permissions.get(spec.permission, False):
                     continue
             if not tool_allowed(session, spec.name):

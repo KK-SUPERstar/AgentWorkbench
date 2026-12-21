@@ -1263,6 +1263,30 @@
    "path": "/tasks/{}/stages/{}/resume",
    "kind": "user_action",
    "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "GET",
+   "path": "/tasks/{}/repo",
+   "kind": "status",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "PUT",
+   "path": "/tasks/{}/repo",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/push",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/tasks/{}/revert",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
   }
  ],
  "exemptions": [],

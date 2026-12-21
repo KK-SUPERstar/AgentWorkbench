@@ -313,6 +313,10 @@ class Task:
     budget: dict[str, Any] = field(default_factory=dict)
     progress: dict[str, Any] = field(default_factory=dict)
     acceptance: dict[str, Any] = field(default_factory=dict)
+    repo_root: str | None = None
+    repo_required: bool = False
+    push_remote: str = "origin"
+    push_branch: str | None = None
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
     started_at: str | None = None
@@ -384,6 +388,8 @@ class AgentGroup:
     objective: str = ""
     status: str = "active"  # active | paused | stopped | ended | archived（运行态四态 + 归档标记）
     workspace_path: str | None = None
+    repo_root: str | None = None
+    repo_required: bool = False
     speak_policy: str = "round_robin"
     handoff: str = "task"  # task（消息当任务轮跑工具）| message（会话式收消息自然回复）
     max_rounds: int = 0  # 0 = 不限
@@ -407,6 +413,8 @@ class AgentGroup:
             "objective": self.objective,
             "status": self.status,
             "workspace_path": self.workspace_path,
+            "repo_root": self.repo_root,
+            "repo_required": bool(self.repo_required),
             "speak_policy": self.speak_policy,
             "max_rounds": self.max_rounds,
             "auto_relay": bool(self.auto_relay),

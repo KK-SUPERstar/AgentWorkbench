@@ -238,6 +238,7 @@ def _delivery(row: sqlite3.Row) -> Delivery:
 
 
 def _task(row: sqlite3.Row) -> Task:
+    keys = row.keys()
     return Task(
         id=row["id"], title=row["title"], goal=row["goal"], status=row["status"],
         owner_session_id=row["owner_session_id"],
@@ -245,6 +246,10 @@ def _task(row: sqlite3.Row) -> Task:
         budget=_loads(row["budget_json"], {}),
         progress=_loads(row["progress_json"], {}),
         acceptance=_loads(row["acceptance_json"], {}),
+        repo_root=row["repo_root"] if "repo_root" in keys else None,
+        repo_required=bool(row["repo_required"]) if "repo_required" in keys else False,
+        push_remote=(row["push_remote"] if "push_remote" in keys else None) or "origin",
+        push_branch=row["push_branch"] if "push_branch" in keys else None,
         created_at=row["created_at"], updated_at=row["updated_at"],
         started_at=row["started_at"], finished_at=row["finished_at"],
     )
@@ -1407,14 +1412,16 @@ class TaskRepository:
                 INSERT INTO tasks(
                     id, title, goal, status, owner_session_id, constraints_json,
                     budget_json, progress_json, acceptance_json, created_at, updated_at,
-                    started_at, finished_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    started_at, finished_at, repo_root, repo_required, push_remote, push_branch
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task.id, task.title, task.goal, task.status, task.owner_session_id,
                     _dumps(task.constraints), _dumps(task.budget), _dumps(task.progress),
                     _dumps(task.acceptance), task.created_at, task.updated_at,
                     task.started_at, task.finished_at,
+                    task.repo_root, 1 if task.repo_required else 0,
+                    task.push_remote or "origin", task.push_branch,
                 ),
             )
             for session_id in dict.fromkeys(session_ids or []):
@@ -1430,6 +1437,22 @@ class TaskRepository:
     def get(self, task_id: str) -> Task | None:
         row = self.db.query_one("SELECT * FROM tasks WHERE id=?", (task_id,))
         return _task(row) if row else None
+
+    def set_repo_mapping(
+        self,
+        task_id: str,
+        *,
+        repo_root: str | None,
+        repo_required: bool,
+        push_remote: str = "origin",
+        push_branch: str | None = None,
+    ) -> Task | None:
+        self.db.execute(
+            """UPDATE tasks SET repo_root=?, repo_required=?, push_remote=?, push_branch=?,
+               updated_at=? WHERE id=?""",
+            (repo_root, 1 if repo_required else 0, push_remote or "origin", push_branch, utc_now(), task_id),
+        )
+        return self.get(task_id)
 
     def add_session(self, task_id: str, session_id: str, role: str = "member") -> None:
         self.db.execute(
@@ -2986,13 +3009,15 @@ class AgentGroupRepository:
             conn.execute(
                 """
                 INSERT INTO agent_groups(
-                    id, name, objective, status, workspace_path, speak_policy, handoff, max_rounds,
+                    id, name, objective, status, workspace_path, repo_root, repo_required,
+                    speak_policy, handoff, max_rounds,
                     auto_relay, collaboration_id, task_id, ended_reason, created_at, updated_at,
                     round_no, verdict, verdict_reason, retry_limit, retry_count
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     group.id, group.name, group.objective, group.status, group.workspace_path,
+                    getattr(group, "repo_root", None), 1 if getattr(group, "repo_required", False) else 0,
                     group.speak_policy, group.handoff, max(0, int(group.max_rounds)), 1 if group.auto_relay else 0,
                     group.collaboration_id, group.task_id, group.ended_reason, now, now,
                     max(0, int(getattr(group, "round_no", 0) or 0)),
@@ -3088,14 +3113,15 @@ class AgentGroupRepository:
     def update(self, group) -> object:
         self.db.execute(
             """
-            UPDATE agent_groups SET name=?, objective=?, status=?, workspace_path=?, speak_policy=?,
-                handoff=?, max_rounds=?, auto_relay=?, collaboration_id=?, task_id=?, ended_reason=?,
-                round_no=?, verdict=?, verdict_reason=?, retry_limit=?, retry_count=?, updated_at=?
-            WHERE id=?
+            UPDATE agent_groups SET name=?, objective=?, status=?, workspace_path=?, repo_root=?, repo_required=?,
+                speak_policy=?, handoff=?, max_rounds=?, auto_relay=?, collaboration_id=?, task_id=?,
+                ended_reason=?, round_no=?, verdict=?, verdict_reason=?, retry_limit=?, retry_count=?,
+                updated_at=? WHERE id=?
             """,
             (
-                group.name, group.objective, group.status, group.workspace_path, group.speak_policy,
-                group.handoff, max(0, int(group.max_rounds)), 1 if group.auto_relay else 0,
+                group.name, group.objective, group.status, group.workspace_path,
+                getattr(group, "repo_root", None), 1 if getattr(group, "repo_required", False) else 0,
+                group.speak_policy, group.handoff, max(0, int(group.max_rounds)), 1 if group.auto_relay else 0,
                 group.collaboration_id, group.task_id, group.ended_reason,
                 max(0, int(getattr(group, "round_no", 0) or 0)),
                 getattr(group, "verdict", None),
@@ -3720,7 +3746,10 @@ def _agent_group(row):
 
     return AgentGroup(
         id=row["id"], name=row["name"], objective=row["objective"] or "", status=row["status"],
-        workspace_path=row["workspace_path"], speak_policy=row["speak_policy"],
+        workspace_path=row["workspace_path"],
+        repo_root=row["repo_root"] if "repo_root" in row.keys() else None,
+        repo_required=bool(row["repo_required"]) if "repo_required" in row.keys() else False,
+        speak_policy=row["speak_policy"],
         handoff=row["handoff"] if "handoff" in row.keys() else "task",
         max_rounds=int(row["max_rounds"] or 0), auto_relay=bool(row["auto_relay"]),
         collaboration_id=row["collaboration_id"], task_id=row["task_id"],

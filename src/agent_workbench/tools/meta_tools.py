@@ -178,7 +178,9 @@ async def run_verification(
             "stdout": "", "stderr": "", "duration_ms": 0,
         })
     verifier_mode = bool(getattr(deps, "verifier_mode", False))
-    if not deps.permissions.get("terminal", False) and not verifier_mode:
+    audit_readonly = bool(getattr(deps, "audit_readonly", False))
+    readonly_verification = verifier_mode or audit_readonly
+    if not deps.permissions.get("terminal", False) and not readonly_verification:
         return _json({
             "status": "denied", "tool": "run_verification",
             "exit_code": None, "error": "当前会话未开启终端权限",
@@ -203,7 +205,7 @@ async def run_verification(
         detected_by = "explicit"
     else:
         resolved_command, detected_by = detect_verification_command(detect_root, kind)
-        if verifier_mode and resolved_command and validate_verifier_command(resolved_command):
+        if readonly_verification and resolved_command and validate_verifier_command(resolved_command):
             # auto-detected npm scripts are not on the verifier whitelist; map to explicit safe binaries.
             if kind == "typecheck" and (detect_root / "tsconfig.json").exists():
                 resolved_command, detected_by = "npx tsc --noEmit", "verifier 安全映射: tsconfig.json"
@@ -223,7 +225,7 @@ async def run_verification(
                 "exit_code": None, "error": detected_by,
                 "stdout": "", "stderr": "", "duration_ms": 0,
             })
-    if verifier_mode:
+    if readonly_verification:
         denied_reason = validate_verifier_command(resolved_command)
         if denied_reason:
             return _json({

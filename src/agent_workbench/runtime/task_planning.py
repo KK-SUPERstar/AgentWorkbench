@@ -48,6 +48,9 @@ STAGE_EVENT_KINDS = {
     "stage.unlocked",
     "stage.awaiting_review_timeout",
     "task.completed",
+    "artifact.pushed",
+    "artifact.push_failed",
+    "artifact.reverted",
 }
 
 STAGE_STATUSES = {
@@ -163,12 +166,14 @@ class TaskPlanningService:
         delivery_sink: Callable[[dict[str, Any]], Any] | None = None,
         escalation_sink: Callable[[dict[str, Any]], Any] | None = None,
         task_complete_sink: Callable[[dict[str, Any]], Any] | None = None,
+        push_gate: Any | None = None,
     ):
         self.repo = repo
         self.event_bus = event_bus
         self.delivery_sink = delivery_sink
         self.escalation_sink = escalation_sink
         self.task_complete_sink = task_complete_sink
+        self.push_gate = push_gate
 
     # ------------------------------------------------------------------
     # helpers
@@ -559,7 +564,7 @@ class TaskPlanningService:
         self._require_task(task_id)
         return self.repo.planning.list_stage_events(task_id, limit=limit, ascending=ascending)
 
-    def get_stage_sync(self, task_id: str) -> dict[str, Any]:
+    def get_stage_sync(self, task_id: str, *, include_push: bool = True) -> dict[str, Any]:
         self._require_task(task_id)
         task = self.repo.tasks.get(task_id)
         projections = self.repo.planning.list_projections(task_id)
@@ -570,7 +575,7 @@ class TaskPlanningService:
         events = self.repo.planning.list_stage_events(task_id, limit=500, ascending=True)
         stream_id = f"task-{task_id}"
         version = self.repo.planning.get_stream_version(stream_id)
-        return {
+        data = {
             "task_id": task_id,
             "task_status": getattr(task, "status", None),
             "stream_id": stream_id,
@@ -580,6 +585,14 @@ class TaskPlanningService:
             "completed": bool(projections) and all(p["status"] == "passed" for p in projections),
             "has_stage_plan": bool(projections),
         }
+        if include_push and getattr(self, "push_gate", None) is not None:
+            try:
+                push_info = self.push_gate.inspect(task_id, sync=data)
+            except Exception as exc:  # noqa: BLE001 - push snapshot must not break stage sync
+                push_info = {"enabled": False, "eligible": False, "error": str(exc)}
+            data["push_gate"] = push_info
+            data["repo_mapping"] = self.push_gate.mapping(task_id)
+        return data
 
     async def plan_stages(self, task_id: str, stages: list[dict[str, Any]], *, actor: str = "user", correlation_id: str | None = None) -> dict[str, Any]:
         self._require_task(task_id)
@@ -767,6 +780,7 @@ class TaskPlanningService:
             self.repo.planning.set_stream_version(conn, stream_id, version)
             return {
                 "created": True,
+                "task_id": task_id,
                 "events": new_events,
                 "stream_version": version,
                 "deliveries": deliveries,
@@ -808,6 +822,19 @@ class TaskPlanningService:
                         pass
             for done in result.get("task_completed", []):
                 await self._finalize_task_completed(done)
+            kinds = {str(e.get("kind") or "") for e in (result.get("events") or [])}
+            if (
+                result.get("created")
+                and getattr(self, "push_gate", None) is not None
+                and kinds
+                and not (kinds & {"artifact.pushed", "artifact.push_failed", "artifact.reverted"})
+            ):
+                task_id = str(result.get("task_id") or "")
+                if task_id:
+                    try:
+                        await self.push_gate.maybe_auto_push(task_id)
+                    except Exception:  # noqa: BLE001 - push side effect must not crash turn finalization
+                        pass
 
     def _lock_baselines_for_events(self, events: list[dict[str, Any]]) -> None:
         """首次 review.requested 时快照基线测试哈希；不可被 producer 后续改动。"""
@@ -834,12 +861,20 @@ class TaskPlanningService:
             except Exception:  # noqa: BLE001 - baseline lock is best effort
                 root = None
             hashes = hash_baseline_paths(root, paths)
+            baseline_commit = proj.get("baseline_commit")
+            if not baseline_commit and root is not None:
+                try:
+                    from agent_workbench.runtime.push_gate import _git_stdout
+
+                    baseline_commit = _git_stdout(["rev-parse", "HEAD"], root)
+                except Exception:  # noqa: BLE001 - non-git workspace
+                    baseline_commit = None
             try:
                 self.repo.planning.lock_stage_baseline(
                     stage_id=stage_id,
                     task_id=str(event.get("stream_id") or "").removeprefix("task-"),
                     paths=paths, hashes=hashes,
-                    commit_sha=proj.get("baseline_commit"), locked_by=actor,
+                    commit_sha=baseline_commit, locked_by=actor,
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1067,6 +1102,7 @@ class TaskPlanningService:
                 conn, stage_id=proj["stage_id"], revision=incoming,
                 ref=str(payload.get("ref") or ""), summary=str(payload.get("summary") or ""),
                 actor_session_id=event.get("actor_session_id"),
+                commit_sha=str(payload.get("commit_sha") or "").strip() or None,
             )
             proj["current_revision"] = incoming
             proj["status"] = "awaiting_review"
@@ -1416,6 +1452,11 @@ class TaskPlanningService:
                     out["deliveries"].append(delivery)
             return out
 
+        if kind in ("artifact.pushed", "artifact.push_failed", "artifact.reverted"):
+            # 外部发布/回滚事件只入事件流与审计，不直接改阶段投影；
+            # push 失败/回滚后的阶段回退由独立 rework.requested 事件驱动。
+            return out
+
         if kind == "task.completed":
             out["task_completed"].append({"task_id": task_id, "payload": payload})
             return out
@@ -1429,6 +1470,7 @@ class TaskPlanningService:
         *,
         ref: str = "",
         summary: str = "",
+        commit_sha: str | None = None,
         revision: int | None = None,
         actor_session_id: str | None = None,
         actor_source: str = "agent",
@@ -1442,6 +1484,7 @@ class TaskPlanningService:
             task_id, kind="artifact.submitted",
             payload={
                 "stage_id": stage_id, "ref": ref, "summary": summary,
+                "commit_sha": str(commit_sha or "").strip() or None,
                 "revision": revision, "request_review": request_review,
                 "expected_revision": expected_revision,
             },
@@ -1720,6 +1763,103 @@ class TaskPlanningService:
             actor_session_id=actor, actor_source="human",
             correlation_id=None, revision=proj["current_revision"],
             expected_stream_version=None, event_id=None,
+        )
+        await self._finish_side_effects(result)
+        return result
+
+    # ------------------------------------------------------------------
+    # system push / revert events (called by PushGateService)
+    # ------------------------------------------------------------------
+    async def append_system_event_async(
+        self,
+        task_id: str,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        result = self.append_stage_event(
+            task_id, kind, payload, actor_source="system", event_id=event_id,
+        )
+        await self._finish_side_effects(result)
+        return result
+
+    async def record_push_failure_and_rework(
+        self,
+        task_id: str,
+        *,
+        stage_id: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Record push failure and send the final stage back to rework (not pass)."""
+        recorded: list[dict[str, Any]] = []
+        idem = str(payload.get("idempotency_key") or "")
+        fail_event_id = f"pushfail:{idem}" if idem else None
+        fail_payload = {**payload, "stage_id": stage_id or payload.get("stage_id")}
+        fail_res = self.append_stage_event(
+            task_id, "artifact.push_failed", fail_payload,
+            actor_source="system", event_id=fail_event_id,
+        )
+        recorded.extend(fail_res.get("events") or [])
+        await self._finish_side_effects(fail_res)
+        if stage_id:
+            stage = self.repo.planning.get_projection(stage_id)
+            if stage is not None and stage.get("status") == "passed":
+                revision = int(stage.get("current_revision") or 0)
+                attempt = int(stage.get("attempt") or 0) + 1
+                rework_res = self.append_stage_event(
+                    task_id, "rework.requested",
+                    {
+                        "stage_id": stage_id,
+                        "revision": revision,
+                        "attempt": attempt,
+                        "feedback": {
+                            "reason": "push_failed",
+                            "failed_criteria": ["push_gate"],
+                            "reasons": payload.get("reasons") or [],
+                            "commit": payload.get("commit"),
+                            "expected_change": "修复 push 门禁失败原因并重新提交/评审，不得绕过门禁。",
+                        },
+                    },
+                    actor_source="system",
+                    event_id=f"rework:pushfail:{task_id}:{stage_id}:{attempt}",
+                )
+                recorded.extend(rework_res.get("events") or [])
+                await self._finish_side_effects(rework_res)
+        return recorded
+
+    async def reopen_after_revert(
+        self,
+        task_id: str,
+        *,
+        stage_id: str,
+        revert_commit: str,
+        reverted_commit: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Reopen the final stage after a post-push revert; new commit needs a fresh gate."""
+        stage = self.repo.planning.get_projection(stage_id)
+        if stage is None:
+            raise PlanningError(f"阶段不存在：{stage_id}")
+        revision = int(stage.get("current_revision") or 0)
+        attempt = int(stage.get("attempt") or 0) + 1
+        result = self.append_stage_event(
+            task_id, "rework.requested",
+            {
+                "stage_id": stage_id,
+                "revision": revision,
+                "attempt": attempt,
+                "feedback": {
+                    "reason": "post_push_revert",
+                    "failed_criteria": ["post_push_revert"],
+                    "reverted_commit": reverted_commit,
+                    "revert_commit": revert_commit,
+                    "note": reason,
+                    "expected_change": "基于 revert 新提交重新验证并走新一轮 Stage-Gate/push，禁止 force push。",
+                },
+            },
+            actor_source="system",
+            event_id=f"rework:revert:{task_id}:{stage_id}:{revert_commit[:12]}",
         )
         await self._finish_side_effects(result)
         return result

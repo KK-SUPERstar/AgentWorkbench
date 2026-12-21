@@ -1400,6 +1400,20 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_verification_reports_stage
             ON verification_reports(stage_id, revision);
     """),
+    (
+        33,
+        """
+        -- 单写者 + 系统控 push：workspace 与 git repo 的明确映射 + 提交绑定。
+        -- 默认 repo_root=NULL、repo_required=0，保持既有会话/任务行为不变。
+        ALTER TABLE tasks ADD COLUMN repo_root TEXT;
+        ALTER TABLE tasks ADD COLUMN repo_required INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN push_remote TEXT NOT NULL DEFAULT 'origin';
+        ALTER TABLE tasks ADD COLUMN push_branch TEXT;
+        ALTER TABLE agent_groups ADD COLUMN repo_root TEXT;
+        ALTER TABLE agent_groups ADD COLUMN repo_required INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE stage_artifacts ADD COLUMN commit_sha TEXT;
+        CREATE INDEX IF NOT EXISTS idx_stage_events_kind ON stage_events(stream_id, kind, seq);
+    """),
 ]
 
 

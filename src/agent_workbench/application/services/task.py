@@ -244,9 +244,49 @@ class TaskService(ServiceBase):
         planning = getattr(self.runtime, "planning", None)
         if planning is None:
             from agent_workbench.runtime.task_planning import TaskPlanningService
+
             planning = TaskPlanningService(self.repo, event_bus=self.event_bus)
+            from agent_workbench.runtime.push_gate import PushGateService
+
+            push_gate = PushGateService(self.repo, planning=planning, event_bus=self.event_bus)
+            planning.push_gate = push_gate
+            self.runtime.push_gate = push_gate
             self.runtime.planning = planning
         return planning
+
+    @property
+    def _push_gate(self):
+        self._planning
+        push_gate = getattr(self.runtime, "push_gate", None)
+        if push_gate is None:
+            from agent_workbench.runtime.push_gate import PushGateService
+
+            push_gate = PushGateService(self.repo, planning=self._planning, event_bus=self.event_bus)
+            self._planning.push_gate = push_gate
+            self.runtime.push_gate = push_gate
+        return push_gate
+
+    def get_task_repo(self, task_id: str) -> dict[str, Any]:
+        return self._push_gate.inspect(task_id)
+
+    def set_task_repo(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        required = payload.get("repo_required")
+        result = self._push_gate.set_mapping(
+            task_id,
+            repo_root=payload.get("repo_root"),
+            repo_required=bool(required) if required is not None else False,
+            push_remote=str(payload.get("push_remote") or "origin"),
+            push_branch=payload.get("push_branch"),
+        )
+        return {**result, "push_gate": self._push_gate.inspect(task_id)}
+
+    async def push_task(self, task_id: str) -> dict[str, Any]:
+        return await self._push_gate.push(task_id, auto=False)
+
+    async def revert_task_push(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._push_gate.revert(
+            task_id, str(payload.get("commit") or ""), reason=str(payload.get("reason") or ""),
+        )
 
     def task_plan(self, task_id: str) -> dict[str, Any]:
         return self._planning.get_task_plan(task_id)
@@ -282,6 +322,7 @@ class TaskService(ServiceBase):
         return await self._planning.submit_artifact_async(
             task_id, stage_id,
             ref=str(payload.get("ref") or ""), summary=str(payload.get("summary") or ""),
+            commit_sha=str(payload.get("commit_sha") or "").strip() or None,
             revision=payload.get("revision"),
             expected_revision=payload.get("expected_revision"),
             expected_stream_version=payload.get("expected_stream_version"),

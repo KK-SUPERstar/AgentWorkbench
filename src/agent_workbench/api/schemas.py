@@ -230,6 +230,8 @@ class GroupReorderPayload(BaseModel):
 
 class GroupWorkspacePayload(BaseModel):
     workspace_path: str | None = None
+    repo_root: str | None = None
+    repo_required: bool | None = None
 
 
 class GroupMessagePayload(BaseModel):

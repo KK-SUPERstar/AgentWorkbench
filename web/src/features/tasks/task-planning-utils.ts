@@ -26,9 +26,9 @@ export function reviewReason(feedback: unknown): string {
 }
 
 export function eventTone(kind: string): 'success' | 'warning' | 'danger' | 'accent' | 'neutral' {
-  if (kind === 'task.completed' || kind === 'stage.passed') return 'success'
-  if (kind === 'stage.escalated' || kind === 'stage.rejected') return 'danger'
-  if (kind === 'rework.requested' || kind === 'stage.awaiting_review_timeout') return 'warning'
+  if (kind === 'task.completed' || kind === 'stage.passed' || kind === 'artifact.pushed') return 'success'
+  if (kind === 'stage.escalated' || kind === 'stage.rejected' || kind === 'artifact.push_failed') return 'danger'
+  if (kind === 'rework.requested' || kind === 'stage.awaiting_review_timeout' || kind === 'artifact.reverted') return 'warning'
   if (kind === 'review.decided' || kind === 'review.requested' || kind === 'artifact.submitted') return 'accent'
   return 'neutral'
 }
@@ -40,9 +40,9 @@ export function eventDotTone(kind: string, event: StageEvent): string {
     if (decision === 'reject') return 'bg-danger'
     return 'bg-warning'
   }
-  if (kind === 'task.completed' || kind === 'stage.passed') return 'bg-success'
-  if (kind === 'stage.escalated' || kind === 'stage.rejected') return 'bg-danger'
-  if (kind === 'rework.requested') return 'bg-warning'
+  if (kind === 'task.completed' || kind === 'stage.passed' || kind === 'artifact.pushed') return 'bg-success'
+  if (kind === 'stage.escalated' || kind === 'stage.rejected' || kind === 'artifact.push_failed') return 'bg-danger'
+  if (kind === 'rework.requested' || kind === 'artifact.reverted') return 'bg-warning'
   return 'bg-fg-subtle'
 }
 
@@ -64,6 +64,14 @@ export function eventSummary(event: StageEvent): string {
       return `${String(payload.rejected_stage_id ?? stageId)} → ${String(payload.rollback_to_stage_id ?? '')}`
     case 'task.completed':
       return `${event.revision ? `rev ${event.revision} · ` : ''}all stages passed`
+    case 'artifact.pushed':
+      return `${stageId} · ${String(payload.mode ?? 'remote')} · ${String(payload.commit ?? '')} → ${String(payload.remote_ref ?? '')}`
+    case 'artifact.push_failed': {
+      const reasons = Array.isArray(payload.reasons) ? payload.reasons.map(String) : []
+      return `${stageId} · push 未通过${reasons.length ? ` · ${reasons.join('; ')}` : ''}`
+    }
+    case 'artifact.reverted':
+      return `${stageId} · revert ${String(payload.reverted_commit ?? '')} → ${String(payload.revert_commit ?? '')}${payload.reason ? ` · ${String(payload.reason)}` : ''}`
     default:
       return stageId || (typeof payload.reason === 'string' ? payload.reason : '')
   }

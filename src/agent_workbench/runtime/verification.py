@@ -13,6 +13,29 @@ from typing import Any
 
 VERIFIER_TOOLS = frozenset({"read_file", "run_verification", "report_verification"})
 
+# Read-only audit/reviewer roles outside the bound verifier flow: read + git
+# inspection + whitelisted verification commands only. No write/patch/terminal.
+READONLY_AUDIT_ROLES = frozenset({"verifier", "reviewer", "auditor"})
+READONLY_AUDIT_TOOLS = frozenset({
+    "read_file", "list_files", "search_files", "search_code", "read_symbol",
+    "index_status", "git_status", "git_diff", "run_verification",
+})
+
+
+def is_readonly_audit_member(member_role: str | None, stage_roles: dict[str, Any] | None) -> bool:
+    """Role-level isolation: audit/verifier roles are read-only by construction."""
+    role = str(member_role or "").strip().lower()
+    if role in READONLY_AUDIT_ROLES:
+        return True
+    roles = stage_roles or {}
+    declared = str(roles.get("role") or roles.get("default") or "").strip().lower()
+    if declared in READONLY_AUDIT_ROLES:
+        return True
+    values = roles.get("roles") if isinstance(roles, dict) else None
+    if isinstance(values, list):
+        return any(str(v).strip().lower() in READONLY_AUDIT_ROLES for v in values)
+    return False
+
 # Exact executable prefixes allowed for a read-only verifier's run_verification.
 _ALLOWED_COMMAND_PREFIXES = (
     "python -m pytest",

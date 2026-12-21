@@ -182,7 +182,10 @@ async def reorder_speakers(group_id: str, payload: GroupReorderPayload, service:
 
 @router.post("/groups/{group_id}/workspace")
 async def set_workspace(group_id: str, payload: GroupWorkspacePayload, service: AppService = Depends(get_service), log=Depends(get_log)) -> dict:
-    group = service.set_group_workspace(group_id, payload.workspace_path)
+    group = service.set_group_workspace(
+        group_id, payload.workspace_path,
+        repo_root=payload.repo_root, repo_required=payload.repo_required,
+    )
     log.write("agent", "group_workspace_changed", group_id=group_id, workspace=payload.workspace_path)
     return service.group_detail(group_id)
 

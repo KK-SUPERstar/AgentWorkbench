@@ -15,6 +15,10 @@ const mocks = vi.hoisted(() => ({
     submitTaskStageArtifact: vi.fn(),
     decideTaskStage: vi.fn(),
     resumeTaskStage: vi.fn(),
+    taskRepo: vi.fn(),
+    setTaskRepo: vi.fn(),
+    pushTaskGate: vi.fn(),
+    revertTaskPush: vi.fn(),
   },
 }))
 
@@ -196,6 +200,52 @@ describe('TaskPlanningPanel', () => {
         revision: 2,
         decision: 'pass',
         feedback: { reason: '' },
+      })
+    })
+  })
+
+  it('renders push gate, saves repo mapping and runs push / revert controls', async () => {
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      repo_mapping: {
+        workspace_path: '/repo', repo_root: '/repo', repo_required: true,
+        push_remote: 'origin', push_branch: 'main',
+      },
+      push_gate: {
+        enabled: true, eligible: false, ok: false, all_passed: true,
+        reasons: ['st1: 缺少独立 verifier 报告'],
+        commit: 'abcdef1234567890', remote: 'origin', branch: 'main',
+        repo_root: '/repo', workspace_path: '/repo', workspace_scope: '.',
+        latest_event: {
+          event_id: 'e9', seq: 9, kind: 'artifact.push_failed',
+          payload: { stage_id: 'st1', commit: 'abcdef1234567890', reasons: ['st1: 缺少独立 verifier 报告'] },
+        },
+        last_pushed: {
+          event_id: 'e8', seq: 8, kind: 'artifact.pushed',
+          payload: { stage_id: 'st1', commit: 'abcdef1234567890', remote_ref: 'origin/main', mode: 'remote' },
+        },
+      },
+    }
+    renderPanel()
+    expect(screen.getByText('Push 门禁（系统控 push）')).toBeInTheDocument()
+    expect(screen.getAllByText(/缺少独立 verifier 报告/).length).toBeGreaterThan(0)
+
+    fireEvent.click(screen.getByRole('button', { name: '保存仓库映射' }))
+    await waitFor(() => {
+      expect(mocks.api.setTaskRepo).toHaveBeenCalledWith('t1', {
+        repo_root: '/repo', repo_required: true, push_remote: 'origin', push_branch: 'main',
+      })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '执行 / 重试 Push' }))
+    await waitFor(() => expect(mocks.api.pushTaskGate).toHaveBeenCalledWith('t1'))
+
+    fireEvent.click(screen.getByRole('button', { name: /回滚此次 push/ }))
+    fireEvent.change(screen.getByPlaceholderText('回滚原因（必填）'), { target: { value: '发现回归' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认 Revert' }))
+    await waitFor(() => {
+      expect(mocks.api.revertTaskPush).toHaveBeenCalledWith('t1', {
+        commit: 'abcdef1234567890', reason: '发现回归',
       })
     })
   })

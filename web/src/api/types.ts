@@ -351,6 +351,7 @@ export interface StageArtifact {
   stage_id?: string
   revision?: number
   ref?: string
+  commit_sha?: string | null
   summary?: string
   actor_session_id?: string
   created_at?: string
@@ -446,6 +447,32 @@ export interface StageEvent {
   created_at?: string
 }
 
+export interface TaskRepoMapping {
+  workspace_path?: string | null
+  repo_root?: string | null
+  repo_required?: boolean
+  push_remote?: string | null
+  push_branch?: string | null
+}
+
+export interface PushGateInfo {
+  enabled?: boolean
+  eligible?: boolean
+  ok?: boolean
+  all_passed?: boolean
+  reasons?: string[]
+  commit?: string | null
+  remote?: string | null
+  branch?: string | null
+  repo_root?: string | null
+  workspace_path?: string | null
+  workspace_scope?: string
+  latest_event?: StageEvent | null
+  last_pushed?: StageEvent | null
+  events?: StageEvent[]
+  error?: string
+}
+
 export interface StageSync {
   task_id: string
   task_status?: string | null
@@ -455,6 +482,8 @@ export interface StageSync {
   events: StageEvent[]
   completed?: boolean
   has_stage_plan?: boolean
+  repo_mapping?: TaskRepoMapping | null
+  push_gate?: PushGateInfo | null
 }
 
 export interface Collaboration {

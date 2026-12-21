@@ -21,6 +21,7 @@ import type {
   Message,
   ModelConfig,
   ProbeResult,
+  PushGateInfo,
   RuntimeMetrics,
   Session,
   SessionContext,
@@ -31,6 +32,7 @@ import type {
   Task,
   TaskBudgetSnapshot,
   TaskPlan,
+  TaskRepoMapping,
   ToolCall,
   TurnError,
   UnifiedMessage,
@@ -174,8 +176,15 @@ export const api = {
   removeGroupMember: (id: string, sessionId: string) => http.del(`/groups/${id}/members/${sessionId}`),
   reorderGroup: (id: string, ordered: string[]) =>
     http.post<Group>(`/groups/${id}/speak-order`, { ordered_session_ids: ordered }),
-  groupWorkspace: (id: string, path: string | null) =>
-    http.post<Group>(`/groups/${id}/workspace`, { workspace_path: path }),
+  groupWorkspace: (
+    id: string,
+    path: string | null,
+    repo?: { repo_root?: string | null; repo_required?: boolean },
+  ) => http.post<Group>(`/groups/${id}/workspace`, {
+    workspace_path: path,
+    ...(repo?.repo_root !== undefined ? { repo_root: repo.repo_root } : {}),
+    ...(repo?.repo_required !== undefined ? { repo_required: repo.repo_required } : {}),
+  }),
   // 26：群组范围内人工定义成员工具执行能力（可放大、仅群组内生效）
   setMemberPolicy: (
     id: string,
@@ -243,6 +252,13 @@ export const api = {
     http.post<StageSync & Json>(`/tasks/${id}/stages/${stageId}/decision`, body),
   resumeTaskStage: (id: string, stageId: string, body: Json = {}) =>
     http.post<StageSync & Json>(`/tasks/${id}/stages/${stageId}/resume`, body),
+  taskRepo: (id: string) => http.get<PushGateInfo & TaskRepoMapping>(`/tasks/${id}/repo`),
+  setTaskRepo: (id: string, body: Json) =>
+    http.put<PushGateInfo & TaskRepoMapping & { stage_sync?: StageSync }>(`/tasks/${id}/repo`, body),
+  pushTaskGate: (id: string) =>
+    http.post<StageSync & Json>(`/tasks/${id}/push`),
+  revertTaskPush: (id: string, body: { commit: string; reason: string }) =>
+    http.post<StageSync & Json>(`/tasks/${id}/revert`, body),
   pauseTask: (id: string) => http.post<Task>(`/tasks/${id}/pause`),
   resumeTask: (id: string, budgetAction?: string | null, budgetPercent = 50) =>
     http.post<Task>(`/tasks/${id}/resume`, { budget_action: budgetAction, budget_percent: budgetPercent }),
