@@ -408,12 +408,13 @@ def _classify_runtime_error(
             turn_id=turn_id,
             explanation_zh=(
                 "上下文达到 90% 强制保护阈值，本轮强制压缩失败或压缩后仍超阈值；"
-                "系统已阻止本轮模型调用以防溢出，未产生模型输出。"
+                "系统已阻止本轮模型调用以防溢出，未产生模型输出。随后进入阻断冷却期，"
+                "避免每条新消息都重复触发注定失败的压缩。"
             ),
             suggestions_zh=[
-                "直接重试：下一轮会在 turn 边界自动重新尝试强制压缩",
-                "在 设置 → 上下文管理 降低保留消息数（keep_messages）、提高 force_fraction 或暂时关闭 ContextManager 后重试",
-                "若压缩持续失败，先检查模型可用性/切换 builtin 执行器，或新建会话继续",
+                "直接重试：冷却期结束后下一轮会在 turn 边界自动重新尝试强制压缩",
+                "在 设置 → 上下文管理 开启「暂停自动压缩」止损；保存任意设置会立即重置冷却",
+                "降低保留消息数（keep_messages）、提高 force_fraction，或检查模型可用性/切换 builtin 执行器；必要时暂时关闭 ContextManager 或新建会话",
             ],
         )
     return classify(

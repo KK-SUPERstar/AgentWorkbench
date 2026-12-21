@@ -896,6 +896,8 @@ export interface ContextManagerSettings {
   external_api_key_env: string
   external_timeout_s: number
   cooldown_seconds: number
+  block_cooldown_seconds: number
+  auto_compaction_paused: boolean
   max_transcript_chars: number
   external_ack_full_history: boolean
   external_include_tool_results: boolean

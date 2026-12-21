@@ -555,6 +555,26 @@ def test_force_threshold_blocks_and_emits_event_when_compaction_fails(tmp_path, 
         and getattr(e, "data", {}).get("status") == "context_limit_blocked"
     ]
     assert blocked_events and blocked_events[-1].data["warnings"] == ["force_failed"]
+    assert blocked_events[-1].data["block_cooldown_seconds"] == 60
+    assert result["retry_after_s"] == 60
+    # 冷却期止损：第二条新消息不再重试压缩、不重复阻断/弹 toast。
+    second = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t_new2", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert second["action"] == "cooldown_skipped"
+    assert second["retry_after_s"] > 0
+    assert metrics.counters.get("compaction.force_blocked_total") == 1
+    assert metrics.counters.get("compaction.force_cooldown_skipped_total") == 1
+    assert len(blocked_events) == 1
+    # 手动保存设置立即重置冷却，可重新尝试。
+    manager.update_settings({})
+    third = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t_new3", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert third["action"] == "blocked"
+    assert metrics.counters.get("compaction.force_blocked_total") == 2
     assert cm.ContextForceBlockedError.__name__ == "ContextForceBlockedError"
 
 
@@ -764,3 +784,147 @@ def test_static_budget_375_percent_boundary_and_documented_small_window_floor():
     # ContextManager 自身窗口下限 8000，不受该边界影响。
     assert memory_budget_tokens(1000) == 500
     assert pinned_budget_tokens(1000, 1000) == 125
+    # 名字里的 documented 必须有真实文档落点：双口径写进模块 docstring。
+    import inspect
+    from agent_workbench.runtime import context_budget
+    source = inspect.getsource(context_budget)
+    assert "1000 窗口下 37.5% 约束让位于 R-03 绝对下限 500" in source
+
+
+def test_tool_states_cap_priority_and_survive_budget_truncation():
+    """tool_states 上限 12 条；uncertain > denied > error；低预算截断仍先保 uncertain。"""
+    from agent_workbench.runtime.context_manager import MAX_PINNED_TOOL_STATES, PinExtractor
+
+    entries = [
+        {
+            "tool": f"failing_tool_{i}", "status": "error", "call_id": f"e{i}",
+            "turn_id": "t1", "target": "x" * 160, "error": "boom " * 40,
+        }
+        for i in range(20)
+    ]
+    entries.append({
+        "tool": "delete_file", "status": "denied", "call_id": "d0",
+        "turn_id": "t1", "target": "prod.db", "error": "permission denied",
+    })
+    entries.append({
+        "tool": "send_email", "status": "uncertain", "call_id": "u0",
+        "turn_id": "t1", "target": "invoice.pdf", "error": "connection reset",
+    })
+    selected = PinExtractor.select_tool_states(entries)
+    assert len(selected) == MAX_PINNED_TOOL_STATES == 12
+    assert [item["status"] for item in selected[:2]] == ["uncertain", "denied"]
+    assert all(item["status"] == "error" for item in selected[2:])
+    # 同状态内新的优先（列表末尾是更新的调用）。
+    newer = [
+        {"tool": "old", "status": "uncertain", "call_id": "old", "turn_id": "t1", "target": "", "error": ""},
+        {"tool": "new", "status": "uncertain", "call_id": "new", "turn_id": "t1", "target": "", "error": ""},
+    ]
+    chosen = PinExtractor.select_tool_states(newer)
+    assert [item["tool"] for item in chosen] == ["new", "old"]
+
+    # 极小预算下必须从尾部截断，但 uncertain 已排最前，不能丢。
+    rendered = PinExtractor.render(
+        {"tool_states": selected, "tool_states_omitted": 11}, max_tokens=120,
+    )
+    assert "status=uncertain" in rendered
+    assert "pinned-facts 已按 token 预算截断" in rendered
+    assert "status=denied" not in rendered or "status=uncertain" in rendered
+
+
+def test_tool_states_only_collect_uncertain_denied_error(tmp_path):
+    """success 不需要防重放；cancelled 主动取消也不进 pinned（有意口径）。"""
+    from agent_workbench.runtime.context_manager import PinExtractor
+
+    repo = _repo(tmp_path)
+    _seed(repo)
+    for call_id, status in (("ok", "success"), ("cancel", "cancelled"), ("u", "uncertain")):
+        repo.tool_calls.start(
+            tool_call_id=f"tc_{call_id}", session_id="s1", turn_id="t_old",
+            call_id=call_id, tool_name=f"tool_{call_id}", args={"path": "a.txt"},
+        )
+        repo.tool_calls.finish(
+            session_id="s1", call_id=call_id, status=status, error="x", result_text="r",
+        )
+    facts = PinExtractor(repo).extract("s1", turn_id="t_new")
+    statuses = {item["status"] for item in facts["tool_states"]}
+    assert statuses <= {"uncertain", "denied", "error"}
+    assert "uncertain" in statuses
+    assert not any(item["tool"] in ("tool_ok", "tool_cancel") for item in facts["tool_states"])
+
+
+def test_auto_compaction_pause_skips_force_and_background(tmp_path, monkeypatch):
+    """暂停自动压缩是止损开关：不尝试压缩、不阻断，也不挂载自动压缩策略。"""
+    import agent_workbench.runtime.context_manager as cm
+
+    repo = _repo(tmp_path)
+    _seed(repo)
+    metrics = RuntimeMetrics()
+    manager = ContextManager(repo, metrics=metrics)
+    manager.update_settings({"auto_compaction_paused": True})
+    assert manager.auto_compaction_suppressed("s1") is True
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    conversation = SimpleNamespace(
+        messages=[ModelRequest(parts=[UserPromptPart(content="huge context")])],
+        new_message_index=1,
+    )
+    monkeypatch.setattr(cm, "estimate_token_count", lambda messages: 9000)
+
+    async def must_not_compact(*args, **kwargs):
+        raise AssertionError("paused 时不得尝试自动压缩")
+
+    monkeypatch.setattr(cm, "compact_now", must_not_compact)
+    model_config = SimpleNamespace(context_limit=8000)
+    deps = SimpleNamespace(active_user_message="")
+    before = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t_new", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert before["action"] == "paused"
+    after = asyncio_run(manager.after_turn(
+        session_id="s1", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert after["action"] == "paused"
+    assert metrics.counters.get("compaction.force_blocked_total") is None
+
+    manager.update_settings({"auto_compaction_paused": False})
+    assert manager.auto_compaction_suppressed("s1") is False
+    # 冷却中同样视为抑制自动压缩。
+    manager._force_cooldown_until["s1"] = 1e12
+    assert manager.auto_compaction_suppressed("s1") is True
+
+
+def test_agent_builder_skips_auto_compaction_when_suppressed(tmp_path, monkeypatch):
+    from pydantic_ai.models.test import TestModel
+
+    import agent_workbench.runtime.agent_builder as builder
+    from agent_workbench.domain.entities import ModelConfig, Session
+    from agent_workbench.tools.context import SessionDeps
+
+    monkeypatch.setattr(builder, "build_model", lambda *a, **k: TestModel())
+    session = Session(
+        id="s-paused", name="t", model_config_id="m", model_snapshot={},
+        workspace_path=str(tmp_path), permissions={"read": True},
+    )
+    model_config = ModelConfig(
+        id="m", display_name="t", provider="openai", base_url="", model_id="x", context_limit=32000,
+    )
+
+    class _PausedManager:
+        def get_settings(self):
+            return ContextManagerSettings(auto_compaction_paused=True)
+
+        def auto_compaction_suppressed(self, session_id):
+            return True
+
+        def build_strategy(self, **kwargs):
+            raise AssertionError("suppressed 时不得构建自动压缩策略")
+
+    deps = SessionDeps(
+        session_id="s-paused", session_name="t", workspace_root=tmp_path,
+        permissions={"read": True}, attachments_dir=tmp_path,
+        context_manager=_PausedManager(), active_user_message="continue",
+    )
+    agent = builder.build_agent(session, model_config, "k", deps)
+    assert agent is not None

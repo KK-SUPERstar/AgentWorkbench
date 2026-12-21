@@ -135,12 +135,15 @@ describe('event dispatcher', () => {
       event('context_manager', 's1', {
         status: 'context_limit_blocked',
         warnings: ['force_failed'],
+        block_cooldown_seconds: 60,
       }),
     )
     const toast = useAppStore.getState().toasts.find((item) => item.title === '上下文保护已阻断本轮')
     expect(toast?.kind).toBe('error')
     expect(toast?.detail).toContain('本轮未调用模型')
     expect(toast?.detail).toContain('keep_messages')
+    expect(toast?.detail).toContain('60 秒冷却期')
+    expect(toast?.detail).toContain('暂停自动压缩')
     expect(toast?.detail).toContain('force_failed')
   })
 

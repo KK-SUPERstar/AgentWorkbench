@@ -13,6 +13,16 @@
   会话三层在 ``memory_context`` 里合并后的一个块），不是每层各 25%；
   系统提示 / 群组意图 / 本轮 ask / 工具结果不在这 25% 内（另有各自的硬上限与
   TieredCompaction 负责历史压缩）。
+
+双口径边界（2026-12-22 复核钉死）：
+* 正常口径：25% 记忆背景 + 12.5% pinned facts = 37.5% 静态预算上限。
+* **1000 窗口下 37.5% 约束让位于 R-03 绝对下限 500**：``memory_budget_tokens(1000)``
+  返回 500（而不是 250），``pinned_budget_tokens(1000, 1000)`` 返回 125，合计
+  625 > 1000×37.5%=375。这是既定策略而非漏 clamp——R-03 的 500 token 硬下限优先于
+  比例分片；``ContextManager`` 自身又把有效窗口钳到 ``max(8000, context_limit)``，
+  实际运行时不会触发 1000 窗口分支。测试
+  ``test_static_budget_375_percent_boundary_and_documented_small_window_floor``
+  同时断言该边界与本说明存在。
 """
 
 from __future__ import annotations

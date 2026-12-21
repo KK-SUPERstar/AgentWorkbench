@@ -94,27 +94,46 @@ def build_agent(
     # 原文重建、pin 注入与审计；关闭 ContextManager 时退回现状。
     ctx_manager = getattr(deps, "context_manager", None)
     ctx_settings = ctx_manager.get_settings() if ctx_manager is not None else None
+    suppressed = False
     if ctx_manager is not None and ctx_settings is not None and ctx_settings.enabled:
+        checker = getattr(ctx_manager, "auto_compaction_suppressed", None)
+        if callable(checker):
+            suppressed = bool(checker(str(getattr(deps, "session_id", "") or "")))
+    if suppressed:
+        # 用户暂停自动压缩或处于阻断冷却期：本轮完全不挂载自动压缩
+        # （包括 SDK 的 TieredCompaction 降级策略），避免设置保存后仍被暗中压缩/阻断。
+        pass
+    elif ctx_manager is not None and ctx_settings is not None and ctx_settings.enabled:
         summarizing = ctx_manager.build_strategy(
             active_message=str(getattr(deps, "active_user_message", "") or ""),
             switch_point="model_request_gap",
         )
         target_fraction = float(ctx_settings.compact_fraction)
+        capabilities.append(
+            TieredCompaction(
+                tiers=[
+                    ClearToolResults(keep_pairs=3),
+                    summarizing,
+                ],
+                target_fraction=target_fraction,
+                context_window=max(8_000, int(model_config.context_limit)),
+            )
+        )
     else:
         summarizing = SummarizingCompaction(
             keep_messages=12, preserve_first_user_message=True, incremental=False,
         )
         target_fraction = 0.75
-    capabilities.append(
-        TieredCompaction(
-            tiers=[
-                ClearToolResults(keep_pairs=3),
-                summarizing,
-            ],
-            target_fraction=target_fraction,
-            context_window=max(8_000, int(model_config.context_limit)),
+        capabilities.append(
+            TieredCompaction(
+                tiers=[
+                    ClearToolResults(keep_pairs=3),
+                    summarizing,
+                ],
+                target_fraction=target_fraction,
+                context_window=max(8_000, int(model_config.context_limit)),
+            )
         )
-    )
 
     # F1: the harness Memory capability is deliberately NOT mounted. Its
     # built-in read/search/write/delete tools are independent of the

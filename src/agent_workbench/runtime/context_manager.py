@@ -83,6 +83,12 @@ Write under these exact headings:
 
 _WRITE_TOOL_HINTS = ("write", "edit", "create", "patch", "replace", "delete", "move", "copy")
 _PATH_KEYS = ("path", "file_path", "target", "filename", "dir")
+# 只有 uncertain/denied/error 需要进入 pinned facts 防止重放或绕过：
+# success 已在摘要/工具结果中体现；cancelled 表示主动取消、未产生待确认失败效果，
+# 按既定口径不进入 pinned（有意选择，不是漏抽）。
+PINNED_TOOL_STATE_STATUSES = ("uncertain", "denied", "error")
+TOOL_STATE_PRIORITY = {"uncertain": 0, "denied": 1, "error": 2}
+MAX_PINNED_TOOL_STATES = 12
 _SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"),
@@ -106,6 +112,9 @@ class ContextManagerSettings:
     external_api_key_env: str = "AGENT_WORKBENCH_COMPACTION_API_KEY"
     external_timeout_s: float = 30.0
     cooldown_seconds: int = 300
+    # 阻断后止损：force 压缩失败/无效后的冷却秒数与用户可手动开启的自动压缩暂停开关。
+    block_cooldown_seconds: int = 60
+    auto_compaction_paused: bool = False
     max_transcript_chars: int = 48000
     external_ack_full_history: bool = False
     external_include_tool_results: bool = False
@@ -123,6 +132,8 @@ class ContextManagerSettings:
         self.keep_messages = int(self.keep_messages)
         self.pinned_max_tokens = int(self.pinned_max_tokens)
         self.cooldown_seconds = int(self.cooldown_seconds)
+        self.block_cooldown_seconds = int(self.block_cooldown_seconds)
+        self.auto_compaction_paused = bool(self.auto_compaction_paused)
         self.external_timeout_s = float(self.external_timeout_s)
         self.max_transcript_chars = int(self.max_transcript_chars)
         self.external_ack_full_history = bool(self.external_ack_full_history)
@@ -133,6 +144,8 @@ class ContextManagerSettings:
             raise ValueError("pinned_max_tokens 必须在 100~8000 之间")
         if not (0 <= int(self.cooldown_seconds) <= 86400):
             raise ValueError("cooldown_seconds 必须在 0~86400 之间")
+        if not (0 <= int(self.block_cooldown_seconds) <= 3600):
+            raise ValueError("block_cooldown_seconds 必须在 0~3600 之间")
         if not (1.0 <= float(self.external_timeout_s) <= 300.0):
             raise ValueError("external_timeout_s 必须在 1~300 之间")
         if not (2000 <= int(self.max_transcript_chars) <= 500000):
@@ -181,6 +194,20 @@ class PinExtractor:
         if len(value) <= limit:
             return value
         return value[:limit] + f"…[+{len(value) - limit} chars]"
+
+    @staticmethod
+    def select_tool_states(entries: list[dict[str, Any]], *, limit: int = MAX_PINNED_TOOL_STATES) -> list[dict[str, Any]]:
+        """按 uncertain > denied > error 保留最近 N 条；同状态内新的优先。"""
+        indexed = list(enumerate(entries))
+        ranked = sorted(
+            indexed,
+            key=lambda pair: (TOOL_STATE_PRIORITY.get(str(pair[1].get("status") or ""), 99), -pair[0]),
+        )
+        selected = ranked[: max(0, int(limit))]
+        selected.sort(
+            key=lambda pair: (TOOL_STATE_PRIORITY.get(str(pair[1].get("status") or ""), 99), -pair[0])
+        )
+        return [entry for _, entry in selected]
 
     @staticmethod
     def _args(value: Any) -> dict[str, Any]:
@@ -257,7 +284,7 @@ class PinExtractor:
             name = str(getattr(call, "tool_name", "") or "")
             args = self._args(getattr(call, "args", None))
             call_status = str(getattr(call, "status", "") or "").lower()
-            if call_status in ("uncertain", "denied", "error"):
+            if call_status in PINNED_TOOL_STATE_STATUSES:
                 facts["tool_states"].append({
                     "tool": name, "status": call_status,
                     "call_id": getattr(call, "call_id", ""),
@@ -284,7 +311,12 @@ class PinExtractor:
         facts["verifications"] = facts["verifications"][-6:]
         # 工具状态是「不自动重放 uncertain / 不绕过 denied」的依据；即使 external
         # 剥离了工具结果原文，也必须通过 pinned facts 保留状态本身。
-        facts["tool_states"] = facts["tool_states"][-12:]
+        # 先按优先级选最近 12 条（而不是简单取时间尾部），避免大量 denied/error
+        # 把更关键的 uncertain 挤出 pinned；渲染时 tool_states 也排在最高优先级，
+        # 预算截断从尾部裁掉低优字段，先丢 error、再丢 denied，最后才轮到 uncertain。
+        total_states = len(facts["tool_states"])
+        facts["tool_states"] = self.select_tool_states(facts["tool_states"])
+        facts["tool_states_omitted"] = max(0, total_states - len(facts["tool_states"]))
         events = safe(lambda: list(self.repo.execution_events.list(session_id=session_id, limit=30))) or []
         for event in events:
             kind = str(getattr(event, "kind", "") or "")
@@ -328,6 +360,21 @@ class PinExtractor:
     @staticmethod
     def render(facts: dict[str, Any], *, max_tokens: int = 1000) -> str:
         lines: list[str] = ["<pinned-facts source=\"runtime-tables\">"]
+        # tool_states 是最高优先级防重放信息：排在说明与所有低优字段之前，
+        # 预算不足时先裁尾部（error/denied/低优字段），确保 uncertain 保留。
+        if facts.get("tool_states"):
+            omitted = int(facts.get("tool_states_omitted") or 0)
+            suffix = f"；另有 {omitted} 条低优先级状态已省略" if omitted > 0 else ""
+            lines.append(
+                "## 未决/拒绝/失败工具状态"
+                f"（不得自动重放 uncertain，不得绕过 denied；按 uncertain > denied > error 保留最近 "
+                f"{MAX_PINNED_TOOL_STATES} 条{suffix}）"
+            )
+            for t in facts["tool_states"]:
+                lines.append(
+                    f"- {t.get('tool')} status={t.get('status')} call={t.get('call_id')} "
+                    f"turn={t.get('turn_id')} target={t.get('target')} error={t.get('error')}"
+                )
         lines.append("以下事实由 Runtime 从既有持久化表抽取，每轮重新注入；压缩后也必须保留。")
         if facts.get("open_signals"):
             lines.append("## 未决信号 / 待用户回答")
@@ -337,13 +384,6 @@ class PinExtractor:
             lines.append("## 本轮完成判据自报")
             for r in facts["done_criteria"]:
                 lines.append(f"- {r.get('session_id')}: satisfied={r.get('satisfied')} evidence={r.get('evidence')}")
-        if facts.get("tool_states"):
-            lines.append("## 未决/拒绝/失败工具状态（不得自动重放 uncertain，不得绕过 denied）")
-            for t in facts["tool_states"]:
-                lines.append(
-                    f"- {t.get('tool')} status={t.get('status')} call={t.get('call_id')} "
-                    f"turn={t.get('turn_id')} target={t.get('target')} error={t.get('error')}"
-                )
         group = facts.get("group")
         if group:
             lines.append("## 群组目标与验收")
@@ -449,6 +489,8 @@ class ContextManager:
         self._bg_tasks: dict[str, asyncio.Task] = {}
         self._ctx_meta: dict[int, dict[str, Any]] = {}
         self._external_cooldown_until: float = 0.0
+        # force 阻断后的 per-session 冷却：冷却期内不重试自动压缩、不重复阻断/弹 toast。
+        self._force_cooldown_until: dict[str, float] = {}
         self._last_audit: dict[str, Any] | None = self._load_last_audit()
 
     # ---- settings ---------------------------------------------------------
@@ -474,6 +516,8 @@ class ContextManager:
         except (TypeError, ValueError) as exc:
             raise ValueError(str(exc)) from exc
         self.repo.settings.set_json(CONTEXT_MANAGER_SETTINGS_KEY, validated.to_dict())
+        # 用户手动改设置 = 明确恢复动作：重置所有 force 阻断冷却，下一轮立即按新配置再试。
+        self._force_cooldown_until.clear()
         return validated.public_dict()
 
     # ---- pinned facts -----------------------------------------------------
@@ -866,6 +910,23 @@ class ContextManager:
         conversation.new_message_index = 0
         return len(appended)
 
+    def _force_cooldown_remaining(self, session_id: str) -> float:
+        until = float(self._force_cooldown_until.get(session_id, 0.0) or 0.0)
+        return max(0.0, until - time.time())
+
+    def _mark_force_blocked(self, session_id: str, settings: ContextManagerSettings) -> float:
+        seconds = max(0, int(settings.block_cooldown_seconds))
+        if seconds > 0:
+            self._force_cooldown_until[session_id] = time.time() + seconds
+        return float(seconds)
+
+    def auto_compaction_suppressed(self, session_id: str) -> bool:
+        """暂停开关或阻断冷却生效时，本轮不再挂载/执行自动压缩。"""
+        settings = self.get_settings()
+        if not settings.enabled or settings.auto_compaction_paused:
+            return True
+        return self._force_cooldown_remaining(session_id) > 0
+
     # ---- safe switch points ----------------------------------------------
     async def before_turn(
         self, *, session_id: str, turn_id: str | None, conversation: Any, model_config: Any,
@@ -886,14 +947,30 @@ class ContextManager:
             session_id=session_id, messages=messages, context_limit=window,
             phase="turn_boundary_before", threshold=threshold, tokens=tokens, fraction=fraction,
         )
+        paused = bool(settings.auto_compaction_paused)
+        if paused:
+            return {
+                "action": "paused", "reason": "auto_compaction_paused",
+                "tokens": tokens, "pressure": audit,
+            }
+        cooldown_s = self._force_cooldown_remaining(session_id)
         prepared = self._prepared.pop(session_id, None)
         task = self._bg_tasks.pop(session_id, None)
+        if task is not None and not task.done():
+            self._bg_tasks[session_id] = task  # 仍未被消费，留待下一次边界检查
         if prepared is not None and self._matches_prepared(prepared, messages):
             appended = self._apply_prepared(conversation, prepared, messages)
             self._inc("compaction.background_applied_total")
             return {
                 "action": "applied_background", "trigger": prepared.get("trigger"),
                 "tokens": tokens, "appended_messages": appended, "pressure": audit,
+            }
+        if cooldown_s > 0:
+            # 阻断后的止损冷却：不再重试注定失败的压缩，也不重复阻断/弹 toast。
+            self._inc("compaction.force_cooldown_skipped_total")
+            return {
+                "action": "cooldown_skipped", "reason": "force_blocked_cooldown",
+                "retry_after_s": round(cooldown_s, 1), "tokens": tokens, "pressure": audit,
             }
         if task is not None and not task.done() and threshold == "force":
             try:
@@ -908,8 +985,6 @@ class ContextManager:
                     "action": "applied_background", "trigger": prepared.get("trigger"),
                     "tokens": tokens, "appended_messages": appended, "pressure": audit,
                 }
-        if task is not None and not task.done():
-            self._bg_tasks[session_id] = task  # 仍未被消费，留待下一次边界检查
         if threshold == "force":
             from agent_workbench.providers.factory import build_model
             strategy = self.build_strategy(active_message="", switch_point="turn_boundary")
@@ -922,15 +997,18 @@ class ContextManager:
                     strategy, messages, model=model, deps=deps, conversation_id=session_id,
                 )
             except Exception as exc:  # noqa: BLE001
+                retry_after_s = self._mark_force_blocked(session_id, settings)
                 self._inc("compaction.force_blocked_total")
                 if self.event_bus is not None:
                     self.event_bus.emit(
                         "context_manager", session_id, status="context_limit_blocked",
                         warnings=["force_failed"], error=self.desensitize(str(exc))[:200],
+                        retry_after_s=retry_after_s,
+                        block_cooldown_seconds=settings.block_cooldown_seconds,
                     )
                 return {
                     "action": "blocked", "reason": "force_compaction_failed",
-                    "tokens": tokens, "pressure": audit,
+                    "tokens": tokens, "retry_after_s": retry_after_s, "pressure": audit,
                 }
             finally:
                 deps.active_user_message = previous_active
@@ -939,6 +1017,7 @@ class ContextManager:
             if len(compacted) != len(messages) and tokens_after < force_limit:
                 conversation.messages[:] = compacted
                 conversation.new_message_index = 0
+                self._force_cooldown_until.pop(session_id, None)
                 self._inc("compaction.turn_boundary_forced_total")
                 self._observe("compaction.force_switch_ms", (time.perf_counter() - started) * 1000)
                 return {
@@ -949,16 +1028,20 @@ class ContextManager:
                 "force_compaction_ineffective"
                 if len(compacted) == len(messages) else "force_still_above_threshold"
             )
+            retry_after_s = self._mark_force_blocked(session_id, settings)
             self._inc("compaction.force_blocked_total")
             if self.event_bus is not None:
                 self.event_bus.emit(
                     "context_manager", session_id, status="context_limit_blocked",
                     warnings=[reason], tokens=tokens, tokens_after=tokens_after,
                     force_fraction=settings.force_fraction,
+                    retry_after_s=retry_after_s,
+                    block_cooldown_seconds=settings.block_cooldown_seconds,
                 )
             return {
                 "action": "blocked", "reason": reason, "tokens": tokens,
-                "tokens_after": tokens_after, "pressure": audit,
+                "tokens_after": tokens_after, "retry_after_s": retry_after_s,
+                "pressure": audit,
             }
         return {"action": "observed", "threshold": threshold, "tokens": tokens, "pressure": audit}
 
@@ -980,6 +1063,18 @@ class ContextManager:
             session_id=session_id, messages=messages, context_limit=window,
             phase="turn_end", threshold=threshold, tokens=tokens, fraction=fraction,
         )
+        if settings.auto_compaction_paused:
+            return {
+                "action": "paused", "reason": "auto_compaction_paused",
+                "tokens": tokens, "pressure": audit,
+            }
+        cooldown_s = self._force_cooldown_remaining(session_id)
+        if cooldown_s > 0:
+            self._inc("compaction.force_cooldown_skipped_total")
+            return {
+                "action": "cooldown_skipped", "reason": "force_blocked_cooldown",
+                "retry_after_s": round(cooldown_s, 1), "tokens": tokens, "pressure": audit,
+            }
         if threshold == "below" or fraction < settings.pre_fraction:
             return {"action": "below_threshold", "tokens": tokens, "pressure": audit}
         running = self._bg_tasks.get(session_id)
@@ -1042,6 +1137,13 @@ class ContextManager:
             },
             "keep_messages": settings.keep_messages,
             "pinned_max_tokens": settings.pinned_max_tokens,
+            "auto_compaction_paused": settings.auto_compaction_paused,
+            "block_cooldown_seconds": settings.block_cooldown_seconds,
+            "force_cooldown_remaining_s": {
+                sid: round(self._force_cooldown_remaining(sid), 1)
+                for sid in sorted(self._force_cooldown_until)
+                if self._force_cooldown_remaining(sid) > 0
+            },
             "last_audit": self._last_audit,
             "prepared_sessions": sorted(self._prepared),
             "running_precompactions": sorted(

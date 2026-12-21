@@ -40,6 +40,8 @@ export function ContextManagerTab() {
   const [apiKeyEnv, setApiKeyEnv] = useState('AGENT_WORKBENCH_COMPACTION_API_KEY')
   const [timeoutS, setTimeoutS] = useState('30')
   const [cooldown, setCooldown] = useState('300')
+  const [blockCooldown, setBlockCooldown] = useState('60')
+  const [autoPaused, setAutoPaused] = useState(false)
   const [maxChars, setMaxChars] = useState('48000')
   const [selectedModelId, setSelectedModelId] = useState('')
   const [externalAck, setExternalAck] = useState(false)
@@ -67,6 +69,8 @@ export function ContextManagerTab() {
     setApiKeyEnv(s.external_api_key_env ?? 'AGENT_WORKBENCH_COMPACTION_API_KEY')
     setTimeoutS(String(s.external_timeout_s ?? 30))
     setCooldown(String(s.cooldown_seconds ?? 300))
+    setBlockCooldown(String(s.block_cooldown_seconds ?? 60))
+    setAutoPaused(Boolean(s.auto_compaction_paused))
     setMaxChars(String(s.max_transcript_chars ?? 48000))
     setExternalAck(Boolean(s.external_ack_full_history))
     setIncludeToolResults(Boolean(s.external_include_tool_results))
@@ -114,6 +118,8 @@ export function ContextManagerTab() {
         external_api_key_env: apiKeyEnv.trim(),
         external_timeout_s: numericField(timeoutS, 'external_timeout_s'),
         cooldown_seconds: numericField(cooldown, 'cooldown_seconds', true),
+        block_cooldown_seconds: numericField(blockCooldown, 'block_cooldown_seconds', true),
+        auto_compaction_paused: autoPaused,
         max_transcript_chars: numericField(maxChars, 'max_transcript_chars', true),
         external_ack_full_history: externalAck,
         external_include_tool_results: includeToolResults,
@@ -166,6 +172,15 @@ export function ContextManagerTab() {
             />
             {t('settings.context.enabledLabel')}
           </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={autoPaused}
+              onChange={(event) => setAutoPaused(event.target.checked)}
+              data-testid="context-auto-paused"
+            />
+            {t('settings.context.pauseAuto')}
+          </label>
           <div className="flex items-center gap-2">
             <span className="text-fg-subtle">{t('settings.context.executor')}</span>
             <Select value={executor} onValueChange={(value) => setExecutor(value as 'builtin' | 'external')}>
@@ -179,6 +194,7 @@ export function ContextManagerTab() {
             </Select>
           </div>
         </div>
+        <p className="text-[11px] text-fg-subtle">{t('settings.context.autoPauseHint')}</p>
         <p className="text-[11px] text-fg-subtle">{t('settings.context.safeNote')}</p>
       </section>
 
@@ -203,6 +219,9 @@ export function ContextManagerTab() {
         </Field>
         <Field label={t('settings.context.cooldown')} hint="external 失败冷却秒数">
           <Input value={cooldown} onChange={(e) => setCooldown(e.target.value)} inputMode="numeric" />
+        </Field>
+        <Field label={t('settings.context.blockCooldown')} hint={t('settings.context.blockCooldownHint')}>
+          <Input value={blockCooldown} onChange={(e) => setBlockCooldown(e.target.value)} inputMode="numeric" />
         </Field>
         <Field label={t('settings.context.maxChars')} hint="原文重建字符上限">
           <Input value={maxChars} onChange={(e) => setMaxChars(e.target.value)} inputMode="numeric" />

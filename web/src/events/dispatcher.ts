@@ -321,10 +321,14 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
           invalidate(qk.contextManagerSettings, 150)
           if (sessionId) invalidate(qk.session(sessionId), 100)
           const reason = Array.isArray(data.warnings) ? data.warnings.join(', ') : asString(data.error)
+          const cooldown = Number(data.block_cooldown_seconds ?? data.retry_after_s ?? 0)
+          const cooldownText = cooldown > 0
+            ? `已进入 ${cooldown} 秒冷却期，期间不再自动重试压缩，也不会每条消息重复阻断。`
+            : ''
           store().pushToast({
             kind: 'error',
             title: '上下文保护已阻断本轮',
-            detail: `本轮未调用模型以防上下文溢出。下一轮会自动重试强制压缩；若反复阻断，请在 设置 → 上下文管理 降低保留消息数（keep_messages）、调整阈值或暂时关闭 ContextManager 后重试。${reason ? `（${reason}）` : ''}`,
+            detail: `本轮未调用模型以防上下文溢出。${cooldownText}可在 设置 → 上下文管理 开启「暂停自动压缩」止损；保存任意设置会立即重置冷却，或降低保留消息数（keep_messages）/调整阈值。${reason ? `（${reason}）` : ''}`,
           })
         }
         return
