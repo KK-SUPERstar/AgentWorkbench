@@ -17,6 +17,8 @@ This module is a service (not an agent): no own turn loop, budget or tools.
 from __future__ import annotations
 
 import inspect
+import os
+import re
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -674,12 +676,19 @@ class TaskPlanningService:
                 normalized = str(item).strip().replace("\\", "/").strip("/")
                 if normalized and normalized not in scope_paths:
                     scope_paths.append(normalized[:500])
+            producer_sid = str(raw.get("producer_session_id") or "").strip() or None
+            reviewer_sid = str(raw.get("reviewer_session_id") or "").strip() or None
+            if producer_sid and reviewer_sid and producer_sid == reviewer_sid:
+                raise PlanningError(
+                    f"阶段 {stage_id} 的 producer 与 reviewer/verifier 不能是同一会话（{producer_sid}），"
+                    "请分配独立审阅会话"
+                )
             clean.append({
                 "stage_id": stage_id,
                 "title": str(raw.get("title") or stage_id)[:300],
                 "plan_item_id": raw.get("plan_item_id"),
-                "producer_session_id": raw.get("producer_session_id"),
-                "reviewer_session_id": raw.get("reviewer_session_id"),
+                "producer_session_id": producer_sid,
+                "reviewer_session_id": reviewer_sid,
                 "exit_criteria": [str(c)[:500] for c in criteria],
                 "scope_paths": scope_paths[:50],
                 "scope_limit": str(raw.get("scope_limit") or raw.get("handoff_rule") or "")[:500],
@@ -734,9 +743,13 @@ class TaskPlanningService:
         owner = getattr(task, "owner_session_id", None)
         ordered = ([owner] if owner else []) + [s for s in sessions if s != owner]
         producer = producer_session_id or (ordered[0] if ordered else None)
-        reviewer = reviewer_session_id or (ordered[1] if len(ordered) > 1 else producer)
+        reviewer = reviewer_session_id or (ordered[1] if len(ordered) > 1 else None)
         if not producer:
             raise PlanningError("任务没有可分配的 producer 会话，请传入 producer_session_id")
+        if not reviewer:
+            raise PlanningError("需要独立的 reviewer/verifier 会话，请传入 reviewer_session_id 或为任务添加第二个会话")
+        if reviewer == producer:
+            raise PlanningError("producer 与 reviewer/verifier 不能是同一会话，请分配独立审阅会话")
         stages: list[dict[str, Any]] = []
         previous: str | None = None
         for idx, item in enumerate(items, start=1):
@@ -1681,34 +1694,51 @@ class TaskPlanningService:
         await self._finish_side_effects(result)
         return result
 
-    def _git_changed_paths(self, commit_sha: str, workspace_root: Path | None) -> list[str]:
+    def _git_changed_paths(
+        self, commit_sha: str, workspace_root: Path | None,
+    ) -> tuple[list[str], str]:
+        """Authoritative changed paths from the producer commit diff (never self-reported).
+
+        Returns ``(paths, error)``. An empty path list with empty error means the diff
+        succeeded and the commit has no file changes. Any git/workspace/format failure
+        returns a non-empty error so causal review fails closed instead of trusting the
+        producer's ``changed_paths`` payload.
+        """
         sha = str(commit_sha or "").strip()
-        if not sha or workspace_root is None:
-            return []
+        if not sha:
+            return [], "artifact 缺少 commit_sha"
+        if not re.fullmatch(r"[0-9a-fA-F]{4,64}", sha):
+            return [], f"commit_sha 格式非法：{sha[:80]}"
+        if workspace_root is None:
+            return [], "producer 会话没有 workspace_path"
         root = Path(workspace_root).expanduser()
         if not root.exists():
-            return []
+            return [], f"producer workspace 不存在：{root}"
         commands = [
-            ["git", "-C", str(root), "diff", "--name-only", f"{sha}^", sha],
-            ["git", "-C", str(root), "show", "--name-only", "--pretty=format:", sha],
+            ["git", "-C", str(root), "diff", "--name-only", f"{sha}^", sha, "--"],
+            ["git", "-C", str(root), "show", "--name-only", "--pretty=format:", sha, "--"],
         ]
+        last_error = ""
         for cmd in commands:
             try:
                 proc = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=10, check=False,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
                 )
-            except Exception:  # noqa: BLE001 - non-git/invalid sha is best-effort
+            except Exception as exc:  # noqa: BLE001 - git failure must fail closed
+                last_error = str(exc)
                 continue
             if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                last_error = (detail[-300:] if detail else f"git exit={proc.returncode}")
                 continue
             paths = []
             for line in (proc.stdout or "").splitlines():
-                value = line.strip()
+                value = line.strip().replace("\\", "/")
                 if value and value not in paths:
                     paths.append(value)
-            if paths:
-                return paths
-        return []
+            return paths, ""
+        return [], last_error or "无法从 commit diff 提取改动路径"
 
     def build_causal_slice(self, task_id: str, stage_id: str, revision: int) -> dict[str, Any]:
         """Build a scoped, event-sourced slice for causal review (no full stream)."""
@@ -1760,7 +1790,7 @@ class TaskPlanningService:
         for row in self.repo.planning.list_artifacts(stage_id):
             if int(row.get("revision") or 0) == rev:
                 artifact_row = row
-        changed_paths = [
+        declared_changed_paths = [
             str(p).strip().replace("\\", "/")
             for p in (artifact_payload.get("changed_paths") or [])
             if str(p).strip()
@@ -1768,7 +1798,10 @@ class TaskPlanningService:
         commit_sha = str(
             artifact_payload.get("commit_sha") or (artifact_row or {}).get("commit_sha") or ""
         ).strip() or None
-        if not changed_paths and commit_sha:
+        changed_paths: list[str] = []
+        changed_paths_source = "none"
+        changed_paths_error = ""
+        if commit_sha:
             actor = proj.get("producer_session_id") or (artifact_ev or {}).get("actor_session_id")
             workspace_root = None
             if actor:
@@ -1777,7 +1810,12 @@ class TaskPlanningService:
                     workspace_root = getattr(actor_session, "workspace_path", None)
                 except Exception:  # noqa: BLE001
                     workspace_root = None
-            changed_paths = self._git_changed_paths(commit_sha, Path(workspace_root) if workspace_root else None)
+            changed_paths, changed_paths_error = self._git_changed_paths(
+                commit_sha, Path(workspace_root) if workspace_root else None,
+            )
+            changed_paths_source = "git_diff" if not changed_paths_error else "git_error"
+        elif declared_changed_paths:
+            changed_paths_source = "producer_declared_untrusted"
 
         allowed_refs: list[str] = []
         trigger_ev: dict[str, Any] | None = None
@@ -1878,7 +1916,7 @@ class TaskPlanningService:
             payload = ev.get("payload") or {}
             kind = ev.get("kind")
             if kind == "artifact.submitted":
-                summary = f"rev={payload.get('revision')} ref={payload.get('ref')} intent_ref={payload.get('intent_ref')} changed_paths={payload.get('changed_paths') or []}"
+                summary = f"rev={payload.get('revision')} ref={payload.get('ref')} intent_ref={payload.get('intent_ref')} declared_changed_paths={payload.get('changed_paths') or []}"
             elif kind == "review.decided":
                 summary = f"decision={payload.get('decision')} reason={str(payload.get('feedback') or '')[:180]}"
             elif kind == "review.requested":
@@ -1905,6 +1943,9 @@ class TaskPlanningService:
             "commit_sha": commit_sha,
             "intent_ref": str(artifact_payload.get("intent_ref") or ""),
             "changed_paths": changed_paths,
+            "changed_paths_source": changed_paths_source,
+            "changed_paths_error": changed_paths_error,
+            "declared_changed_paths": declared_changed_paths,
             "actor_session_id": (artifact_ev or {}).get("actor_session_id"),
         }
         trigger_view = {
@@ -1977,6 +2018,9 @@ class TaskPlanningService:
         proj = self.repo.planning.get_projection(stage_id)
         if proj is None or proj["task_id"] != task_id:
             raise PlanningError(f"阶段不存在：{stage_id}")
+        producer = proj.get("producer_session_id")
+        if producer and actor_session_id and actor_session_id == producer:
+            raise StageStateError("producer 不能作为本阶段 verifier/审阅者提交验证报告")
         reviewer = proj.get("reviewer_session_id")
         if reviewer and actor_session_id and actor_session_id != reviewer:
             raise StageStateError(f"仅指定 verifier（{reviewer}）可提交验证报告")

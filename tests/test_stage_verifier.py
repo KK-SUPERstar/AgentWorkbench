@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -117,6 +118,23 @@ def _suggestion() -> dict[str, str]:
         "expected_change": "修复 calc 并补边界用例",
         "scope_limit": "仅 src/calc.py 与 tests/test_calc.py",
     }
+
+
+def _git(ws: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(ws), *args], capture_output=True, text=True, check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _git_commit(ws: Path, files: dict[str, str], message: str) -> str:
+    for rel, content in files.items():
+        path = ws / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _git(ws, "add", "-A")
+    _git(ws, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", message)
+    return _git(ws, "rev-parse", "HEAD")
 
 
 class _FakeWorkspace:
@@ -361,20 +379,30 @@ async def test_causal_scope_violation_forces_rework_and_records_override(tmp_pat
     from agent_workbench.runtime.verification import render_causal_context
 
     repo, svc, deliveries, _, ws = _setup(tmp_path, with_workspace=True)
+    _git(ws, "init")
+    _git_commit(ws, {}, "base")
+    commit = _git_commit(
+        ws,
+        {"src/calc.py": "def calc():\n    return 1\n", "src/out_of_scope.py": "HACK = True\n"},
+        "calc + out of scope",
+    )
     svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
                             {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
     stages = _stages()
     stages[0]["scope_paths"] = ["src/calc.py", "tests/test_calc.py"]
     stages[0]["scope_limit"] = "仅允许改 calc 与对应测试"
     await svc.plan_stages("t1", stages)
+    # Producer 自报只列 scope 内路径（隐瞒 out_of_scope）：系统必须用 commit diff 权威判定。
     await svc.submit_artifact_async(
-        "t1", "st1", ref="artifact://calc/v1", summary="cache hack", actor_session_id="s1",
-        request_review=True, intent_ref=_trigger_ref(svc, "st1"),
-        changed_paths=["src/calc.py", "src/out_of_scope.py"],
+        "t1", "st1", ref="artifact://calc/v1", commit_sha=commit, summary="cache hack",
+        actor_session_id="s1", request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+        changed_paths=["src/calc.py"],
     )
     causal_slice = svc.build_causal_slice("t1", "st1", 1)
     assert causal_slice["scope_paths"] == ["src/calc.py", "tests/test_calc.py"]
-    assert causal_slice["artifact"]["changed_paths"] == ["src/calc.py", "src/out_of_scope.py"]
+    assert set(causal_slice["artifact"]["changed_paths"]) == {"src/calc.py", "src/out_of_scope.py"}
+    assert causal_slice["artifact"]["declared_changed_paths"] == ["src/calc.py"]
+    assert causal_slice["artifact"]["changed_paths_source"] == "git_diff"
     prompt = render_causal_context(causal_slice)
     assert "<causal-context" in prompt and "responds_to_ask" in prompt
     assert causal_slice["trigger"]["event_id"] in prompt
@@ -411,6 +439,9 @@ async def test_causal_scope_violation_forces_rework_and_records_override(tmp_pat
     stored = svc.get_stage_sync("t1")["stages"][0]["verification_reports"][-1]
     assert stored["causal_passed"] is False
     assert stored["causal_consistency"]["failed_checks"] == ["within_scope"]
+    assert stored["causal_consistency"]["override_attempts"]
+    decided_ev = [e for e in svc.list_stage_events("t1") if e["kind"] == "review.decided"][-1]
+    assert decided_ev["payload"]["causal_consistency"]["override_attempts"]
 
 
 @pytest.mark.asyncio
@@ -484,6 +515,85 @@ def test_causal_no_decision_conflict_and_scope_helpers():
     slice_data["last_unlock"] = {"seq": 3}
     causal2 = evaluate_causal_consistency(slice_data, _causal())
     assert any("没有新的解锁" in c["detail"] for c in causal2["checks"] if c["name"] == "no_decision_conflict")
+
+
+@pytest.mark.asyncio
+async def test_causal_pass_uses_commit_diff_not_producer_declaration(tmp_path: Path):
+    """Producer 声明不可信：scope 检查只认 commit diff；声明越界但实际 scope 内应 pass。"""
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    _git(ws, "init")
+    _git_commit(ws, {}, "base")
+    commit = _git_commit(ws, {"src/calc.py": "def calc():\n    return 2\n"}, "only scoped change")
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    stages = _stages()
+    stages[0]["scope_paths"] = ["src/calc.py"]
+    await svc.plan_stages("t1", stages)
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://calc/v2", commit_sha=commit, summary="scoped change",
+        actor_session_id="s1", request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+        changed_paths=["src/out_of_scope.py"],
+    )
+    causal_slice = svc.build_causal_slice("t1", "st1", 1)
+    assert causal_slice["artifact"]["changed_paths"] == ["src/calc.py"]
+    assert causal_slice["artifact"]["declared_changed_paths"] == ["src/out_of_scope.py"]
+    deps = _deps(tmp_path, svc, ws, checks=[{
+        "name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "3 passed", "evidence": "",
+    }])
+    out = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "pass", summary="scope ok",
+        causal_consistency=_causal(True),
+    ))
+    assert out["status"] == "success" and out["decision"] == "pass"
+    causal = out["report"]["causal_consistency"]
+    assert causal["passed"] is True and causal["changed_paths"] == ["src/calc.py"]
+    assert causal["changed_paths_source"] == "git_diff"
+
+
+@pytest.mark.asyncio
+async def test_scope_declared_without_authoritative_diff_fails_closed(tmp_path: Path):
+    """声明 scope 但没有 commit diff（仅 producer 自报）时 within_scope 必须 fail。"""
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    stages = _stages()
+    stages[0]["scope_paths"] = ["src/calc.py"]
+    await svc.plan_stages("t1", stages)
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://calc/no-commit", summary="self reported",
+        actor_session_id="s1", request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+        changed_paths=["src/calc.py"],
+    )
+    causal_slice = svc.build_causal_slice("t1", "st1", 1)
+    assert causal_slice["artifact"]["changed_paths"] == []
+    assert causal_slice["artifact"]["declared_changed_paths"] == ["src/calc.py"]
+    assert causal_slice["artifact"]["changed_paths_source"] != "git_diff"
+    causal = evaluate_causal_consistency(causal_slice, _causal(True))
+    within = {c["name"]: c for c in causal["checks"]}["within_scope"]
+    assert within["ok"] is False and "commit diff" in within["detail"]
+
+
+@pytest.mark.asyncio
+async def test_producer_cannot_be_verifier_and_config_rejected(tmp_path: Path):
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    bad = _stages()
+    bad[0]["reviewer_session_id"] = "s1"
+    with pytest.raises(PlanningError, match="不能是同一会话"):
+        await svc.plan_stages("t1", bad)
+
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", summary="done", actor_session_id="s1",
+        request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+    )
+    with pytest.raises(PlanningError, match="producer 不能作为本阶段 verifier"):
+        await svc.report_verification_async(
+            "t1", "st1", 1, requested_decision="pass", summary="self verify",
+            checks=[{"name": "test", "cmd": "python -m pytest -q", "exit_code": 0}],
+            causal_consistency=_causal(True), actor_session_id="s1",
+        )
 
 
 @pytest.mark.asyncio

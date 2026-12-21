@@ -235,17 +235,42 @@ def evaluate_causal_consistency(
         }
 
     # ---- Rule 1: within_scope ----
+    changed_paths_source = str(artifact.get("changed_paths_source") or "")
+    declared_changed_paths = list(artifact.get("declared_changed_paths") or [])
+    changed_paths_error = str(artifact.get("changed_paths_error") or "")
     scope_declared = bool(scope_paths)
     if not scope_declared:
         within_ok = True
         within_detail = "阶段未声明 scope_paths（scope_checked=false，不做路径限制）"
-        within_evidence: dict[str, Any] = {"scope_checked": False, "changed_paths": changed_paths}
+        within_evidence: dict[str, Any] = {
+            "scope_checked": False, "changed_paths": changed_paths,
+            "changed_paths_source": changed_paths_source,
+        }
+    elif changed_paths_source != "git_diff":
+        within_ok = False
+        reason = changed_paths_error or (
+            "artifact 缺少 commit_sha，系统无法从 commit diff 取得权威改动路径"
+        )
+        within_detail = (
+            "阶段声明了 scope_paths，但未能取得系统 commit diff 证据："
+            f"{reason}；producer 自报 changed_paths 仅作参考、不作权威"
+        )
+        within_evidence = {
+            "scope_checked": True, "scope_paths": scope_paths, "changed_paths": [],
+            "changed_paths_source": changed_paths_source or "none",
+            "changed_paths_error": reason,
+            "declared_changed_paths": declared_changed_paths,
+        }
     elif not changed_paths:
         within_ok = False
         within_detail = (
-            "阶段声明了 scope_paths，但未能取得改动路径证据（请提交 changed_paths 或带 commit_sha 的 diff）"
+            "阶段声明了 scope_paths，但系统 commit diff 为空，无法证明改动位于 scope 内"
         )
-        within_evidence = {"scope_checked": True, "scope_paths": scope_paths, "changed_paths": []}
+        within_evidence = {
+            "scope_checked": True, "scope_paths": scope_paths, "changed_paths": [],
+            "changed_paths_source": "git_diff",
+            "declared_changed_paths": declared_changed_paths,
+        }
     else:
         out_of_scope = [p for p in changed_paths if not path_in_scope(p, scope_paths)]
         within_ok = not out_of_scope
@@ -256,6 +281,8 @@ def evaluate_causal_consistency(
         within_evidence = {
             "scope_checked": True, "scope_paths": scope_paths,
             "changed_paths": changed_paths, "out_of_scope": out_of_scope,
+            "changed_paths_source": "git_diff",
+            "declared_changed_paths": declared_changed_paths,
         }
     within_check = {
         "name": "within_scope", "ok": within_ok, "source": "rule",
@@ -371,6 +398,8 @@ def evaluate_causal_consistency(
         "scope_checked": scope_declared,
         "override_attempts": overrides,
         "changed_paths": changed_paths,
+        "changed_paths_source": changed_paths_source,
+        "declared_changed_paths": declared_changed_paths,
         "scope_paths": scope_paths,
         "artifact_intent_ref": actual_intent,
         "allowed_intent_refs": allowed_refs,
@@ -417,6 +446,7 @@ def build_causal_suggestions(causal: dict[str, Any]) -> list[dict[str, str]]:
             "reason": detail or f"causal check failed: {name}",
             "expected_change": expected,
             "scope_limit": limit,
+            "source": "rule",
         })
     if causal.get("override_attempts"):
         names = ", ".join(str(o.get("check")) for o in causal["override_attempts"])
@@ -425,6 +455,7 @@ def build_causal_suggestions(causal: dict[str, Any]) -> list[dict[str, str]]:
             "reason": f"LLM 试图覆盖规则检查: {names}；规则结果由系统权威判定",
             "expected_change": "只提交 responds_to_ask 判断，不要试图声明/覆盖 within_scope/intent_ref_correct/no_decision_conflict",
             "scope_limit": "causal_consistency schema",
+            "source": "rule",
         })
     return out
 

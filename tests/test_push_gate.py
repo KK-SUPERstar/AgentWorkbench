@@ -107,13 +107,20 @@ def _stages():
 
 
 async def _pass_stage(svc: TaskPlanningService, stage_id: str, commit: str, revision: int = 1):
+    trigger = None
+    for ev in svc.list_stage_events("t1"):
+        if ev["kind"] in ("stage.unlocked", "rework.requested") and (ev.get("payload") or {}).get("stage_id") == stage_id:
+            trigger = ev
+    assert trigger is not None
+    intent_ref = str((trigger.get("payload") or {}).get("intent_ref") or trigger["event_id"])
     await svc.submit_artifact_async(
         "t1", stage_id, ref=f"commit:{commit}", commit_sha=commit, summary="done",
-        actor_session_id="s1", request_review=True,
+        actor_session_id="s1", request_review=True, intent_ref=intent_ref,
     )
     return await svc.report_verification_async(
         "t1", stage_id, revision, requested_decision="pass", summary="green",
         checks=[{"name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "1 passed", "evidence": "run"}],
+        causal_consistency={"responds_to_ask": {"ok": True, "detail": "responds to ask"}},
         actor_session_id="s2",
     )
 
