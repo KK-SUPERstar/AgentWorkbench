@@ -313,3 +313,57 @@
 | F-06 SignalHub Inspector 协作信号小节 | ⏳ 待做 |
 | F-13 `retry_limit` 可配置 | ⏳ 依赖 D-2 后续 |
 | 预警升级开关默认值 | 默认关闭（兼容 legacy）；存量清零后设置 `AGENT_WORKBENCH_INTENT_REQUIRE_STRUCTURED=1` 开启硬约束 |
+
+## 9. v0.1.0 后续工作包（2026-12-21 第二轮）
+
+### 9.1 提交与干净快照验收
+
+| 项 | 事实 |
+|---|---|
+| 验收基线 | `b7b497d86c9f4b2462f2801a1604e3d5f68beff1`（见 `docs/audit/V0.1.0-BASELINE.md`） |
+| 本轮提交 | `8656d5958efe6de4c0025378c64a875482fbe3b2` — `feat(runtime): v0.1.0 后续包 — D-1/D-3/P1 元工具/F-04/F-06/F-13/R-02 与审计证据`（32 files, +2020/-18） |
+| 干净快照 | `git archive` 导出到 `%TEMP%\aw-v0.1.0-8656d59`（1660 文件），`PYTHONPATH` 指向快照 `src`（已确认导入路径为快照内 `agent_workbench`） |
+| 快照后端全量 | `pytest -q`（独立 `AGENT_WORKBENCH_DATA_DIR`）→ **749 passed, 3 skipped, 1 warning in 827.50s**，0 failed / 0 errors；日志 `%TEMP%\aw-snap-8656d59-pytest.log` |
+| 快照门禁 | `check_boundaries.py --strict-size` PASS（SQL sites 11 / fingerprints 9；event kinds 56 / unregistered 0；cycles 0；manager 459 行）；`check_feature_parity.py` PASS（routes 186 / missing 0 / exemptions 14） |
+| 前端 | `npm run typecheck` 0 error；`vitest` **14 files / 87 tests passed**；变更文件 `eslint` 0 error/0 warning；`npm run build` 成功 → `assets/index-d9DFpwWU.js`（1,529,058 bytes）、`assets/index-Bn6xujKF.css`（77,230 bytes） |
+| 审计文档 | `docs/audit/V0.1.0-BASELINE.md`、`docs/audit/V0.1.0-FOLLOWUPS-2026-12-21.md` |
+
+### 9.2 第 2–6 项完成情况
+
+| 项 | 状态 | 落点与证据 |
+|---|---|---|
+| 2. 迁移 29 语义与验证证据 | ✅ | `test_migration_29_upgrades_legacy_rows_and_isolates_scope`：旧行默认 `scope='group'` 可读、`idx_gis_target` 存在且 `idx_gis_group` 删除、group/collab 查询隔离 |
+| 2. R-02 分位/持久化 | ✅ | `RuntimeMetrics.timing_summary` 线性插值 p50/p95/p99（含 semaphore wait_ms）；`ObservabilityMixin` 从 `settings.runtime.metrics_last` 恢复、watchdog tick 与 `shutdown()` 持久化，快照不递归含 `last_persisted`；测试 `test_metrics_quantiles_linear_interpolation`、`test_metrics_snapshot_persists_and_survives_restart` |
+| 2. watchdog 搬移复核 | ✅ | `RuntimeManager` 继承 `ObservabilityMixin`，`scan_pending/_watchdog_loop/metrics_snapshot` 不在 `RuntimeManager.__dict__`；manager.py 459 行 |
+| 3. R-04 拍板记录 | ✅ | 保存即校验：`ModelService.validate_model_config`（非占位模型要求非空 `model_id`、http(s) 且 netloc 非空的 `base_url`；路由占位模型豁免）；`save_model` 调用、REST `ValueError`→400；测试 `test_model_config_validation_contract_r04` |
+| 3. `INTENT_REQUIRE_STRUCTURED` 默认口径与清理计划 | ✅ | 默认关闭（兼容 legacy 仅告警）；`scripts/scan_legacy_intents.py` 只读扫描 + `--fail-on-legacy`；真实库扫描 `groups=2 / legacy_members=0`；运营清理四步写入审计文档（连续清零→开 env 观察→再单独改默认） |
+| 4. D-1 + D-2 合流 | ✅ | Migration 30 `group_done_criteria_reports`；`record_done_criteria_report`（satisfied=False 写 `blocked` 信号并暂停群组/协作）；`_aggregate_done_criteria` 与 `record_group_verdict`：有自报时要求全员自报且达成，否则强制 rejected，无自报保持 `verdict_only` legacy 兼容；`report_done_criteria` 工具、回调、提示词、`done_criteria_reports` 读模型与前端徽章；测试 2 个 |
+| 5. P1 元工具 | ✅ | `tools/meta_tools.py`：`ask_user`（群组/协作走 `need_info` 暂停，单聊写 session 信号 + `session_status`）、`budget_self_check`、`run_verification`（自动探测 + 复用 `run_command`）；`permission="read"` 保持无 workspace 会话不注册工具的旧契约；测试 3 个 + 工具/运行时回归 37 passed |
+| 6. F-04 订阅 UI | ✅ | `SessionSubscriptionsPanel.tsx` + `subscription-utils.ts` 嵌入 Inspector；列表/启停/删除/创建 + 收件箱；`useSessionSignals/useSubscriptions/useSubscriptionInbox`；4 tests |
+| 6. F-06 协作信号 | ✅ | Inspector“协作信号”区（name/status/age/pending/turn_status/last_event_kind，stale warning）；dispatcher `session_status` invalidate `qk.signals`；群组 notices 新增 `done_criteria_reported` / `shared_state_conflict` |
+| 6. F-13 `retry_limit` | ✅ | Schema 默认 5 / 0–100，创建/更新透传，前端输入与 running 禁用；测试覆盖创建=2、完成后 update=0、默认 5、拒绝 -1 |
+| 6. D-3 共享状态冲突检测 | ✅ 最小口径 | Migration 30 `group_file_writes`；同群同轮跨成员写同一相对路径→时间线 `conflict` + `group status="shared_state_conflict"` + 工具结果 `shared_state_conflict`；测试 1 个。**未实现**基于 scope 文本重叠的启发式冲突预测（列入后续） |
+
+### 9.3 活服务切换（8766）
+
+| 项 | 事实 |
+|---|---|
+| 切换前备份 | `%LOCALAPPDATA%\AgentWorkbench\backups\workbench_pre_m30_20261221_221849.db`（备份版本 29） |
+| 新进程 | PID 13608（`/system/health` 返回 `pid=13608`，`ready=true`，`web_mode=true`，`version=0.1.0`） |
+| 数据库 | `db_version=30`；`group_done_criteria_reports` / `group_file_writes` 已创建；索引仅 `idx_gis_target`（`idx_gis_group` 已删除）；扫描 `groups=2 / legacy_members=0` |
+| 前端资源 | `GET /`（Accept: text/html）引用 `/assets/index-d9DFpwWU.js`（200，1,529,058 bytes）与 `/assets/index-Bn6xujKF.css`（200，77,230 bytes） |
+| 指标端点 | `/system/metrics` 200，`available=true`，含 `wait_ms.p50/p95/p99`；watchdog 已执行 1 轮（`scans_total=1`），`last_persisted` 非空，持久化链路在真实服务生效 |
+| 访问方式 | `http://127.0.0.1:8766/`，token `aw-live-20261205-token` |
+
+### 9.4 已钉死口径（摘要，详见审计文档）
+
+- **R-03**：预算统一按估算 token 判定（CJK ≈1 token/字，其余 4 字符/token，向上取整）；`clamp(25% 窗口, 500, 24000)`；25% 只作用 `memory_context` 整个记忆块，不是每层 25%；`budget_chars` 仅为兼容参考字段，`unit="token_estimate"`。
+- **R-01**：`limit` 约束保留前缀；同 cap 或更宽松 cap 幂等返回同一对象；更小 cap 收紧前缀并用原总量重算省略数，始终只有一个标记。默认三层 cap：registry 20000 → adapter 20000（兜底）→ store 64000；即使 env 把 registry 调大到 >64000，store 走收紧分支仍单标记不漏截。
+- **R-04**：保存即校验，路由占位模型豁免。
+- **INTENT_REQUIRE_STRUCTURED**：默认关闭；扫描清零并观察后再单独提交改默认。
+
+### 9.5 后续待办（未扩大本轮范围）
+
+- D-3 语义/scope 重叠启发式冲突预测（当前仅同路径显式写入冲突）。
+- `INTENT_REQUIRE_STRUCTURED` 代码默认值收紧（待连续两个发布窗口 `legacy_members=0` 且开 env 观察无反弹后单独提交）。
+- 本轮 `test_v37_acceptance.py::test_acceptance_isolation_matrix` 产生 1 条既有 `RuntimeWarning`（未 await `shutdown()`），不影响 749 passed，可另行清理。
