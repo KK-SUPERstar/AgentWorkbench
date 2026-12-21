@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -181,6 +182,198 @@ def test_unlocked_agent_iteration_auto_accepts_and_tracks_history(tmp_path: Path
     svc.lock_baseline("t1", True, item_id="pi1")
     p = svc.propose_plan_item("t1", action="revise", target_item_id="pi1", title="改标题", auto_accept=True)
     assert p["item"]["approval_status"] == "pending_approval"
+
+
+@pytest.mark.asyncio
+async def test_agent_can_create_v1_baseline_but_requires_human_approval(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    assert svc.get_task_plan("t1")["auto_approve_agent_plan"] is False
+    with pytest.raises(PlanningError):
+        svc.propose_plan_item("t1", action="add", title="无基线不能直接迭代")
+
+    created = svc.create_agent_baseline(
+        "t1",
+        [
+            {"title": "Agent 规划 A", "criteria": "A 验收通过"},
+            {"title": "Agent 规划 B", "criteria": "B 验收通过"},
+        ],
+        actor_session_id="s1", reason="用户要求自主规划",
+    )
+    baseline = created["baseline"]
+    assert baseline["version"] == 1
+    assert baseline["source"] == "agent" and baseline["created_by"] == "s1"
+    assert baseline["approval_status"] == "pending_approval" and baseline["approved_by"] == ""
+    assert baseline["locked"] is False
+    assert created["pending_approval"] is True and created["auto_approved"] is False
+    # 待审批 agent 基线条目未生效；在基线审批区整体批准，不混入单条提案列表。
+    assert created["items"] == [] and created["proposals"] == []
+    assert len(created["baseline"]["items"]) == 2
+    kinds = [e["kind"] for e in created["plan_events"]]
+    assert "plan.created_by_agent" in kinds and "plan.created" not in kinds
+    ev = [e for e in created["plan_events"] if e["kind"] == "plan.created_by_agent"][-1]
+    assert ev["source"] == "agent" and ev["actor"] == "s1"
+    assert ev["payload"]["approval_status"] == "pending_approval"
+
+    # 待审批时不能生成阶段、不能继续迭代、不能锁定。
+    with pytest.raises(PlanningError):
+        await svc.plan_stages_from_baseline("t1", producer_session_id="s1", reviewer_session_id="s2")
+    with pytest.raises(PlanningError):
+        svc.propose_plan_item("t1", action="add", title="待审批期间追加")
+    with pytest.raises(PlanningError):
+        svc.lock_baseline("t1", True)
+
+    approved = svc.decide_agent_baseline("t1", decision="accept", actor="user", reason="人工确认")
+    assert approved["baseline"]["approval_status"] == "approved"
+    assert approved["baseline"]["approved_by"] == "user"
+    assert approved["baseline"]["locked"] is True
+    assert len(approved["items"]) == 2
+    assert all(i["approval_status"] == "approved" and i["locked"] for i in approved["items"])
+    kinds = [e["kind"] for e in approved["plan_events"]]
+    assert "plan.baseline_approved" in kinds
+    approval_ev = next(e for e in approved["plan_events"] if e["kind"] == "plan.baseline_approved")
+    assert approval_ev["source"] == "human" and approval_ev["actor"] == "user"
+
+    planned = await svc.plan_stages_from_baseline("t1", producer_session_id="s1", reviewer_session_id="s2")
+    stages = planned["stage_sync"]["stages"] if "stage_sync" in planned else svc.get_stage_sync("t1")["stages"]
+    item_ids = {i["id"] for i in approved["items"]}
+    assert len(stages) == 2 and {s["plan_item_id"] for s in stages} == item_ids
+    assert stages[0]["exit_criteria"] == ["A 验收通过"]
+
+    # 已锁定的 agent 基线：后续迭代即使 auto_accept=True 也只能成为待审批提案。
+    prop = svc.propose_plan_item(
+        "t1", action="add", title="后续追加", criteria="追加验收",
+        actor_session_id="s1", auto_accept=True,
+    )
+    assert prop["item"]["approval_status"] == "pending_approval"
+    assert len(svc.get_task_plan("t1")["items"]) == 2
+
+
+def test_agent_baseline_auto_approve_opt_in_and_reject_history(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    settings = svc.set_plan_settings("t1", auto_approve_agent_plan=True)
+    assert settings["auto_approve_agent_plan"] is True
+    created = svc.create_agent_baseline(
+        "t1", [{"title": "自动规划", "criteria": "自动验收"}],
+        actor_session_id="s1", reason="无人值守",
+    )
+    assert created["auto_approved"] is True and created["pending_approval"] is False
+    assert created["baseline"]["approval_status"] == "approved"
+    assert created["baseline"]["approved_by"] == "auto"
+    assert created["baseline"]["locked"] is True
+    assert len(created["items"]) == 1 and created["items"][0]["approval_status"] == "approved"
+    evs = created["plan_events"]
+    kinds = [e["kind"] for e in evs]
+    assert "plan.created_by_agent" in kinds and "plan.baseline_approved" in kinds
+    auto_ev = next(e for e in evs if e["kind"] == "plan.baseline_approved")
+    assert auto_ev["source"] == "system" and auto_ev["payload"]["approved_by"] == "auto"
+    assert auto_ev["payload"]["auto"] is True
+    with pytest.raises(PlanningError):
+        svc.create_agent_baseline("t1", [{"title": "重复基线"}], actor_session_id="s1")
+
+    # 另一任务：默认关闭 → 待审批 → 人工驳回 → 可重新提交新版本且旧版本保留。
+    repo.tasks.create(Task(id="t2", title="驳回任务", goal="reject", owner_session_id="s1"), session_ids=["s1", "s2"])
+    first = svc.create_agent_baseline("t2", [{"title": "第一版"}], actor_session_id="s1")
+    rejected = svc.decide_agent_baseline("t2", decision="reject", actor="user", reason="不符合目标")
+    assert rejected["baseline"]["approval_status"] == "rejected"
+    assert rejected["items"] == [] and rejected["proposals"] == []
+    assert rejected["plan_events"][-1]["kind"] == "plan.baseline_rejected"
+    assert rejected["plan_events"][-1]["source"] == "human"
+    assert {h["version"]: h["approval_status"] for h in rejected["baseline_history"]} == {1: "rejected"}
+    with pytest.raises(PlanningError):
+        svc.propose_plan_item("t2", action="add", title="被驳回后不能直接迭代")
+    second = svc.create_agent_baseline("t2", [{"title": "第二版", "criteria": "修正验收"}], actor_session_id="s1")
+    assert second["baseline"]["version"] == 2
+    assert {h["version"]: h["approval_status"] for h in second["baseline_history"]} == {
+        2: "pending_approval", 1: "rejected",
+    }
+    assert first["baseline"]["id"] != second["baseline"]["id"]
+
+
+def test_human_baseline_overrides_pending_agent_baseline_preserving_history(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.create_agent_baseline("t1", [{"title": "Agent v1", "criteria": "agent 标准"}], actor_session_id="s1")
+    human = svc.set_baseline("t1", [{"id": "h1", "title": "人类接管", "criteria": "人类标准"}])
+    assert human["baseline"]["version"] == 2
+    assert human["baseline"]["source"] == "human" and human["baseline"]["approval_status"] == "approved"
+    assert [i["id"] for i in human["items"]] == ["h1"]
+    history = {h["version"]: h for h in human["baseline_history"]}
+    assert history[1]["source"] == "agent" and history[1]["approval_status"] == "rejected"
+    assert history[2]["source"] == "human" and history[2]["approval_status"] == "approved"
+    events = human["plan_events"]
+    kinds = [e["kind"] for e in events]
+    assert "plan.created_by_agent" in kinds
+    override = [e for e in events if e["kind"] == "plan.baseline_rejected"][-1]
+    assert override["payload"]["reason"] == "superseded_by_human_baseline"
+    assert "plan.created" in kinds
+
+
+@pytest.mark.asyncio
+async def test_stage_exit_criteria_snapshot_and_manual_idempotent_stage_generation(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", _items())
+    # 触发点：只保存基线不会自动生成 stage。
+    assert svc.get_stage_sync("t1")["has_stage_plan"] is False
+    planned = await svc.plan_stages_from_baseline("t1", producer_session_id="s1", reviewer_session_id="s2")
+    assert planned["events"][0]["kind"] == "stage.planned"
+    bridges = [e for e in planned["plan_events"] if e["kind"] == "plan.stage_generated"]
+    assert len(bridges) == 2
+    assert {e["payload"]["plan_item_id"] for e in bridges} == {"pi1", "pi2"}
+    assert all(e["source"] == "system" and e["caused_by"] == planned["events"][0]["event_id"] for e in bridges)
+    assert all(e["payload"]["baseline_id"] and e["payload"]["baseline_version"] == 1 for e in bridges)
+    with pytest.raises(StageStateError):
+        await svc.plan_stages_from_baseline("t1", producer_session_id="s1", reviewer_session_id="s2")
+
+    sync = svc.get_stage_sync("t1")
+    st1 = sync["stages"][0]
+    st1_id = st1["stage_id"]
+    assert st1["plan_item_id"] == "pi1"
+    assert st1["title"] == "实现规划层" and st1["exit_criteria"] == ["单测通过"]
+
+    await svc.submit_artifact_async(
+        "t1", st1_id, ref="artifact://st1/v1", summary="v1",
+        actor_session_id="s1", request_review=True,
+    )
+    review_req = [e for e in svc.list_stage_events("t1") if e["kind"] == "review.requested"][-1]
+    assert review_req["payload"]["exit_criteria_snapshot"] == ["单测通过"]
+
+    # 审核过程中 agent 迭代甚至接手修订 pi1 的标题/标准，也不得覆盖已生成 stage 的快照。
+    revised = svc.propose_plan_item(
+        "t1", action="revise", target_item_id="pi1", title="实现规划层 v3",
+        criteria="新标准：不得影响进行中审核", actor_session_id="s1", auto_accept=True,
+    )
+    assert revised["item"]["approval_status"] == "approved"
+    sync_after = svc.get_stage_sync("t1")
+    st1_after = sync_after["stages"][0]
+    assert st1_after["plan_item_id"] == "pi1"
+    assert st1_after["title"] == "实现规划层"
+    assert st1_after["exit_criteria"] == ["单测通过"]
+    review_req_after = [e for e in sync_after["events"] if e["kind"] == "review.requested"][-1]
+    assert review_req_after["payload"]["exit_criteria_snapshot"] == ["单测通过"]
+    assert review_req_after["seq"] == review_req["seq"]
+
+
+@pytest.mark.asyncio
+async def test_create_task_plan_tool_and_empty_plan_context(tmp_path: Path):
+    from types import SimpleNamespace
+    from agent_workbench.runtime.task_planning import render_stage_context
+    from agent_workbench.tools.task_planning_tools import create_task_plan
+
+    repo, svc, *_ = _setup(tmp_path)
+    sync = svc.get_stage_sync("t1")
+    plan = svc.get_task_plan("t1")
+    ctx_block = render_stage_context(sync, "s1", plan=plan)
+    assert "create_task_plan" in ctx_block and "No task baseline exists yet" in ctx_block
+    deps = SimpleNamespace(planning=svc, planning_task_id="t1", session_id="s1")
+    out = json.loads(await create_task_plan(
+        SimpleNamespace(deps=deps),
+        items=[{"title": "Agent 工具计划", "criteria": "工具验收"}],
+        reason="自主规划",
+    ))
+    assert out["status"] == "ok" and out["pending_approval"] is True
+    assert out["baseline"]["source"] == "agent"
+    assert out["baseline"]["approval_status"] == "pending_approval"
+    pending_ctx = render_stage_context(svc.get_stage_sync("t1"), "s1", plan=svc.get_task_plan("t1"))
+    assert "pending human approval" in pending_ctx
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +645,12 @@ async def test_http_api_plan_stage_contract_and_409(tmp_path: Path):
             return pl.lock_baseline(task_id, locked, item_id=item_id)
         def decide_task_plan_proposal(self, task_id, item_id, *, decision, reason="", actor="user"):
             return pl.decide_plan_proposal(task_id, item_id, decision=decision, reason=reason)
+        def decide_task_baseline(self, task_id, *, decision, reason="", actor="user"):
+            return pl.decide_agent_baseline(task_id, decision=decision, reason=reason, actor=actor)
+        def set_task_plan_settings(self, task_id, payload):
+            return pl.set_plan_settings(
+                task_id, auto_approve_agent_plan=bool(payload.get("auto_approve_agent_plan")),
+            )
         def task_stage_sync(self, task_id): return pl.get_stage_sync(task_id)
         async def set_task_stages(self, task_id, payload, actor="user"):
             if payload.get("from_baseline"):
@@ -479,9 +678,14 @@ async def test_http_api_plan_stage_contract_and_409(tmp_path: Path):
     app = create_app(state)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers={"Authorization": "Bearer tok"}) as client:
+        r = await client.put("/tasks/t1/plan/settings", json={"auto_approve_agent_plan": True})
+        assert r.status_code == 200 and r.json()["auto_approve_agent_plan"] is True
+        r = await client.put("/tasks/t1/plan/settings", json={"auto_approve_agent_plan": False})
+        assert r.status_code == 200 and r.json()["auto_approve_agent_plan"] is False
         r = await client.put("/tasks/t1/plan/baseline", json={"items": _items()})
         assert r.status_code == 200
         assert r.json()["baseline"]["version"] == 1
+        assert r.json()["baseline"]["source"] == "human"
         r = await client.post("/tasks/t1/plan/lock", json={"locked": True})
         assert r.status_code == 200 and r.json()["locked"] is True
         r = await client.put("/tasks/t1/stages", json={"from_baseline": True, "producer_session_id": "s1", "reviewer_session_id": "s2"})
@@ -542,3 +746,49 @@ async def test_real_event_bus_emit_handles_payload_kind_and_event_id(tmp_path: P
     assert created.event_id
     assert created.data.get("task_id") == "t1"
     assert "kind" not in created.data
+
+
+@pytest.mark.asyncio
+async def test_http_api_agent_baseline_approval_contract(tmp_path: Path):
+    import httpx
+    from agent_workbench.api.app import create_app
+    from agent_workbench.api.logging_setup import LogHub
+    from agent_workbench.api.state import RuntimeState
+
+    repo, pl, *_ = _setup(tmp_path)
+
+    class _Svc:
+        def task_plan(self, task_id): return pl.get_task_plan(task_id)
+        def save_agent_baseline(self, task_id):
+            return pl.create_agent_baseline(
+                task_id, [{"title": "Agent 提案", "criteria": "审批后生效"}],
+                actor_session_id="s1", reason="自主规划",
+            )
+        def decide_task_baseline(self, task_id, *, decision, reason="", actor="user"):
+            return pl.decide_agent_baseline(task_id, decision=decision, reason=reason, actor=actor)
+        def set_task_plan_settings(self, task_id, payload):
+            return pl.set_plan_settings(
+                task_id, auto_approve_agent_plan=bool(payload.get("auto_approve_agent_plan")),
+            )
+
+    svc = _Svc()
+    svc.save_agent_baseline("t1")
+    state = RuntimeState(service=svc, hub=None, log=LogHub(tmp_path), token="tok", host="127.0.0.1")
+    app = create_app(state)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers={"Authorization": "Bearer tok"}) as client:
+        r = await client.get("/tasks/t1/plan")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["baseline"]["source"] == "agent"
+        assert body["baseline"]["approval_status"] == "pending_approval"
+        assert body["items"] == []
+        r = await client.post("/tasks/t1/plan/baseline/decision", json={"decision": "accept", "reason": "通过"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["baseline"]["approval_status"] == "approved"
+        assert body["baseline"]["approved_by"] == "user"
+        assert body["baseline"]["locked"] is True
+        assert len(body["items"]) == 1
+        r = await client.post("/tasks/t1/plan/baseline/decision", json={"decision": "accept"})
+        assert r.status_code == 400

@@ -269,6 +269,7 @@ def build_default_registry() -> ToolRegistry:
         run_verification,
     )
     from agent_workbench.tools.task_planning_tools import (
+        create_task_plan,
         decide_stage_review,
         propose_plan_update,
         request_stage_review,
@@ -395,6 +396,11 @@ def build_default_registry() -> ToolRegistry:
             summary="Submit a verifier verification_report (objective exit-code verdict) to review.decided.",
         ),
         # ---- 双层任务规划 + 事件级阶段同步（仅规划任务上下文暴露）----------
+        ToolSpec(
+            name="create_task_plan", func=create_task_plan, permission="read",
+            requires_planning=True, side_effect=True, capability="task_planning",
+            summary="Create an agent v1 baseline proposal when no baseline exists (pending approval unless opted in).",
+        ),
         ToolSpec(
             name="propose_plan_update", func=propose_plan_update, permission="read",
             requires_planning=True, side_effect=True, capability="task_planning",

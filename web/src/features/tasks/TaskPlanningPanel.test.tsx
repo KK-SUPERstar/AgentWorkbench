@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   stages: { current: null as StageSync | null },
   api: {
     setTaskPlanBaseline: vi.fn(),
+    decideTaskPlanBaseline: vi.fn(),
+    setTaskPlanSettings: vi.fn(),
     lockTaskPlan: vi.fn(),
     decideTaskPlanProposal: vi.fn(),
     setTaskStages: vi.fn(),
@@ -40,12 +42,15 @@ function seed() {
   mocks.plan.current = {
     task_id: 't1',
     locked: true,
+    auto_approve_agent_plan: false,
     baseline: {
       id: 'b2',
       version: 2,
       created_by: 'user',
       created_at: '2026-12-22T00:00:00Z',
       locked: true,
+      source: 'human',
+      approval_status: 'approved',
       items: [
         { id: 'pi1', title: '人类基线条目', criteria: '基线验收', locked: true },
         { id: 'pi2', title: '第二条基线', criteria: '', locked: true },
@@ -396,6 +401,76 @@ describe('TaskPlanningPanel', () => {
     }
     renderPanel()
     expect(screen.getByTestId('push-gate-status')).toHaveTextContent('已推送')
+  })
+
+  it('approves or rejects a pending agent baseline from the planning panel', async () => {
+    const basePlan = mocks.plan.current!
+    mocks.plan.current = {
+      ...basePlan,
+      locked: false,
+      baseline: {
+        ...basePlan.baseline!,
+        version: 1,
+        created_by: 's1',
+        locked: false,
+        source: 'agent',
+        approval_status: 'pending_approval',
+        approved_by: '',
+        items: [{ id: 'a1', title: 'Agent 提案条目', criteria: '审批标准' }],
+      },
+      items: [],
+      proposals: [],
+      baseline_history: [{
+        id: 'b1', version: 1, item_count: 1, is_current: true, locked: false,
+        source: 'agent', approval_status: 'pending_approval',
+      }],
+    }
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      has_stage_plan: false,
+      stages: [],
+      events: [],
+    }
+    const { unmount } = renderPanel()
+    expect(screen.getByTestId('baseline-pending-panel')).toHaveTextContent('等待人工批准')
+    expect(screen.getAllByText('Agent 提案条目').length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: /生成阶段计划/ })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '批准基线' }))
+    await waitFor(() => {
+      expect(mocks.api.decideTaskPlanBaseline).toHaveBeenCalledWith('t1', { decision: 'accept' })
+    })
+    unmount()
+
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: '驳回基线' }))
+    fireEvent.change(screen.getByTestId('baseline-reject-reason'), { target: { value: '偏离目标' } })
+    fireEvent.click(screen.getByRole('button', { name: '驳回基线' }))
+    await waitFor(() => {
+      expect(mocks.api.decideTaskPlanBaseline).toHaveBeenCalledWith('t1', { decision: 'reject', reason: '偏离目标' })
+    })
+  })
+
+  it('shows rejected agent baseline notice and toggles auto_approve_agent_plan opt-in', async () => {
+    const basePlan = mocks.plan.current!
+    mocks.plan.current = {
+      ...basePlan,
+      locked: false,
+      baseline: {
+        ...basePlan.baseline!,
+        version: 1, source: 'agent', approval_status: 'rejected', locked: false,
+      },
+      items: [],
+      proposals: [],
+    }
+    const { unmount } = renderPanel()
+    expect(screen.getByTestId('baseline-rejected-panel')).toHaveTextContent('已被驳回')
+    const checkbox = screen.getByTestId('auto-approve-agent-plan') as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+    fireEvent.click(checkbox)
+    await waitFor(() => {
+      expect(mocks.api.setTaskPlanSettings).toHaveBeenCalledWith('t1', { auto_approve_agent_plan: true })
+    })
+    unmount()
   })
 
   it('saves repo mapping with auto_push_on_pass toggle (off by default)', async () => {

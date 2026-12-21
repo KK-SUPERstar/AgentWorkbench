@@ -1420,6 +1420,23 @@ MIGRATIONS: list[tuple[int, str]] = [
         -- push 自动触发开关：默认关闭，需显式开启 auto_push_on_pass 才在门禁通过后自动 push。
         ALTER TABLE tasks ADD COLUMN auto_push_on_pass INTEGER NOT NULL DEFAULT 0;
     """),
+    (
+        35,
+        """
+        -- Agent 自主规划：允许 agent 创建 v1 基线（默认待人工批准），任务级可选自动批准；
+        -- 基线记录来源与审批状态，原有人类基线保持 source=human / approved。
+        ALTER TABLE tasks ADD COLUMN auto_approve_agent_plan INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE plan_baselines ADD COLUMN source TEXT NOT NULL DEFAULT 'human'
+            CHECK(source IN ('human','agent'));
+        ALTER TABLE plan_baselines ADD COLUMN approval_status TEXT NOT NULL DEFAULT 'approved'
+            CHECK(approval_status IN ('approved','pending_approval','rejected'));
+        ALTER TABLE plan_baselines ADD COLUMN approved_by TEXT NOT NULL DEFAULT '';
+        CREATE TRIGGER IF NOT EXISTS trg_plan_baselines_source_immutable
+        BEFORE UPDATE OF source ON plan_baselines
+        BEGIN
+            SELECT RAISE(ABORT, 'plan baseline source is immutable');
+        END;
+    """),
 ]
 
 

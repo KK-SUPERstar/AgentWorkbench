@@ -236,6 +236,35 @@ async def set_task_plan_baseline(
     return to_jsonable(result)
 
 
+@router.post("/tasks/{task_id}/plan/baseline/decision")
+async def decide_task_plan_baseline(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    result = service.decide_task_baseline(
+        task_id,
+        decision=str(payload.get("decision") or ""),
+        reason=str(payload.get("reason") or ""),
+    )
+    log.write(
+        "audit", "plan_baseline_decided", task_id=task_id,
+        decision=payload.get("decision"),
+        version=(result.get("baseline") or {}).get("version"),
+    )
+    return to_jsonable(result)
+
+
+@router.put("/tasks/{task_id}/plan/settings")
+async def set_task_plan_settings(
+    task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),
+) -> dict:
+    result = service.set_task_plan_settings(task_id, payload)
+    log.write(
+        "agent", "plan_settings_updated", task_id=task_id,
+        auto_approve_agent_plan=bool(payload.get("auto_approve_agent_plan")),
+    )
+    return to_jsonable(result)
+
+
 @router.post("/tasks/{task_id}/plan/lock")
 async def lock_task_plan(
     task_id: str, payload: dict, service: AppService = Depends(get_service), log=Depends(get_log),

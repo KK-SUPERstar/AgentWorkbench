@@ -36,10 +36,14 @@ from agent_workbench.utils.ids import new_id
 
 PLAN_EVENT_KINDS = {
     "plan.created",
+    "plan.created_by_agent",
+    "plan.baseline_approved",
+    "plan.baseline_rejected",
     "plan.item_added",
     "plan.item_revised",
     "plan.item_dropped",
     "plan.proposal_decided",
+    "plan.stage_generated",
     "plan.baseline_locked",
     "plan.baseline_unlocked",
     "plan.status_changed",
@@ -93,7 +97,45 @@ PLAN_STATUS_FOR_STAGE = {
 def render_stage_context(sync: dict[str, Any], session_id: str, *, plan: dict[str, Any] | None = None) -> str:
     stages = sync.get("stages") or []
     if not stages:
-        return ""
+        baseline = (plan or {}).get("baseline") or None
+        lines = ['<task-plan source="runtime-plan-events">']
+        if baseline is None:
+            lines.append(
+                "No task baseline exists yet. If the user asks you to plan autonomously, call "
+                "create_task_plan(items=[{\"title\": \"...\", \"criteria\": \"...\"}], reason=\"...\") "
+                "to propose an agent-created v1 baseline. It is immutable/versioned like a human baseline; "
+                "by default it stays pending human approval, so do not call propose_plan_update for "
+                "individual edits until the baseline is approved."
+            )
+        else:
+            status = str(baseline.get("approval_status") or "approved")
+            source = str(baseline.get("source") or "human")
+            lines.append(
+                f"Current baseline: v{baseline.get('version')} (source={source}, approval_status={status}, "
+                f"locked={bool(baseline.get('locked'))})."
+            )
+            if status == "pending_approval":
+                lines.append(
+                    "This agent-created baseline is pending human approval. Do not edit the plan or "
+                    "attempt stage generation until a human approves it."
+                )
+            elif status == "rejected":
+                lines.append(
+                    "The agent-created baseline was rejected. Wait for human direction, then submit a "
+                    "fresh complete proposal with create_task_plan when appropriate."
+                )
+            else:
+                lines.append(
+                    "Use propose_plan_update for add/revise/drop. Locked entries become pending-approval "
+                    "proposals; never rewrite the immutable baseline directly. Stage generation from an "
+                    "approved baseline is manually triggered by a human."
+                )
+            active_items = (plan or {}).get("items") or []
+            if active_items:
+                titles = [str(i.get("title") or "") for i in active_items[:8]]
+                lines.append("Current active plan items: " + " | ".join(titles))
+        lines.append("</task-plan>")
+        return "\n".join(lines)
     lines = [
         '<stage-sync source="runtime-stage-events">',
         f"Task status: {sync.get('task_status') or 'unknown'}; stream_version={sync.get('stream_version', 0)}.",
@@ -279,12 +321,21 @@ class TaskPlanningService:
             and not item["superseded_by"]
             and (item.get("patch") or {}).get("action") != "drop"
         ]
-        proposals = [item for item in rows if item["approval_status"] == "pending_approval"]
+        proposals = [
+            item for item in rows
+            if item["approval_status"] == "pending_approval"
+            and not (
+                baseline is not None
+                and baseline.get("approval_status") == "pending_approval"
+                and item.get("baseline_id") == baseline["id"]
+            )
+        ]
         superseded = [
             item for item in rows
             if item["superseded_by"] and item["approval_status"] == "approved"
             and (item.get("patch") or {}).get("action") != "drop"
         ]
+        task = self.repo.tasks.get(task_id)
         return {
             "task_id": task_id,
             "baseline": baseline,
@@ -293,6 +344,9 @@ class TaskPlanningService:
                     "id": b["id"], "version": b["version"], "created_by": b["created_by"],
                     "created_at": b["created_at"], "locked": b["locked"],
                     "is_current": b["is_current"], "item_count": len(b["items"]),
+                    "source": b.get("source", "human"),
+                    "approval_status": b.get("approval_status", "approved"),
+                    "approved_by": b.get("approved_by", ""),
                 }
                 for b in baselines
             ],
@@ -300,6 +354,9 @@ class TaskPlanningService:
             "proposals": proposals,
             "superseded": superseded,
             "locked": bool(baseline and baseline["locked"]),
+            "auto_approve_agent_plan": bool(
+                getattr(task, "auto_approve_agent_plan", False)
+            ),
             "plan_events": self.repo.planning.list_plan_events(task_id, limit=200),
         }
 
@@ -344,8 +401,26 @@ class TaskPlanningService:
             prior_locked = self.repo.planning.baseline_locked_conn(conn, task_id)
             if prior_locked:
                 raise PlanLockedError("当前基线已锁定，请先解锁再编辑（会生成新的基线版本）")
+            prior_pending = self.repo.planning.pending_baseline_conn(conn, task_id)
+            override_event = None
+            if prior_pending is not None:
+                self.repo.planning.decide_baseline_conn(
+                    conn, task_id, prior_pending["id"],
+                    approval_status="rejected", approved_by="", locked=False,
+                )
+                override_event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.baseline_rejected", source="human",
+                    actor=actor,
+                    payload={
+                        "baseline_id": prior_pending["id"],
+                        "version": int(prior_pending["version"]),
+                        "decision": "reject",
+                        "reason": "superseded_by_human_baseline",
+                    },
+                )
             baseline = self.repo.planning.create_baseline(
                 conn, task_id=task_id, items=clean, created_by=actor, locked=locked,
+                source="human", approval_status="approved", approved_by=actor,
             )
             keep_ids = {item["id"] for item in clean}
             existing_rows = self.repo.planning.list_plan_item_rows_conn(conn, task_id)
@@ -353,7 +428,7 @@ class TaskPlanningService:
             for row in existing_rows:
                 rid = str(row["id"])
                 if (
-                    row["source"] == "human" and rid not in keep_ids
+                    rid not in keep_ids
                     and not row["superseded_by"]
                 ):
                     self.repo.planning.update_plan_item(
@@ -397,6 +472,7 @@ class TaskPlanningService:
             event_payload = {
                 "baseline_id": baseline["id"], "version": baseline["version"],
                 "items": clean, "locked": baseline["locked"],
+                "source": "human", "approval_status": "approved", "approved_by": actor,
             }
             event = self.repo.planning.append_plan_event(
                 conn, task_id=task_id, kind="plan.created", source="human",
@@ -409,6 +485,8 @@ class TaskPlanningService:
                 )
             else:
                 lock_event = None
+        if override_event is not None:
+            self._emit("plan.baseline_rejected", override_event)
         if event is not None:
             self._emit("plan.created", {**event, "baseline_id": baseline["id"], "version": baseline["version"]})
         if lock_event is not None:
@@ -417,10 +495,190 @@ class TaskPlanningService:
         view["baseline_created"] = baseline
         return view
 
+    def set_plan_settings(self, task_id: str, *, auto_approve_agent_plan: bool) -> dict[str, Any]:
+        """Task-level opt-in for unattended agent baseline auto-approval (default off)."""
+        self._require_task(task_id)
+        self.repo.tasks.set_auto_approve_agent_plan(task_id, bool(auto_approve_agent_plan))
+        return self._plan_view(task_id)
+
+    @staticmethod
+    def _normalize_agent_baseline_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(items, list):
+            raise PlanningError("items 必须是计划条目数组")
+        clean: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for idx, raw in enumerate(items, start=1):
+            if not isinstance(raw, dict):
+                raise PlanningError(f"第 {idx} 条计划必须是对象")
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                raise PlanningError(f"第 {idx} 条计划缺少标题")
+            item_id = str(raw.get("id") or "").strip()
+            if item_id and item_id in seen:
+                raise PlanningError(f"计划条目 id 重复：{item_id}")
+            if item_id:
+                seen.add(item_id)
+            clean.append({
+                "id": item_id,
+                "title": title[:300],
+                "criteria": str(raw.get("criteria") or "").strip()[:2000],
+                "status": "pending",
+                "seq": idx,
+            })
+        if not clean:
+            raise PlanningError("Agent 基线至少需要一条计划条目")
+        return clean
+
+    def create_agent_baseline(
+        self,
+        task_id: str,
+        items: list[dict[str, Any]],
+        *,
+        actor_session_id: str | None = None,
+        reason: str = "",
+        correlation_id: str | None = None,
+        event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create an agent-sourced v1 (or next) baseline when no active baseline exists.
+
+        Default is pending human approval (immutable audit row, items inactive).
+        If the task explicitly opted into auto_approve_agent_plan, it is immediately
+        approved with approved_by='auto' and locked for subsequent agent iterations.
+        """
+        task = self._require_task(task_id)
+        clean = self._normalize_agent_baseline_items(items)
+        current = self.repo.planning.current_baseline(task_id)
+        if current is not None:
+            current_status = current.get("approval_status", "approved")
+            if current_status == "pending_approval":
+                raise PlanningError("已有待人工审批的 agent 基线提案，不能重复创建")
+            if current_status == "approved":
+                raise PlanningError("已有生效基线；如需修改请使用 propose_plan_update 提交增量提案")
+            if current.get("locked"):
+                raise PlanLockedError("当前基线已锁定，不能创建新基线")
+        auto_approve = bool(getattr(task, "auto_approve_agent_plan", False))
+        approval_status = "approved" if auto_approve else "pending_approval"
+        approved_by = "auto" if auto_approve else ""
+        locked = auto_approve
+        actor = actor_session_id or "agent"
+        with self.repo.db.transaction() as conn:
+            for item in clean:
+                if item["id"]:
+                    if self.repo.planning.task_id_for_plan_item_conn(conn, item["id"]) is not None:
+                        raise PlanningError(f"计划条目 id 已被占用：{item['id']}")
+                    continue
+                candidate = new_id("pit")
+                while self.repo.planning.task_id_for_plan_item_conn(conn, candidate) is not None:
+                    candidate = new_id("pit")
+                item["id"] = candidate
+            baseline = self.repo.planning.create_baseline(
+                conn, task_id=task_id, items=clean, created_by=actor, locked=locked,
+                source="agent", approval_status=approval_status, approved_by=approved_by,
+            )
+            for item in clean:
+                self.repo.planning.insert_plan_item(conn, {
+                    "id": item["id"],
+                    "task_id": task_id,
+                    "baseline_id": baseline["id"],
+                    "baseline_item_id": item["id"],
+                    "title": item["title"],
+                    "criteria": item["criteria"],
+                    "status": "pending",
+                    "source": "agent",
+                    "revision": 1,
+                    "approval_status": approval_status,
+                    "reason": (reason or "").strip()[:1000],
+                    "patch": {"action": "create_baseline"},
+                    "locked": locked,
+                    "seq": item["seq"],
+                })
+            created_event = self.repo.planning.append_plan_event(
+                conn, task_id=task_id, kind="plan.created_by_agent", source="agent",
+                actor=actor, correlation_id=correlation_id,
+                payload={
+                    "baseline_id": baseline["id"], "version": baseline["version"],
+                    "source": "agent", "approval_status": approval_status,
+                    "auto_approved": auto_approve, "approved_by": approved_by,
+                    "locked": locked, "items": clean,
+                    "reason": (reason or "").strip()[:1000],
+                },
+                event_id=event_id,
+            )
+            approval_event = None
+            if auto_approve:
+                approval_event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.baseline_approved", source="system",
+                    actor="system", caused_by=created_event["event_id"],
+                    payload={
+                        "baseline_id": baseline["id"], "version": baseline["version"],
+                        "decision": "accept", "approved_by": "auto", "auto": True,
+                        "locked": True, "reason": "auto_approve_agent_plan",
+                    },
+                )
+        self._emit("plan.created_by_agent", created_event)
+        if approval_event is not None:
+            self._emit("plan.baseline_approved", approval_event)
+        view = self._plan_view(task_id)
+        view["baseline_created"] = baseline
+        view["event"] = created_event
+        view["pending_approval"] = not auto_approve
+        view["auto_approved"] = auto_approve
+        return view
+
+    def decide_agent_baseline(
+        self,
+        task_id: str,
+        *,
+        decision: str,
+        actor: str = "user",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Human approval/rejection of a pending agent-created baseline."""
+        self._require_task(task_id)
+        if decision not in ("accept", "reject"):
+            raise PlanningError("decision 必须是 accept 或 reject")
+        baseline = self.repo.planning.current_baseline(task_id)
+        if baseline is None:
+            raise PlanningError("当前没有可审批的基线")
+        if baseline.get("source", "human") != "agent":
+            raise PlanningError("当前基线由人类创建，无需审批")
+        if baseline.get("approval_status", "approved") != "pending_approval":
+            raise PlanningError("当前基线不在待审批状态")
+        accepted = decision == "accept"
+        with self.repo.db.transaction() as conn:
+            self.repo.planning.decide_baseline_conn(
+                conn, task_id, baseline["id"],
+                approval_status="approved" if accepted else "rejected",
+                approved_by=actor if accepted else "",
+                locked=True if accepted else False,
+            )
+            event = self.repo.planning.append_plan_event(
+                conn, task_id=task_id,
+                kind="plan.baseline_approved" if accepted else "plan.baseline_rejected",
+                source="human", actor=actor,
+                payload={
+                    "baseline_id": baseline["id"], "version": baseline["version"],
+                    "decision": decision, "approved_by": actor if accepted else "",
+                    "locked": accepted, "reason": (reason or "").strip()[:1000],
+                },
+            )
+        self._emit(event["kind"], event)
+        view = self._plan_view(task_id)
+        view["event"] = event
+        view["decision"] = decision
+        view["baseline_decided"] = {
+            "id": baseline["id"], "version": baseline["version"],
+            "approval_status": "approved" if accepted else "rejected",
+        }
+        return view
+
     def lock_baseline(self, task_id: str, locked: bool, *, item_id: str | None = None, actor: str = "user") -> dict[str, Any]:
         self._require_task(task_id)
-        if self.repo.planning.current_baseline(task_id) is None:
+        current = self.repo.planning.current_baseline(task_id)
+        if current is None:
             raise PlanningError("尚未设置基线，无法锁定")
+        if current.get("approval_status", "approved") != "approved":
+            raise PlanningError("当前基线尚未生效（待审批/已驳回），请先完成基线审批")
         changed = self.repo.planning.set_baseline_locked(task_id, locked, item_id=item_id)
         kind = "plan.baseline_locked" if locked else "plan.baseline_unlocked"
         event_payload = {"locked": bool(locked), "item_id": item_id, "changed": changed}
@@ -464,6 +722,13 @@ class TaskPlanningService:
         if action not in ("add", "revise", "drop"):
             raise PlanningError("action 必须是 add / revise / drop")
         baseline = self.repo.planning.current_baseline(task_id)
+        if baseline is None:
+            raise PlanningError("尚未设置基线；请先调用 create_task_plan 提交 agent 基线提案")
+        baseline_status = baseline.get("approval_status", "approved")
+        if baseline_status == "pending_approval":
+            raise PlanningError("当前 agent 基线提案待人工审批，批准前不能继续迭代计划条目")
+        if baseline_status == "rejected":
+            raise PlanningError("当前 agent 基线提案已被驳回；请重新调用 create_task_plan 提交完整基线提案")
         baseline_locked = bool(baseline and baseline["locked"])
         target = None
         if action in ("revise", "drop"):
@@ -557,6 +822,8 @@ class TaskPlanningService:
             raise PlanningError("提案不存在")
         if item["approval_status"] != "pending_approval":
             raise PlanningError("该条目不是待审批提案")
+        if (item.get("patch") or {}).get("action") == "create_baseline":
+            raise PlanningError("该条目属于 agent 基线提案，请通过基线审批入口整体批准/驳回")
         accepted = decision == "accept"
         with self.repo.db.transaction() as conn:
             self.repo.planning.update_plan_item(
@@ -784,6 +1051,17 @@ class TaskPlanningService:
         if self.repo.planning.has_stage_plan(task_id):
             raise StageStateError("该任务已存在阶段计划，不能重复生成")
         plan = self._plan_view(task_id)
+        baseline = plan.get("baseline")
+        if baseline is not None:
+            baseline_status = baseline.get("approval_status", "approved")
+            if baseline_status == "pending_approval":
+                raise PlanningError(
+                    f"Agent 基线 v{baseline.get('version')} 待人工批准，批准后才能生成阶段计划"
+                )
+            if baseline_status == "rejected":
+                raise PlanningError(
+                    f"Agent 基线 v{baseline.get('version')} 已被驳回，请先创建生效基线"
+                )
         items = plan.get("items") or []
         if not items:
             raise PlanningError("请先设置任务基线，再生成阶段计划")
@@ -1180,6 +1458,7 @@ class TaskPlanningService:
         if kind == "stage.planned":
             stages = payload.get("stages") or []
             existing = {p["stage_id"] for p in self._list_proj_conn(conn, task_id)}
+            baseline = self.repo.planning.current_baseline_conn(conn, task_id) or {}
             for idx, stage in enumerate(stages, start=1):
                 sid = str(stage["stage_id"])
                 if sid in existing:
@@ -1201,6 +1480,18 @@ class TaskPlanningService:
                     "baseline_commit": stage.get("baseline_commit"),
                 }
                 self._update_proj_conn(conn, proj)
+                if stage.get("plan_item_id"):
+                    out["plan_events"].append(self.repo.planning.append_plan_event(
+                        conn, task_id=task_id, kind="plan.stage_generated", source="system",
+                        actor="system", caused_by=event["event_id"],
+                        payload={
+                            "stage_id": sid,
+                            "plan_item_id": stage.get("plan_item_id"),
+                            "title": stage.get("title") or sid,
+                            "baseline_id": baseline.get("id"),
+                            "baseline_version": baseline.get("version"),
+                        },
+                    ))
             # Explicit dependency graphs unlock roots in parallel; with no explicit
             # dependencies the default is serial: only the first stage unlocks.
             has_explicit_deps = any(bool(s.get("depends_on")) for s in stages)

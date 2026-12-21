@@ -1224,6 +1224,18 @@
   },
   {
    "method": "POST",
+   "path": "/tasks/{}/plan/baseline/decision",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "PUT",
+   "path": "/tasks/{}/plan/settings",
+   "kind": "user_action",
+   "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "POST",
    "path": "/tasks/{}/plan/lock",
    "kind": "user_action",
    "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"

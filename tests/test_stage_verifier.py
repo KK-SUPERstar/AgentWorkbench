@@ -200,11 +200,12 @@ async def test_registry_verifier_toolset_is_read_only_and_whitelisted(tmp_path: 
     )}
     assert names == {"run_verification", "report_verification"}
     for forbidden in ("write_file", "apply_patch", "run_command", "decide_stage_review",
-                      "propose_plan_update", "submit_stage_artifact", "request_stage_review", "ask_user"):
+                      "create_task_plan", "propose_plan_update", "submit_stage_artifact", "request_stage_review", "ask_user"):
         assert forbidden not in names
     normal = {s.name for s in registry.for_session(
         session=session, workspace=tmp_path, collaboration_mode=None, planning_mode=True,
     )}
+    assert "create_task_plan" in normal
     assert "report_verification" not in normal and "run_verification" not in normal
 
     deps = SessionDeps(

@@ -318,6 +318,7 @@ class Task:
     push_remote: str = "origin"
     push_branch: str | None = None
     auto_push_on_pass: bool = False
+    auto_approve_agent_plan: bool = False
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
     started_at: str | None = None

@@ -239,6 +239,10 @@ export const api = {
   taskPlan: (id: string) => http.get<TaskPlan>(`/tasks/${id}/plan`),
   setTaskPlanBaseline: (id: string, body: Json) =>
     http.put<TaskPlan>(`/tasks/${id}/plan/baseline`, body),
+  decideTaskPlanBaseline: (id: string, body: { decision: string; reason?: string }) =>
+    http.post<TaskPlan>(`/tasks/${id}/plan/baseline/decision`, body),
+  setTaskPlanSettings: (id: string, body: { auto_approve_agent_plan: boolean }) =>
+    http.put<TaskPlan>(`/tasks/${id}/plan/settings`, body),
   lockTaskPlan: (id: string, body: { locked: boolean; item_id?: string | null }) =>
     http.post<TaskPlan>(`/tasks/${id}/plan/lock`, body),
   decideTaskPlanProposal: (id: string, itemId: string, body: { decision: string; reason?: string }) =>

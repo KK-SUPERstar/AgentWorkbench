@@ -371,8 +371,10 @@ def build_agent(
         instructions += (
             "\n" + str(deps.stage_context).strip() + "\n"
             "Stage events are the source of truth; revisions are locked (never reuse an old revision). "
-            "The human baseline is immutable: use propose_plan_update for plan changes (locked entries "
-            "become pending-approval proposals). Producers submit artifacts and request review; only "
+            "Baselines are immutable/versioned: when no baseline exists use create_task_plan to "
+            "propose an agent v1 baseline (pending human approval unless the task explicitly enables "
+            "auto_approve_agent_plan); once an approved baseline exists use propose_plan_update for "
+            "plan changes (locked entries become pending-approval proposals). Producers submit artifacts and request review; only "
             "the bound reviewer decides pass/rework/reject. Rework feedback history must be applied.\n"
         )
     if deps.memory_context.strip():

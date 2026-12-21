@@ -414,12 +414,11 @@ class ExecutionPipeline:
         if planning_service is not None and planning_task_id:
             try:
                 stage_sync = planning_service.get_stage_sync(planning_task_id)
-                if stage_sync.get("stages"):
-                    from agent_workbench.runtime.task_planning import render_stage_context
-                    stage_context = render_stage_context(
-                        stage_sync, session.id,
-                        plan=planning_service.get_task_plan(planning_task_id),
-                    )
+                from agent_workbench.runtime.task_planning import render_stage_context
+                stage_context = render_stage_context(
+                    stage_sync, session.id,
+                    plan=planning_service.get_task_plan(planning_task_id),
+                )
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit(
                     "error", self.session_id, message=f"阶段上下文注入失败：{redact(str(exc))}",

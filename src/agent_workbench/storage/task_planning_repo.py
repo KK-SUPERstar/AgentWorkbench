@@ -45,6 +45,7 @@ def _plan_event(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _baseline(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "task_id": row["task_id"],
@@ -54,6 +55,9 @@ def _baseline(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "locked": bool(row["locked"]),
         "is_current": bool(row["is_current"]),
+        "source": row["source"] if "source" in keys else "human",
+        "approval_status": row["approval_status"] if "approval_status" in keys else "approved",
+        "approved_by": row["approved_by"] if "approved_by" in keys else "",
     }
 
 
@@ -223,6 +227,9 @@ class TaskPlanningRepository:
         items: list[dict[str, Any]],
         created_by: str,
         locked: bool = False,
+        source: str = "human",
+        approval_status: str = "approved",
+        approved_by: str = "",
     ) -> dict[str, Any]:
         version = int(conn.execute(
             "SELECT COALESCE(MAX(version), 0) + 1 FROM plan_baselines WHERE task_id=?", (task_id,),
@@ -233,16 +240,57 @@ class TaskPlanningRepository:
         conn.execute(
             """
             INSERT INTO plan_baselines(
-                id, task_id, version, items_json, created_by, created_at, locked, is_current
-            ) VALUES (?,?,?,?,?,?,?,1)
+                id, task_id, version, items_json, created_by, created_at, locked, is_current,
+                source, approval_status, approved_by
+            ) VALUES (?,?,?,?,?,?,?,1,?,?,?)
             """,
-            (bid, task_id, version, _dumps(items), created_by, now, 1 if locked else 0),
+            (
+                bid, task_id, version, _dumps(items), created_by, now, 1 if locked else 0,
+                source, approval_status, approved_by,
+            ),
         )
         return {
             "id": bid, "task_id": task_id, "version": version, "items": items,
             "created_by": created_by, "created_at": now, "locked": bool(locked),
-            "is_current": True,
+            "is_current": True, "source": source, "approval_status": approval_status,
+            "approved_by": approved_by,
         }
+
+    def decide_baseline_conn(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        baseline_id: str,
+        *,
+        approval_status: str,
+        approved_by: str = "",
+        locked: bool | None = None,
+    ) -> None:
+        """Update approval metadata (allowed) without touching immutable baseline content."""
+        if approval_status not in ("approved", "pending_approval", "rejected"):
+            raise ValueError(f"未知基线审批状态：{approval_status}")
+        if locked is None:
+            conn.execute(
+                "UPDATE plan_baselines SET approval_status=?, approved_by=? WHERE task_id=? AND id=?",
+                (approval_status, approved_by, task_id, baseline_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE plan_baselines SET approval_status=?, approved_by=?, locked=? WHERE task_id=? AND id=?",
+                (approval_status, approved_by, 1 if locked else 0, task_id, baseline_id),
+            )
+        item_locked = approval_status == "approved"
+        if locked is not None:
+            item_locked = bool(locked)
+        elif approval_status == "approved":
+            item_locked = True
+        conn.execute(
+            """
+            UPDATE plan_items SET approval_status=?, locked=?, updated_at=?
+            WHERE task_id=? AND baseline_id=? AND superseded_by IS NULL
+            """,
+            (approval_status, 1 if item_locked else 0, utc_now(), task_id, baseline_id),
+        )
 
     def set_baseline_locked(self, task_id: str, locked: bool, *, item_id: str | None = None) -> int:
         now = utc_now()
@@ -257,6 +305,17 @@ class TaskPlanningRepository:
                 "UPDATE plan_baselines SET locked=? WHERE task_id=? AND is_current=1",
                 (1 if locked else 0, task_id),
             )
+            current = conn.execute(
+                "SELECT id FROM plan_baselines WHERE task_id=? AND is_current=1 LIMIT 1", (task_id,),
+            ).fetchone()
+            if current is not None:
+                conn.execute(
+                    """
+                    UPDATE plan_items SET locked=?, updated_at=?
+                    WHERE task_id=? AND baseline_id=? AND superseded_by IS NULL
+                    """,
+                    (1 if locked else 0, now, task_id, current["id"]),
+                )
             conn.execute(
                 "UPDATE plan_items SET locked=?, updated_at=? WHERE task_id=? AND source='human' AND superseded_by IS NULL",
                 (1 if locked else 0, now, task_id),
@@ -732,6 +791,20 @@ class TaskPlanningRepository:
             "SELECT * FROM plan_items WHERE task_id=? ORDER BY seq ASC, created_at ASC", (task_id,),
         ).fetchall()
         return [_plan_item(row) for row in rows]
+
+    def current_baseline_conn(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM plan_baselines WHERE task_id=? AND is_current=1 ORDER BY version DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return _baseline(row) if row is not None else None
+
+    def pending_baseline_conn(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM plan_baselines WHERE task_id=? AND is_current=1 AND approval_status='pending_approval' LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return _baseline(row) if row is not None else None
 
     def baseline_locked_conn(self, conn: sqlite3.Connection, task_id: str) -> bool | None:
         row = conn.execute(

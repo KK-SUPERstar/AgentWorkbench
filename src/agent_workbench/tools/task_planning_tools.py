@@ -29,6 +29,43 @@ def _guard(ctx: RunContext[SessionDeps]) -> tuple[Any, str] | str:
     return service, str(task_id)
 
 
+async def create_task_plan(
+    ctx: RunContext[SessionDeps],
+    items: list[dict[str, str]],
+    reason: str = "",
+) -> str:
+    """在尚无生效基线时，由 agent 自主提交完整 v1 基线提案。
+
+    只有当前没有生效/待审批基线时可用；已有基线请改用 propose_plan_update。
+    默认生成 pending_approval，等待人工在任务规划面板批准；若任务显式开启
+    auto_approve_agent_plan，则自动批准并记录 approved_by=auto（基线仍不可变、
+    版本化，并锁定后续 agent 修改为提案）。producer/reviewer 角色与身份隔离
+    不在此处指定，仍由独立阶段规划与校验约束。
+
+    Args:
+        items: 完整计划条目数组，每项 {"title": 标题, "criteria": 完成判据(可选)}。
+        reason: 为什么提出这份完整规划（进入事件与审批界面）。
+    """
+    guarded = _guard(ctx)
+    if isinstance(guarded, str):
+        return guarded
+    service, task_id = guarded
+    try:
+        result = service.create_agent_baseline(
+            task_id, items=items, actor_session_id=ctx.deps.session_id, reason=reason,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _json({"status": "error", "error": str(exc)})
+    return _json({
+        "status": "ok",
+        "pending_approval": bool(result.get("pending_approval")),
+        "auto_approved": bool(result.get("auto_approved")),
+        "baseline": result.get("baseline"),
+        "event_seq": (result.get("event") or {}).get("seq"),
+        "plan": result,
+    })
+
+
 async def propose_plan_update(
     ctx: RunContext[SessionDeps],
     action: Literal["add", "revise", "drop"],
@@ -40,8 +77,9 @@ async def propose_plan_update(
 ) -> str:
     """向任务计划追加/修订/软删一条条目（agent 迭代，不直接改人工基线）。
 
-    人工基线永远不可变；若条目或基线被锁定，或 auto_accept=false，本次修改会
-    生成待人工审批的提案（plan.proposal_decided 后生效）。修改前请说明原因。
+    基线与条目不可变/版本化；若条目或基线被锁定，或 auto_accept=false，本次修改会
+    生成待人工审批的提案（plan.proposal_decided 后生效）。尚无基线时请先调用
+    create_task_plan（本工具会报错，不会绕过基线机制）。修改前请说明原因。
 
     Args:
         action: add / revise / drop。

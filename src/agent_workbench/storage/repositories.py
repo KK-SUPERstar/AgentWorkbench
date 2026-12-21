@@ -251,6 +251,7 @@ def _task(row: sqlite3.Row) -> Task:
         push_remote=(row["push_remote"] if "push_remote" in keys else None) or "origin",
         push_branch=row["push_branch"] if "push_branch" in keys else None,
         auto_push_on_pass=bool(row["auto_push_on_pass"]) if "auto_push_on_pass" in keys else False,
+        auto_approve_agent_plan=bool(row["auto_approve_agent_plan"]) if "auto_approve_agent_plan" in keys else False,
         created_at=row["created_at"], updated_at=row["updated_at"],
         started_at=row["started_at"], finished_at=row["finished_at"],
     )
@@ -1414,8 +1415,8 @@ class TaskRepository:
                     id, title, goal, status, owner_session_id, constraints_json,
                     budget_json, progress_json, acceptance_json, created_at, updated_at,
                     started_at, finished_at, repo_root, repo_required, push_remote, push_branch,
-                    auto_push_on_pass
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    auto_push_on_pass, auto_approve_agent_plan
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task.id, task.title, task.goal, task.status, task.owner_session_id,
@@ -1425,6 +1426,7 @@ class TaskRepository:
                     task.repo_root, 1 if task.repo_required else 0,
                     task.push_remote or "origin", task.push_branch,
                     1 if task.auto_push_on_pass else 0,
+                    1 if task.auto_approve_agent_plan else 0,
                 ),
             )
             for session_id in dict.fromkeys(session_ids or []):
@@ -1456,6 +1458,13 @@ class TaskRepository:
                auto_push_on_pass=?, updated_at=? WHERE id=?""",
             (repo_root, 1 if repo_required else 0, push_remote or "origin", push_branch,
              1 if auto_push_on_pass else 0, utc_now(), task_id),
+        )
+        return self.get(task_id)
+
+    def set_auto_approve_agent_plan(self, task_id: str, enabled: bool) -> Task | None:
+        self.db.execute(
+            "UPDATE tasks SET auto_approve_agent_plan=?, updated_at=? WHERE id=?",
+            (1 if enabled else 0, utc_now(), task_id),
         )
         return self.get(task_id)
 

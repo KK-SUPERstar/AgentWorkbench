@@ -66,6 +66,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const [draft, setDraft] = useState<DraftItem[]>([])
   const [rejecting, setRejecting] = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
+  const [rejectingBaseline, setRejectingBaseline] = useState(false)
+  const [baselineRejectReason, setBaselineRejectReason] = useState('')
   const [noDiffItemIds, setNoDiffItemIds] = useState<string[]>([])
 
   const [artifactStage, setArtifactStage] = useState<string | null>(null)
@@ -95,6 +97,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
     setRevertingCommit(null)
     setRevertReason('')
     setNoDiffItemIds([])
+    setRejectingBaseline(false)
+    setBaselineRejectReason('')
   }, [taskId])
 
   const stageData = stagesQuery.data
@@ -152,6 +156,17 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
 
   const planData = plan.data
   const baseline = planData?.baseline ?? null
+  const baselineStatus = baseline?.approval_status ?? 'approved'
+  const baselinePending = baselineStatus === 'pending_approval'
+  const baselineRejected = baselineStatus === 'rejected'
+  const baselineUsable = Boolean(baseline && !baselinePending && !baselineRejected)
+  const autoApproveAgentPlan = Boolean(planData?.auto_approve_agent_plan)
+  const approvalLabel = (status?: string) => (
+    status ? t(`planning.approvalStatus.${status}`) : t('planning.approvalStatus.approved')
+  )
+  const baselineSourceLabel = (source?: string) => (
+    source === 'agent' ? t('planning.baselineSourceAgent') : t('planning.baselineSourceHuman')
+  )
   const locked = Boolean(planData?.locked)
   const items = planData?.items ?? []
   const proposals = planData?.proposals ?? []
@@ -298,7 +313,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             <Button
               size="sm"
               variant="secondary"
-              disabled={busy || !baseline}
+              disabled={busy || !baseline || !baselineUsable}
               onClick={() => run(() => api.lockTaskPlan(taskId, { locked: !locked }), t('planning.saved'))}
             >
               {locked ? <LockOpen size={13} /> : <Lock size={13} />}
@@ -307,8 +322,23 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             <Button size="sm" variant="default" disabled={busy || locked} onClick={beginEdit}>
               <Pencil size={13} /> {t('planning.edit')}
             </Button>
+            <label className="flex items-center gap-1.5 text-[10px] text-fg-muted" title={t('planning.autoApproveAgentPlanHint')}>
+              <input
+                type="checkbox"
+                data-testid="auto-approve-agent-plan"
+                checked={autoApproveAgentPlan}
+                disabled={busy}
+                onChange={(event) => void run(
+                  () => api.setTaskPlanSettings(taskId, { auto_approve_agent_plan: event.target.checked }),
+                  t('planning.saved'),
+                )}
+              />
+              {t('planning.autoApproveAgentPlan')}
+            </label>
           </div>
         </div>
+
+        <p className="text-[10px] leading-relaxed text-fg-subtle">{t('planning.autoApproveAgentPlanHint')}</p>
 
         {error ? (
           <p className="rounded-md border border-danger/40 bg-danger-dim px-2.5 py-1.5 text-[11px] text-danger">{error}</p>
@@ -371,6 +401,91 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_290px]">
           {/* 主区：人类基线与 Agent 迭代合并视图 */}
           <div className="flex min-w-0 flex-col gap-3">
+            {baseline && baselinePending ? (
+              <div
+                data-testid="baseline-pending-panel"
+                className="rounded-lg border border-warning/40 bg-warning-dim px-3 py-3"
+              >
+                <p className="text-[12px] font-medium text-warning">
+                  {t('planning.agentBaselinePending', { version: baseline.version })}
+                </p>
+                <ul className="mt-2 flex flex-col gap-1.5">
+                  {(baseline.items ?? []).map((item) => (
+                    <li key={item.id} className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5">
+                      <div className="text-[12px] font-medium text-fg">{item.title}</div>
+                      {item.criteria ? <p className="mt-0.5 text-[11px] text-fg-muted">{item.criteria}</p> : null}
+                    </li>
+                  ))}
+                </ul>
+                {rejectingBaseline ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <input
+                      className={inputClass}
+                      data-testid="baseline-reject-reason"
+                      value={baselineRejectReason}
+                      placeholder={t('planning.reason')}
+                      onChange={(event) => setBaselineRejectReason(event.target.value)}
+                    />
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busy}
+                      onClick={() => {
+                        void run(
+                          () => api.decideTaskPlanBaseline(taskId, {
+                            decision: 'reject', reason: baselineRejectReason.trim(),
+                          }),
+                          t('planning.baselineRejected'),
+                        ).then((ok) => {
+                          if (ok) {
+                            setRejectingBaseline(false)
+                            setBaselineRejectReason('')
+                          }
+                        })
+                      }}
+                    >
+                      {t('planning.rejectBaseline')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setRejectingBaseline(false)}>
+                      <X size={12} />
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="default"
+                      disabled={busy}
+                      onClick={() => void run(
+                        () => api.decideTaskPlanBaseline(taskId, { decision: 'accept' }),
+                        t('planning.baselineApproved'),
+                      )}
+                    >
+                      {t('planning.approveBaseline')}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => {
+                        setBaselineRejectReason('')
+                        setRejectingBaseline(true)
+                      }}
+                    >
+                      {t('planning.rejectBaseline')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : null}
+            {baseline && baselineRejected ? (
+              <p
+                data-testid="baseline-rejected-panel"
+                className="rounded-md border border-danger/40 bg-danger-dim px-2.5 py-1.5 text-[11px] text-danger"
+              >
+                {t('planning.agentBaselineRejected', { version: baseline.version })}
+              </p>
+            ) : null}
             <div className="text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
               {t('planning.merged')}
             </div>
@@ -488,7 +603,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                 <ShieldCheck size={14} /> {t('planning.baseline')}
               </span>
               {baseline ? (
-                <Badge variant={locked ? 'warning' : 'neutral'} className="text-[10px]">
+                <Badge variant={locked ? 'warning' : 'success'} className="text-[10px]">
                   {t('planning.version', { version: baseline.version })}
                 </Badge>
               ) : null}
@@ -497,9 +612,20 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
               <p className="text-[11px] text-fg-subtle">{t('planning.empty')}</p>
             ) : (
               <>
-                <p className="text-[10px] text-fg-subtle">
-                  {baseline.created_by ?? 'human'} · {baseline.created_at ? formatTime(baseline.created_at) : ''}
-                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="neutral" className="text-[9px]">
+                    {baselineSourceLabel(baseline.source)}
+                  </Badge>
+                  <Badge
+                    variant={baselinePending ? 'warning' : baselineRejected ? 'danger' : 'success'}
+                    className="text-[9px]"
+                  >
+                    {approvalLabel(baselineStatus)}
+                  </Badge>
+                  <span className="text-[10px] text-fg-subtle">
+                    {baseline.created_by ?? 'human'} · {baseline.created_at ? formatTime(baseline.created_at) : ''}
+                  </span>
+                </div>
                 <ul className="flex flex-col gap-2">
                   {(baseline.items ?? []).map((item) => (
                     <li key={item.id} className="rounded-md border border-border bg-surface-1 px-2.5 py-2">
@@ -507,7 +633,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         <span className="text-[12px] font-medium text-fg">{item.title}</span>
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || !baselineUsable}
                           aria-label={item.locked ? t('planning.unlock') : t('planning.lock')}
                           className="shrink-0 text-fg-subtle hover:text-fg disabled:opacity-40"
                           onClick={() => void run(() => api.lockTaskPlan(taskId, { locked: !item.locked, item_id: item.id }), t('planning.saved'))}
@@ -516,7 +642,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         </button>
                       </div>
                       {item.criteria ? <p className="mt-1 text-[11px] leading-relaxed text-fg-muted">{item.criteria}</p> : null}
-                      {!stageData?.has_stage_plan ? (
+                      {!stageData?.has_stage_plan && baselineUsable ? (
                         <label className="mt-1.5 flex items-center gap-1.5 text-[10px] text-fg-subtle">
                           <input
                             type="checkbox"
@@ -544,7 +670,9 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                   {history.map((entry) => (
                     <li key={entry.id} className="flex items-center justify-between gap-2 text-[10px] text-fg-subtle">
                       <span>{t('planning.version', { version: entry.version })}{entry.is_current ? ' · current' : ''}</span>
-                      <span>{entry.item_count ?? 0} 项 · {entry.locked ? t('planning.locked') : t('planning.unlocked')}</span>
+                      <span>
+                        {entry.item_count ?? 0} 项 · {baselineSourceLabel(entry.source)} · {approvalLabel(entry.approval_status)}
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -569,7 +697,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             <Button
               size="sm"
               variant="default"
-              disabled={busy || items.length === 0 || !canPlanStages}
+              disabled={busy || items.length === 0 || !canPlanStages || !baselineUsable}
               title={canPlanStages ? undefined : t('planning.independentReviewerRequired')}
               onClick={() => void run(
                 () => api.setTaskStages(taskId, {

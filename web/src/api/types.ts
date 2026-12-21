@@ -310,6 +310,9 @@ export interface PlanBaseline {
   created_at?: string
   locked?: boolean
   is_current?: boolean
+  source?: 'human' | 'agent' | string
+  approval_status?: 'approved' | 'pending_approval' | 'rejected' | string
+  approved_by?: string
 }
 
 export interface PlanBaselineHistoryEntry {
@@ -320,6 +323,9 @@ export interface PlanBaselineHistoryEntry {
   locked?: boolean
   is_current?: boolean
   item_count?: number
+  source?: 'human' | 'agent' | string
+  approval_status?: 'approved' | 'pending_approval' | 'rejected' | string
+  approved_by?: string
 }
 
 export interface PlanEvent {
@@ -344,6 +350,7 @@ export interface TaskPlan {
   proposals: PlanItem[]
   superseded: PlanItem[]
   locked: boolean
+  auto_approve_agent_plan?: boolean
   plan_events: PlanEvent[]
 }
 
