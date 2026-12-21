@@ -275,6 +275,20 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
         if (sessionId) invalidate(qk.session(sessionId), 100)
         return
       }
+      case 'context_manager': {
+        const status = asString(data.status)
+        if (status === 'compaction_audit_warning') {
+          invalidate(qk.contextManagerSettings, 150)
+          store().pushToast({
+            kind: 'warning',
+            title: '上下文压缩审计告警',
+            detail: Array.isArray(data.warnings) ? data.warnings.join(', ') : asString(data.error) ?? undefined,
+          })
+        } else if (status === 'compaction_snapshot_ready') {
+          invalidate(qk.contextManagerSettings, 150)
+        }
+        return
+      }
       case 'workspace_required': {
         if (sessionId) store().setWorkspacePrompt(sessionId)
         return

@@ -124,6 +124,7 @@ class PydanticAIAdapter(AgentAdapter):
         self._last_error = None
         self._emitted_output = False
         self._status = "running"
+        self.deps.active_user_message = message
         self._task = asyncio.create_task(self._run(message), name=f"adapter-{self.session.id}")
 
     # -- classification / side-effect bridge ------------------------------

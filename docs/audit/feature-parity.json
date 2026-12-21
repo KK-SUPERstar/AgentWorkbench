@@ -138,6 +138,18 @@
   },
   {
    "method": "GET",
+   "path": "/harness/context-manager/settings",
+   "kind": "status",
+   "ui": "web/src/features/settings/ContextManagerTab.tsx"
+  },
+  {
+   "method": "PUT",
+   "path": "/harness/context-manager/settings",
+   "kind": "configuration",
+   "ui": "web/src/features/settings/ContextManagerTab.tsx"
+  },
+  {
+   "method": "GET",
    "path": "/harness/guard/settings",
    "kind": "status",
    "ui": "frontend/lib/ui/pages/settings_page.dart"

@@ -253,6 +253,31 @@ class ObservabilityMixin:
                 "truncated_total": int(counters.get("context_budget.truncated_total", 0)),
                 "last_audit": meta.get("context_budget.last_audit"),
             },
+            "compaction": {
+                "runs_total": int(counters.get("compaction.runs_total", 0)),
+                "tokens_before_total": int(counters.get("compaction.tokens_before_total", 0)),
+                "tokens_after_total": int(counters.get("compaction.tokens_after_total", 0)),
+                "fallback_total": int(counters.get("compaction.fallbacks_total", 0)),
+                "external_attempts_total": int(counters.get("compaction.external_attempts_total", 0)),
+                "external_failures_total": int(counters.get("compaction.external_failures_total", 0)),
+                "background_completed_total": int(counters.get("compaction.background_completed_total", 0)),
+                "background_failures_total": int(counters.get("compaction.background_failures_total", 0)),
+                "background_applied_total": int(counters.get("compaction.background_applied_total", 0)),
+                "turn_boundary_forced_total": int(counters.get("compaction.turn_boundary_forced_total", 0)),
+                "switch_latency_ms": self.metrics.timing_summary("compaction.switch_latency_ms"),
+                "force_switch_ms": self.metrics.timing_summary("compaction.force_switch_ms"),
+                "background_ms": self.metrics.timing_summary("compaction.background_ms"),
+                "last_fraction_permille": int(gauges.get("compaction.last_fraction_permille", 0)),
+                "last_tokens_before": int(gauges.get("compaction.last_tokens_before", 0)),
+                "last_tokens_after": int(gauges.get("compaction.last_tokens_after", 0)),
+                "last_audit": meta.get("compaction.last_audit"),
+                "last_pressure": meta.get("compaction.last_pressure"),
+                "manager": (
+                    self.context_manager.snapshot()
+                    if getattr(self, "context_manager", None) is not None
+                    else None
+                ),
+            },
             "turns": {
                 "duration_ms": self.metrics.timing_summary("turn.duration_ms"),
             },

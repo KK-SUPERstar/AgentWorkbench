@@ -82,15 +82,29 @@ def build_agent(
     if hooks is not None:
         capabilities.append(hooks)
 
-    # Reuse the official compaction stack: cheap tool-result clearing first,
-    # then an LLM summary only when the history is still near the window.
+    # 复用官方 TieredCompaction（工具配对保留/首条用户消息保留），
+    # 只替换 SummarizingCompaction 的执行者：ContextManager 负责稳定历史段、
+    # 原文重建、pin 注入与审计；关闭 ContextManager 时退回现状。
+    ctx_manager = getattr(deps, "context_manager", None)
+    ctx_settings = ctx_manager.get_settings() if ctx_manager is not None else None
+    if ctx_manager is not None and ctx_settings is not None and ctx_settings.enabled:
+        summarizing = ctx_manager.build_strategy(
+            active_message=str(getattr(deps, "active_user_message", "") or ""),
+            switch_point="model_request_gap",
+        )
+        target_fraction = float(ctx_settings.compact_fraction)
+    else:
+        summarizing = SummarizingCompaction(
+            keep_messages=12, preserve_first_user_message=True, incremental=False,
+        )
+        target_fraction = 0.75
     capabilities.append(
         TieredCompaction(
             tiers=[
                 ClearToolResults(keep_pairs=3),
-                SummarizingCompaction(keep_messages=12, preserve_first_user_message=True),
+                summarizing,
             ],
-            target_fraction=0.75,
+            target_fraction=target_fraction,
             context_window=max(8_000, int(model_config.context_limit)),
         )
     )
@@ -280,6 +294,13 @@ def build_agent(
             )
         relay_lines.append("</collaboration-intent>\n")
         instructions += "\n".join(relay_lines)
+    if str(getattr(deps, "pinned_facts", "") or "").strip():
+        instructions += (
+            "\n" + str(deps.pinned_facts).strip() + "\n"
+            "Pinned facts come from runtime tables (open signals, goals, done-criteria, "
+            "written paths, verification results). Treat them as authoritative alongside "
+            "raw tool results; if a compressed summary conflicts with them, pinned facts win.\n"
+        )
     if deps.memory_context.strip():
         instructions += (
             "\n<project-and-shared-memory>\n"

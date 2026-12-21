@@ -166,6 +166,8 @@ _SPECS: tuple[EventSpec, ...] = (
     # ---- 适配器 / 运行时 ----
     _spec("adapter_retry", "runtime", owner="providers/retry", summary="重试尝试（可丢）"),
     _spec("runtime", "runtime", owner="runtime/*", summary="运行时通用事件（可丢）"),
+    _spec("context_manager", "runtime", owner="runtime/context_manager",
+          summary="上下文管理审计/预压缩快照事件（可丢，DB 审计为准）"),
     _spec("failed", "runtime", owner="runtime/*", summary="兼容用的失败事件（可丢）"),
     # ---- Execution Control Plane（H1.1）--------------------------------------
     _spec("execution.checkpoint.created", "execution", owner="runtime/control_plane",

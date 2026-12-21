@@ -631,3 +631,65 @@ export interface BudgetDecisionEnvelope {
   }
   reason: string
 }
+
+export interface CompactionAudit {
+  kind: 'compaction_audit'
+  session_id: string
+  turn_id: string
+  executor: string
+  fallback_used: boolean
+  fallback_reason?: string
+  tokens_before: number
+  tokens_after: number
+  saved_tokens: number
+  duration_ms: number
+  source_watermark: number
+  source_message_count: number
+  transcript_truncated: boolean
+  pinned_hash: string
+  switch_point: string
+  stable_only: boolean
+  incremental: boolean
+  summary_chars: number
+  warnings: string[]
+  ok: boolean
+  recorded_at: string
+}
+
+export interface CompactionMetrics {
+  runs_total?: number
+  tokens_before_total?: number
+  tokens_after_total?: number
+  fallback_total?: number
+  external_attempts_total?: number
+  external_failures_total?: number
+  background_completed_total?: number
+  background_failures_total?: number
+  background_applied_total?: number
+  turn_boundary_forced_total?: number
+  switch_latency_ms?: { count: number; avg: number; p50: number; p95: number; p99: number; max: number }
+  force_switch_ms?: { count: number; avg: number; p50: number; p95: number; p99: number; max: number }
+  last_fraction_permille?: number
+  last_audit?: CompactionAudit | null
+  last_pressure?: Record<string, unknown> | null
+  manager?: Record<string, unknown> | null
+}
+
+export interface ContextManagerSettings {
+  enabled: boolean
+  executor: 'builtin' | 'external'
+  pre_fraction: number
+  snapshot_fraction: number
+  compact_fraction: number
+  force_fraction: number
+  keep_messages: number
+  pinned_max_tokens: number
+  external_base_url: string
+  external_model: string
+  external_api_key_env: string
+  external_timeout_s: number
+  cooldown_seconds: number
+  max_transcript_chars: number
+  external_api_key_configured?: boolean
+  metrics?: CompactionMetrics
+}

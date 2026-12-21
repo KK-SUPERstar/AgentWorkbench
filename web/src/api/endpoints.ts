@@ -4,6 +4,7 @@ import type {
   BudgetRequest,
   CollabEdge,
   Collaboration,
+  ContextManagerSettings,
   Delivery,
   ExecutionCheckpoint,
   ExecutionControlStatus,
@@ -366,6 +367,9 @@ export const api = {
     http.put(`/harness/settings/${engine}`, { key, value }),
   harnessTools: () => http.get<Json>('/harness/tools'),
   harnessIndex: (sessionId: string) => http.get<Json>(`/harness/index/${sessionId}`),
+  contextManagerSettings: () => http.get<ContextManagerSettings>('/harness/context-manager/settings'),
+  updateContextManagerSettings: (body: Partial<ContextManagerSettings>) =>
+    http.put<ContextManagerSettings>('/harness/context-manager/settings', body),
 
   // ---- Execution Control Plane (H4) ----
   taskBudget: (id: string) => http.get<TaskBudgetSnapshot>(`/tasks/${id}/budget`),

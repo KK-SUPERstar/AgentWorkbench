@@ -87,6 +87,10 @@ class RuntimeManager(
             repo, self.budget_accounts, self.progress, self.policy_engine,
         )
         self._init_observability(max_concurrent_inference)
+        from agent_workbench.runtime.context_manager import ContextManager
+        self.context_manager = ContextManager(
+            repo, event_bus=event_bus, metrics=self.metrics,
+        )
         self.deleting_sessions = {
             row["session_id"] for row in repo.db.query(
                 "SELECT session_id FROM session_deletions WHERE completed_at IS NULL"

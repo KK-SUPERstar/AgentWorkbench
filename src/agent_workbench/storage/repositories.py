@@ -1936,6 +1936,14 @@ class ExternalEffectRepository:
         )
         return [_external_effect(r) for r in rows]
 
+    def list_recent_for_session(self, session_id: str, limit: int = 20) -> list[ExternalEffect]:
+        rows = self.db.query(
+            "SELECT * FROM external_effects WHERE session_id=? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (session_id, max(1, int(limit))),
+        )
+        return [_external_effect(r) for r in reversed(rows)]
+
     def count_uncertain(self, session_ids: list[str] | None = None) -> int:
         """待人工核验的不确定外部副作用数量（A05 恢复闸门）。
 

@@ -389,6 +389,17 @@ class ExecutionPipeline:
             for key, value in (group_tool_policy.get("permissions") or {}).items():
                 effective_permissions[str(key)] = bool(value)
 
+        ctx_manager = getattr(self.manager, "context_manager", None)
+        pinned_facts = ""
+        if ctx_manager is not None:
+            try:
+                pinned_facts = ctx_manager.build_pinned_block(
+                    session.id, turn_id=turn.id, group_id=group.id if group is not None else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.event_bus.emit(
+                    "error", self.session_id, message=f"pinned facts 抽取失败：{redact(str(exc))}",
+                )
         deps = SessionDeps(
             session_id=session.id,
             session_name=session.name,
@@ -419,6 +430,8 @@ class ExecutionPipeline:
             relay_collaboration_id=relay_collaboration_id,
             group_tool_policy=group_tool_policy,
             canvas_service=getattr(self.manager, "canvas_service", None),
+            context_manager=ctx_manager,
+            pinned_facts=pinned_facts,
         )
         # 结构化意图审计：把本轮实际注入的总目标 / 成员意图 / 本轮 ask /
         # 完成判据写入 context_manifests.intent_audit_json；结构化意图缺
@@ -453,6 +466,16 @@ class ExecutionPipeline:
             else await self.conversations.load(session.id)
         )
         host._guard = self.build_guard(turn)
+        if conversation is not None and ctx_manager is not None:
+            try:
+                await ctx_manager.before_turn(
+                    session_id=session.id, turn_id=turn.id, conversation=conversation,
+                    model_config=model_config, api_key=api_key, deps=deps,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.event_bus.emit(
+                    "error", self.session_id, message=f"turn 边界上下文整理失败：{redact(str(exc))}",
+                )
         adapter = create_adapter(
             session.adapter_type,
             session=session,
@@ -541,6 +564,17 @@ class ExecutionPipeline:
                 await self.conversations.save(final_result)
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit("error", self.session_id, message=f"会话历史保存失败：{redact(str(exc))}")
+        if ctx_manager is not None and conversation is not None:
+            try:
+                turn_conversation = getattr(final_result, "conversation", None) or conversation
+                await ctx_manager.after_turn(
+                    session_id=session.id, conversation=turn_conversation,
+                    model_config=model_config, api_key=api_key, deps=deps,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.event_bus.emit(
+                    "error", self.session_id, message=f"turn 结束后上下文预压缩调度失败：{redact(str(exc))}",
+                )
         if self.memory is not None and turn.task_id:
             try:
                 await self.memory.append_task_handoff(

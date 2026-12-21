@@ -60,3 +60,7 @@ class SessionDeps:
     group_tool_policy: dict[str, Any] | None = None
     # 画布服务（G4：AI 工具与 HTTP 共用同一 CanvasService 状态机）。
     canvas_service: Any | None = None
+    # ContextManager：Runtime 管理的上下文服务（pin 注入 + 压缩执行器）。
+    context_manager: Any | None = None
+    pinned_facts: str = ""
+    active_user_message: str = ""

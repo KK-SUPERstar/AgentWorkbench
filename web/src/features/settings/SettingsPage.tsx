@@ -36,10 +36,11 @@ import {
 } from '../../components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { runtimeKeyLabel, formatJson } from './settings-utils'
+import { ContextManagerTab } from './ContextManagerTab'
 
 export function SettingsPage() {
   const t = useT()
-  const [tab, setTab] = useState<'models' | 'agents' | 'accounts' | 'runtime'>('models')
+  const [tab, setTab] = useState<'models' | 'agents' | 'accounts' | 'context' | 'runtime'>('models')
   return (
     <div className="flex h-full flex-col">
       <header className="border-b border-border px-[var(--page-pad)] py-3">
@@ -57,6 +58,7 @@ export function SettingsPage() {
           <TabsTrigger value="models">{t('settings.tab.models')}</TabsTrigger>
           <TabsTrigger value="agents">{t('settings.tab.agents')}</TabsTrigger>
           <TabsTrigger value="accounts">{t('settings.tab.accounts')}</TabsTrigger>
+          <TabsTrigger value="context">{t('settings.tab.context')}</TabsTrigger>
           <TabsTrigger value="runtime">{t('settings.tab.runtime')}</TabsTrigger>
         </TabsList>
         <TabsContent value="models" className="min-h-0 flex-1">
@@ -67,6 +69,9 @@ export function SettingsPage() {
         </TabsContent>
         <TabsContent value="accounts" className="min-h-0 flex-1">
           <AccountsTab />
+        </TabsContent>
+        <TabsContent value="context" className="min-h-0 flex-1">
+          <ContextManagerTab />
         </TabsContent>
         <TabsContent value="runtime" className="min-h-0 flex-1">
           <RuntimeTab />

@@ -66,6 +66,7 @@ export const qk = {
   guardEvents: (sessionId?: string) => ['guard-events', sessionId ?? 'all'] as const,
   harnessTools: ['harness-tools'] as const,
   harnessSettings: (engine: string) => ['harness-settings', engine] as const,
+  contextManagerSettings: ['context-manager-settings'] as const,
 }
 
 export function useSessions(includeArchived = false) {
@@ -605,6 +606,14 @@ export function useGuardEvents(sessionId?: string) {
 
 export function useHarnessTools() {
   return useQuery({ queryKey: qk.harnessTools, queryFn: () => api.harnessTools(), staleTime: 60_000 })
+}
+
+export function useContextManagerSettings() {
+  return useQuery({
+    queryKey: qk.contextManagerSettings,
+    queryFn: () => api.contextManagerSettings(),
+    staleTime: 10_000,
+  })
 }
 
 export function useSessionDetail(id: string | null) {

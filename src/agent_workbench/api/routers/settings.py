@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from agent_workbench.api.deps import get_log, get_service
 from agent_workbench.api.schemas import HarnessSettingPayload, SettingPayload
@@ -98,3 +98,39 @@ async def harness_tools(service: AppService = Depends(get_service)) -> dict:
 async def harness_index(session_id: str, service: AppService = Depends(get_service)) -> dict:
     """Index coverage plus the live background-build state for a session."""
     return to_jsonable(service.harness_index_status(session_id))
+
+
+# ---- context manager (Runtime 管理的上下文服务) --------------------------
+def _context_manager(service: AppService):
+    runtime = getattr(service, "runtime", None)
+    manager = getattr(runtime, "context_manager", None)
+    if manager is not None:
+        return manager
+    from agent_workbench.runtime.context_manager import ContextManager
+
+    return ContextManager(service.repo)
+
+
+@router.get("/harness/context-manager/settings")
+async def context_manager_settings(service: AppService = Depends(get_service)) -> dict:
+    manager = _context_manager(service)
+    runtime = getattr(service, "runtime", None)
+    payload = manager.get_settings().public_dict()
+    if runtime is not None and hasattr(runtime, "metrics_snapshot"):
+        payload["metrics"] = runtime.metrics_snapshot().get("compaction", {})
+    return to_jsonable(payload)
+
+
+@router.put("/harness/context-manager/settings")
+async def update_context_manager_settings(
+    payload: dict,
+    service: AppService = Depends(get_service),
+    log=Depends(get_log),
+) -> dict:
+    manager = _context_manager(service)
+    try:
+        updated = manager.update_settings(dict(payload or {}))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log.write("audit", "context_manager_settings_updated", fields=sorted((payload or {}).keys()))
+    return to_jsonable(updated)
