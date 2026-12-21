@@ -840,6 +840,28 @@ def test_force_blocked_maps_to_actionable_error():
     assert any("直接重试" in s for s in err.suggestions_zh)
 
 
+def test_cooldown_still_over_limit_error_carries_remaining_seconds_and_explanation():
+    """冷却期内静默重复 toast，但本次调用返回必须带原因 + 冷却剩余秒数。"""
+    from agent_workbench.runtime.context_manager import ContextForceBlockedError
+    from agent_workbench.runtime.turn_lifecycle import _classify_runtime_error
+
+    exc = ContextForceBlockedError(
+        "上下文仍超过强制保护阈值，当前处于阻断冷却期（剩余约 43 秒）；本轮未调用模型",
+        reason="cooldown_still_over_limit",
+        retry_after_s=42.2,
+        tokens=9500,
+    )
+    assert exc.reason == "cooldown_still_over_limit" and exc.retry_after_s == pytest.approx(42.2)
+    err = _classify_runtime_error(
+        exc, SimpleNamespace(provider="deepseek", model_id="deepseek-chat"),
+        session_id="s1", turn_id="t2",
+    )
+    assert err.code == "context_force_blocked"
+    assert "冷却剩余约 43 秒" in err.explanation_zh
+    assert "不重复" in err.message_raw or "剩余约 43 秒" in err.message_raw
+    assert "明确反馈" in err.explanation_zh
+
+
 def test_static_budget_375_percent_boundary_and_documented_small_window_floor():
     """2000 窗口 25%+12.5% = 37.5% 精确成立；<2000 时 R-03 下限 500 先于比例。"""
     from agent_workbench.runtime.context_budget import memory_budget_tokens, pinned_budget_tokens

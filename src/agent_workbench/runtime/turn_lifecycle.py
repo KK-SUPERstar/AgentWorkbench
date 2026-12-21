@@ -398,6 +398,23 @@ def _classify_runtime_error(
     from agent_workbench.runtime.context_manager import ContextForceBlockedError
 
     if isinstance(exc, ContextForceBlockedError):
+        reason = str(getattr(exc, "reason", "") or "")
+        retry_after_s = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+        cooldown_left = int(retry_after_s + 0.999) if retry_after_s > 0 else 0
+        if reason == "cooldown_still_over_limit":
+            explanation = (
+                "上下文仍达到 90% 强制保护阈值，且当前处于上一次阻断后的冷却期；"
+                f"为避免溢出，本轮继续阻止模型调用（冷却剩余约 {cooldown_left} 秒），未产生模型输出。"
+                "冷却期内不会重复弹全局阻断提示，但本次请求会直接返回本错误作为明确反馈。"
+            )
+        else:
+            explanation = (
+                "上下文达到 90% 强制保护阈值，本轮强制压缩失败或压缩后仍超阈值；"
+                "系统已阻止本轮模型调用以防溢出，未产生模型输出。随后进入阻断冷却期，"
+                "避免每条新消息都重复触发注定失败的压缩。"
+            )
+            if cooldown_left > 0:
+                explanation += f"（阻断冷却剩余约 {cooldown_left} 秒）"
         return build_catalog_error(
             "ContextLength",
             code="context_force_blocked",
@@ -406,11 +423,7 @@ def _classify_runtime_error(
             model=getattr(model_config, "model_id", None),
             session_id=session_id,
             turn_id=turn_id,
-            explanation_zh=(
-                "上下文达到 90% 强制保护阈值，本轮强制压缩失败或压缩后仍超阈值；"
-                "系统已阻止本轮模型调用以防溢出，未产生模型输出。随后进入阻断冷却期，"
-                "避免每条新消息都重复触发注定失败的压缩。"
-            ),
+            explanation_zh=explanation,
             suggestions_zh=[
                 "直接重试：冷却期结束后下一轮会在 turn 边界自动重新尝试强制压缩",
                 "在 设置 → 上下文管理 开启「暂停自动压缩」止损；保存任意设置会立即重置冷却",

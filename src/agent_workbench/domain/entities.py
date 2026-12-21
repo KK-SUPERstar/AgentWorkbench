@@ -317,6 +317,7 @@ class Task:
     repo_required: bool = False
     push_remote: str = "origin"
     push_branch: str | None = None
+    auto_push_on_pass: bool = False
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
     started_at: str | None = None

@@ -138,6 +138,40 @@ def baseline_integrity_check(
     }
 
 
+def validate_stage_role_assignment(
+    *,
+    stage_id: str,
+    producer_session_id: str | None,
+    reviewer_session_id: str | None,
+    allowed_session_ids: set[str] | None = None,
+    require_reviewer: bool = False,
+) -> str | None:
+    """Shared validation for stage role assignment (plan_stages / plan_stages_from_baseline).
+
+    - producer 与 reviewer/verifier 不能是同一 session（verifier 是 reviewer mode）；
+    - 若提供 ``allowed_session_ids``，producer/reviewer 必须存在且属于本任务/群组，
+      避免 plan_stages 写入悬空引用直到 review.requested 投递才失败。
+    返回错误文本；合法返回 None（调用方转 PlanningError / ValueError）。
+    """
+    producer = str(producer_session_id or "").strip() or None
+    reviewer = str(reviewer_session_id or "").strip() or None
+    prefix = f"阶段 {stage_id} 的" if stage_id else ""
+    if require_reviewer and not reviewer:
+        return f"{prefix}需要独立的 reviewer/verifier 会话"
+    if producer and reviewer and producer == reviewer:
+        return (
+            f"{prefix} producer 与 reviewer/verifier 不能是同一会话（{producer}），"
+            "请分配独立审阅会话"
+        )
+    if allowed_session_ids is not None:
+        allowed = {str(s) for s in allowed_session_ids}
+        if producer and producer not in allowed:
+            return f"{prefix} producer 会话不存在或不属于本任务/群组：{producer}"
+        if reviewer and reviewer not in allowed:
+            return f"{prefix} reviewer/verifier 会话不存在或不属于本任务/群组：{reviewer}"
+    return None
+
+
 def validate_stage_roles_policy(stage_roles: dict[str, Any] | None) -> str | None:
     """Reject a single member's stage_roles that combine producer with an audit role.
 
@@ -293,14 +327,28 @@ def evaluate_causal_consistency(
             "changed_paths_error": reason,
             "declared_changed_paths": declared_changed_paths,
         }
-    elif not changed_paths:
-        within_ok = False
+    elif not changed_paths and bool(artifact.get("changed_paths_empty")):
+        # 合法空提交：commit 可解析且 git diff 成功但无文件改动；无越界改动可言，
+        # 是否真正响应 ask 留给 responds_to_ask 判断（不把合法空提交与“算不出 diff”混为一谈）。
+        within_ok = True
         within_detail = (
-            "阶段声明了 scope_paths，但系统 commit diff 为空，无法证明改动位于 scope 内"
+            "commit 已解析且系统 git diff 成功但为空（无文件改动的空提交）；"
+            "within_scope 无越界改动，但是否有效交付仍需 responds_to_ask/exit_criteria 判定"
         )
         within_evidence = {
             "scope_checked": True, "scope_paths": scope_paths, "changed_paths": [],
-            "changed_paths_source": "git_diff",
+            "empty_diff": True, "changed_paths_source": "git_diff",
+            "declared_changed_paths": declared_changed_paths,
+        }
+    elif not changed_paths:
+        within_ok = False
+        within_detail = (
+            "阶段声明了 scope_paths，但系统 commit diff 为空且无法确认 commit 是否可解析/为空提交，"
+            "无法证明改动位于 scope 内"
+        )
+        within_evidence = {
+            "scope_checked": True, "scope_paths": scope_paths, "changed_paths": [],
+            "empty_diff": False, "changed_paths_source": "git_diff",
             "declared_changed_paths": declared_changed_paths,
         }
     else:

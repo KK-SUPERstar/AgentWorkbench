@@ -49,7 +49,24 @@ COMPACTION_AUDIT_STEP = 901
 
 
 class ContextForceBlockedError(RuntimeError):
-    """上下文达到 force 阈值且强制压缩失败/仍超阈值：本 turn 禁止发起模型调用。"""
+    """上下文达到 force 阈值且强制压缩失败/仍超阈值：本 turn 禁止发起模型调用。
+
+    可选属性（由 execution_pipeline 填入）让上层能区分「压缩失败」与
+    「冷却期内仍超限」，并把冷却剩余秒数直接展示给调用方/用户。
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        reason: str = "",
+        retry_after_s: float = 0.0,
+        tokens: int | None = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.retry_after_s = float(retry_after_s or 0.0)
+        self.tokens = tokens
 
 SUMMARY_PROMPT = """\
 You maintain a rebuildable context cache for a long-running engineering agent.

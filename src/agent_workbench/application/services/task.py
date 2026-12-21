@@ -277,6 +277,7 @@ class TaskService(ServiceBase):
             repo_required=bool(required) if required is not None else False,
             push_remote=str(payload.get("push_remote") or "origin"),
             push_branch=payload.get("push_branch"),
+            auto_push_on_pass=bool(payload.get("auto_push_on_pass", False)),
         )
         return {**result, "push_gate": self._push_gate.inspect(task_id)}
 

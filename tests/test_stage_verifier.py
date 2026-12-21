@@ -654,6 +654,80 @@ def test_group_ops_set_member_policy_rejects_stage_role_conflict(tmp_path: Path)
     assert ops.set_member_policy("g1", "s2", stage_roles={"role": "verifier", "roles": ["verifier"]})["stage_roles"]["role"] == "verifier"
 
 
+def test_causal_within_scope_distinguishes_verified_empty_commit_from_unresolvable_diff(tmp_path: Path):
+    """合法空提交：commit 可解析且 git diff 成功为空 → within_scope 通过且标记 empty_diff；
+    不可解析 commit / 算不出 diff 仍 fail-closed。"""
+    ws = tmp_path / "ws-empty"
+    ws.mkdir(parents=True, exist_ok=True)
+    _git(ws, "init")
+    empty_sha = _git_commit(ws, {}, "empty commit")
+    base_slice = {
+        "stage_id": "st1", "revision": 1, "scope_paths": ["src/calc.py"],
+        "artifact": {
+            "event_id": "evt_art", "revision": 1, "ref": "artifact://empty",
+            "commit_sha": empty_sha, "intent_ref": "sevt_unlock_1",
+            "changed_paths": [], "changed_paths_error": "", "changed_paths_source": "git_diff",
+            "changed_paths_empty": True, "declared_changed_paths": [],
+        },
+        "trigger": {"event_id": "sevt_unlock_1", "kind": "rework.requested", "seq": 1},
+        "allowed_intent_refs": ["sevt_unlock_1"], "artifact_history": [],
+        "last_reject": None, "last_unlock": {"seq": 1, "kind": "rework.requested"},
+    }
+    causal = evaluate_causal_consistency(base_slice, _causal(True))
+    within = {c["name"]: c for c in causal["checks"]}["within_scope"]
+    assert within["ok"] is True and within["evidence"]["empty_diff"] is True
+    assert "空提交" in within["detail"]
+
+    # 不可解析/缺失 commit 仍 fail closed
+    bad = json.loads(json.dumps(base_slice))
+    bad["artifact"].update({
+        "commit_sha": None, "changed_paths_empty": False, "changed_paths_error": "commit_sha 格式非法",
+    })
+    bad_causal = evaluate_causal_consistency(bad, _causal(True))
+    bad_within = {c["name"]: c for c in bad_causal["checks"]}["within_scope"]
+    assert bad_within["ok"] is False and bad_within["evidence"]["empty_diff"] is False
+
+    # _git_changed_paths 对真实空提交返回 ([] , "", True)，对非法 sha 返回 error+False
+    repo2, svc2, *_ = _setup(tmp_path, with_workspace=True)
+    paths, error, verified_empty = svc2._git_changed_paths(empty_sha, ws)
+    assert paths == [] and error == "" and verified_empty is True
+    paths2, error2, verified_empty2 = svc2._git_changed_paths("deadbeef" * 5, ws)
+    assert paths2 == [] and error2 and verified_empty2 is False
+    paths3, error3, verified_empty3 = svc2._git_changed_paths("bad sha", ws)
+    assert paths3 == [] and "格式非法" in error3 and verified_empty3 is False
+
+
+@pytest.mark.asyncio
+async def test_stage_role_membership_reference_integrity_shared_across_plan_paths(tmp_path: Path):
+    """reviewer_session_id 必须存在且属于本任务/群组；两条写入路径共用同一校验。"""
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    model = repo.models.get("m1")
+    repo.sessions.create(Session(
+        id="s_out", name="outsider", model_config_id=model.id,
+        model_snapshot=model.snapshot(), workspace_path=str(ws),
+        permissions={"read": True, "write": False, "terminal": False},
+    ))
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"}])
+
+    bad = _stages()
+    bad[0]["reviewer_session_id"] = "s_out"
+    with pytest.raises(PlanningError, match="不存在或不属于本任务/群组"):
+        await svc.plan_stages("t1", bad)
+    bad2 = _stages()
+    bad2[0]["reviewer_session_id"] = "s_missing"
+    with pytest.raises(PlanningError, match="不存在或不属于本任务/群组"):
+        await svc.plan_stages("t1", bad2)
+
+    # plan_stages_from_baseline 同样在配置阶段拒绝任务外/不存在的会话
+    with pytest.raises(PlanningError, match="不存在或不属于本任务/群组"):
+        await svc.plan_stages_from_baseline("t1", reviewer_session_id="s_out")
+    with pytest.raises(PlanningError, match="不存在或不属于本任务/群组"):
+        await svc.plan_stages_from_baseline("t1", reviewer_session_id="s_missing")
+    # 合法任务内会话仍可生成（证明校验没有误伤正常路径）
+    ok = await svc.plan_stages_from_baseline("t1")
+    assert ok["events"][0]["kind"] == "stage.planned"
+
+
 def test_scan_conflicts_script_detects_legacy_producer_verifier(tmp_path: Path):
     import sqlite3
     import subprocess
@@ -674,6 +748,12 @@ def test_scan_conflicts_script_detects_legacy_producer_verifier(tmp_path: Path):
             "replay_json, report_json, actor_session_id, created_at) "
             "VALUES ('vr1', 't1', 'st_old', 1, 'pass', 'pass', 1, 'self', '[]', '[]', '{}', '{}', 's1', '2026-12-22T00:00:00Z')"
         )
+        conn.execute(
+            "INSERT INTO verification_reports (id, task_id, stage_id, revision, decision, "
+            "requested_decision, objective_passed, summary, checks_json, suggestions_json, "
+            "replay_json, report_json, actor_session_id, created_at) "
+            "VALUES ('vr_missing', 't1', 'st_old', 2, 'pass', 'pass', 1, 'legacy no actor', '[]', '[]', '{}', '{}', NULL, '2026-12-22T00:00:00Z')"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -688,6 +768,10 @@ def test_scan_conflicts_script_detects_legacy_producer_verifier(tmp_path: Path):
     kinds = {item["kind"] for item in data["items"]}
     assert "producer=reviewer/verifier_config" in kinds
     assert "producer=verifier_report_actor" in kinds
+    assert "verifier_actor_missing" in kinds
+    missing = [i for i in data["items"] if i["kind"] == "verifier_actor_missing"][0]
+    assert missing["legacy_passed"] is True
+    assert missing["gate_reason_code"] == "verifier_actor_missing"
     legacy = [i for i in data["items"] if i["kind"] == "producer=verifier_report_actor"][0]
     assert legacy["legacy_passed"] is True
     assert legacy["gate_reason_code"] == "producer_equals_verifier_legacy"

@@ -1414,6 +1414,12 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE stage_artifacts ADD COLUMN commit_sha TEXT;
         CREATE INDEX IF NOT EXISTS idx_stage_events_kind ON stage_events(stream_id, kind, seq);
     """),
+    (
+        34,
+        """
+        -- push 自动触发开关：默认关闭，需显式开启 auto_push_on_pass 才在门禁通过后自动 push。
+        ALTER TABLE tasks ADD COLUMN auto_push_on_pass INTEGER NOT NULL DEFAULT 0;
+    """),
 ]
 
 

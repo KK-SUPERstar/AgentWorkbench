@@ -282,7 +282,7 @@ describe('TaskPlanningPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存仓库映射' }))
     await waitFor(() => {
       expect(mocks.api.setTaskRepo).toHaveBeenCalledWith('t1', {
-        repo_root: '/repo', repo_required: true, push_remote: 'origin', push_branch: 'main',
+        repo_root: '/repo', repo_required: true, push_remote: 'origin', push_branch: 'main', auto_push_on_pass: false,
       })
     })
 
@@ -339,5 +339,29 @@ describe('TaskPlanningPanel', () => {
     }
     renderPanel()
     expect(screen.getByTestId('stage-role-conflict-st1')).toHaveTextContent('身份冲突')
+  })
+
+  it('saves repo mapping with auto_push_on_pass toggle (off by default)', async () => {
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      repo_mapping: {
+        repo_root: '/tmp/repo', repo_required: true,
+        push_remote: 'origin', push_branch: 'main', auto_push_on_pass: false,
+      },
+    }
+    renderPanel()
+    const checkbox = screen.getByTestId('auto-push-on-pass')
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    expect(checkbox).toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '保存仓库映射' }))
+    await waitFor(() => {
+      expect(mocks.api.setTaskRepo).toHaveBeenCalledWith('t1', expect.objectContaining({
+        repo_required: true,
+        push_remote: 'origin',
+        push_branch: 'main',
+        auto_push_on_pass: true,
+      }))
+    })
   })
 })

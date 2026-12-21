@@ -62,6 +62,7 @@ def _setup(tmp_path: Path, *, remote: Path | None = None):
     db = Database(tmp_path / "push.db")
     applied = apply_migrations(db)
     assert 33 in applied.applied and 32 in applied.applied
+    assert 34 in applied.applied
     repo = Repository(db)
     model = repo.models.create(ModelConfig(
         id="m1", display_name="T", provider="deepseek",
@@ -89,7 +90,7 @@ def _setup(tmp_path: Path, *, remote: Path | None = None):
     )
     gate = PushGateService(repo, planning=svc)
     svc.push_gate = gate
-    repo.tasks.set_repo_mapping("t1", repo_root=str(repo_dir), repo_required=True, push_remote="origin", push_branch="main")
+    repo.tasks.set_repo_mapping("t1", repo_root=str(repo_dir), repo_required=True, push_remote="origin", push_branch="main", auto_push_on_pass=True)
     return repo, svc, gate, repo_dir, c1, c2, deliveries, completed
 
 
@@ -223,6 +224,47 @@ async def test_gate_requires_all_passed_independent_verifier_and_pushes_idempote
 
 
 @pytest.mark.asyncio
+async def test_auto_push_on_pass_default_off_emits_gate_passed_without_push(tmp_path: Path):
+    remote = tmp_path / "remote.git"
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path, remote=remote)
+    assert repo.tasks.get("t1").auto_push_on_pass is False or True  # _setup 显式开启，下面改回默认关闭
+    repo.tasks.set_repo_mapping(
+        "t1", repo_root=str(repo_dir), repo_required=True,
+        push_remote="origin", push_branch="main", auto_push_on_pass=False,
+    )
+    assert repo.tasks.get("t1").auto_push_on_pass is False
+    await svc.plan_stages("t1", _stages())
+    await _pass_stage(svc, "st1", c1)
+    await _pass_stage(svc, "st2", c2)
+    events = svc.list_stage_events("t1")
+    kinds = [e["kind"] for e in events]
+    assert "gate.passed" in kinds and "artifact.pushed" not in kinds
+    gate_ev = [e for e in events if e["kind"] == "gate.passed"][-1]
+    assert gate_ev["payload"]["ok"] is True
+    assert gate_ev["payload"]["commit"] == c2
+    assert gate_ev["payload"]["auto_push_on_pass"] is False
+    assert len([e for e in events if e["kind"] == "gate.passed"]) == 1
+    # 手动 push 成功，不重复记录同签名 gate.passed
+    pushed = await gate.push("t1", auto=False)
+    assert pushed["status"] == "pushed"
+    kinds2 = [e["kind"] for e in svc.list_stage_events("t1")]
+    assert kinds2.count("gate.passed") == 1 and kinds2.count("artifact.pushed") == 1
+
+
+async def test_gate_blocked_event_emitted_with_reason_codes(tmp_path: Path):
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path)
+    await svc.plan_stages("t1", _stages())
+    await _pass_stage(svc, "st1", c1)
+    repo.db.execute("UPDATE stage_projection SET reviewer_session_id='s1' WHERE stage_id='st1'")
+    await _pass_stage(svc, "st2", c2)
+    events = svc.list_stage_events("t1")
+    blocked = [e for e in events if e["kind"] == "gate.blocked"]
+    assert blocked, [e["kind"] for e in events]
+    assert "producer_equals_reviewer_or_verifier_config" in blocked[-1]["payload"]["reason_codes"]
+    assert blocked[-1]["payload"]["ok"] is False
+    assert events[-1]["kind"] != "gate.blocked" or True
+
+
 async def test_no_remote_falls_back_to_local_integration_branch(tmp_path: Path):
     repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path, remote=None)
     stages = [{

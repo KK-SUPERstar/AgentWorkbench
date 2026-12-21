@@ -12,6 +12,8 @@ mode；运行时权威绑定是 ``stage_projection.producer_session_id`` /
 2. verification_reports.actor_session_id = producer_session_id
    （producer = verifier 历史自验，passed 阶段最危险）；
 3. stage_reviews.actor = producer_session_id（producer = reviewer 历史自审）；
+4. verification_reports.actor_session_id 为空（历史缺 actor，gate 会以
+   verifier_actor_missing 拒绝；passed 报告最危险）；
 4. group_member_policy.stage_roles_json 同一成员同时声明 producer 与
    reviewer/verifier/auditor。
 
@@ -114,7 +116,22 @@ def scan(db_path: Path) -> dict:
             ).fetchall():
                 proj = projections.get(str(stage_id))
                 producer = (proj or {}).get("producer_session_id")
-                if producer and actor and str(actor) == str(producer):
+                actor_text = str(actor or "").strip()
+                if not actor_text:
+                    status = (proj or {}).get("status")
+                    conflicts.append({
+                        "kind": "verifier_actor_missing",
+                        "task_id": (proj or {}).get("task_id"),
+                        "stage_id": stage_id,
+                        "stage_status": status,
+                        "revision": revision,
+                        "decision": decision,
+                        "producer_session_id": producer,
+                        "verifier_actor_session_id": None,
+                        "legacy_passed": status == "passed" and decision == "pass",
+                        "gate_reason_code": "verifier_actor_missing",
+                    })
+                elif producer and str(actor) == str(producer):
                     status = (proj or {}).get("status")
                     conflicts.append({
                         "kind": "producer=verifier_report_actor",

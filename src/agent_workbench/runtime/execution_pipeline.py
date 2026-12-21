@@ -575,9 +575,29 @@ class ExecutionPipeline:
             if isinstance(cm_result, dict) and cm_result.get("action") == "blocked":
                 from agent_workbench.runtime.context_manager import ContextForceBlockedError
 
+                reason = str(cm_result.get("reason") or "force_blocked")
+                retry_after_s = float(cm_result.get("retry_after_s") or 0.0)
+                cooldown_left = int(retry_after_s + 0.999) if retry_after_s > 0 else 0
+                if reason == "cooldown_still_over_limit":
+                    # 冷却期内不再重复弹全局 toast，但本次调用方必须有明确反馈：
+                    # 原因 + 冷却剩余秒数，避免用户误以为消息被静默吞掉。
+                    message = (
+                        "上下文仍超过强制保护阈值，当前处于阻断冷却期"
+                        f"（剩余约 {cooldown_left} 秒）；本轮未调用模型，"
+                        "冷却结束后会自动重试强制压缩，或可在 设置 → 上下文管理 开启「暂停自动压缩」并缩短上下文"
+                    )
+                else:
+                    message = (
+                        "上下文已达强制保护阈值且压缩未能生效"
+                        f"（{reason}），本轮模型调用已暂停"
+                    )
+                    if cooldown_left > 0:
+                        message += f"；阻断冷却剩余约 {cooldown_left} 秒"
                 raise ContextForceBlockedError(
-                    "上下文已达强制保护阈值且压缩未能生效"
-                    f"（{cm_result.get('reason') or 'force_blocked'}），本轮模型调用已暂停"
+                    message,
+                    reason=reason,
+                    retry_after_s=retry_after_s,
+                    tokens=cm_result.get("tokens"),
                 )
         adapter = create_adapter(
             session.adapter_type,

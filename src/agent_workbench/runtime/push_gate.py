@@ -24,7 +24,10 @@ from agent_workbench.domain.entities import utc_now
 from agent_workbench.runtime.verification import baseline_integrity_check
 from agent_workbench.utils.git_policy import is_force_push_args
 
-PUSH_EVENT_KINDS = ("artifact.pushed", "artifact.push_failed", "artifact.reverted")
+PUSH_EVENT_KINDS = (
+    "artifact.pushed", "artifact.push_failed", "artifact.reverted",
+    "gate.passed", "gate.blocked",
+)
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
@@ -167,6 +170,7 @@ class PushGateService:
             "repo_required": bool(getattr(task, "repo_required", False)),
             "push_remote": getattr(task, "push_remote", None) or "origin",
             "push_branch": getattr(task, "push_branch", None),
+            "auto_push_on_pass": bool(getattr(task, "auto_push_on_pass", False)),
         }
 
     def set_mapping(
@@ -177,6 +181,7 @@ class PushGateService:
         repo_required: bool = False,
         push_remote: str = "origin",
         push_branch: str | None = None,
+        auto_push_on_pass: bool = False,
     ) -> dict[str, Any]:
         task = self.repo.tasks.get(task_id)
         if task is None:
@@ -195,6 +200,7 @@ class PushGateService:
         updated = self.repo.tasks.set_repo_mapping(
             task_id, repo_root=str(root) if root else None, repo_required=bool(repo_required),
             push_remote=remote, push_branch=branch,
+            auto_push_on_pass=bool(auto_push_on_pass),
         )
         try:
             group_id = self.repo.planning.group_id_for_task(task_id)
@@ -501,6 +507,7 @@ class PushGateService:
             if not gate.get("all_passed"):
                 return {"status": "not_ready", "reasons": gate.get("reasons") or [], "gate": gate, "event": None}
             if not gate.get("ok"):
+                await self._record_gate_event(task_id, gate)
                 payload = {
                     "stage_id": (gate.get("stages") or [{}])[-1].get("stage_id"),
                     "commit": gate.get("commit"),
@@ -546,6 +553,7 @@ class PushGateService:
                 "pushed_at": utc_now(),
                 "auto": auto,
             }
+            await self._record_gate_event(task_id, gate, auto=auto)
             event = await self._append_event(task_id, "artifact.pushed", payload, event_id=key)
             return {"status": "pushed", "gate": gate, "event": event, "idempotency_key": key}
 
@@ -574,7 +582,49 @@ class PushGateService:
             return {"status": "skipped", "gate": gate}
         if not gate.get("all_passed"):
             return {"status": "skipped", "reason": "stages_incomplete", "gate": gate}
+        # 门禁结论（通过/阻塞）是事件级同步的一部分：即使未开启自动 push，
+        # 也让时间线能直接看到 gate.passed / gate.blocked。
+        verdict_event = await self._record_gate_event(task_id, gate)
+        if not getattr(task, "auto_push_on_pass", False):
+            return {
+                "status": "skipped", "reason": "auto_push_disabled",
+                "gate": gate, "event": verdict_event,
+            }
         return await self.push(task_id, auto=True)
+
+    async def _record_gate_event(
+        self, task_id: str, gate: dict[str, Any], *, auto: bool = False,
+    ) -> dict[str, Any] | None:
+        """Record gate.passed / gate.blocked idempotently for the timeline."""
+        if self.planning is None:
+            return None
+        kind = "gate.passed" if gate.get("ok") else "gate.blocked"
+        commit = str(gate.get("commit") or "none")
+        codes = list(gate.get("reason_codes") or [])
+        reasons = list(gate.get("reasons") or [])
+        signature = hashlib.sha1(
+            json.dumps([codes, reasons], ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:10]
+        event_id = f"gate:{kind}:{task_id}:{commit}:{signature}"
+        existing = [
+            e for e in self._events(task_id, [kind])
+            if str(e.get("event_id") or "") == event_id
+        ]
+        if existing:
+            return existing[0]
+        task = self.repo.tasks.get(task_id)
+        payload = {
+            "stage_id": (gate.get("stages") or [{}])[-1].get("stage_id"),
+            "commit": gate.get("commit"),
+            "remote": gate.get("remote"),
+            "branch": gate.get("branch"),
+            "reasons": reasons,
+            "reason_codes": codes,
+            "ok": bool(gate.get("ok")),
+            "auto_push_on_pass": bool(getattr(task, "auto_push_on_pass", False)),
+            "auto": auto,
+        }
+        return await self._append_event(task_id, kind, payload, event_id=event_id)
 
     # ---- revert ----------------------------------------------------------
     async def revert(self, task_id: str, commit: str, reason: str = "") -> dict[str, Any]:

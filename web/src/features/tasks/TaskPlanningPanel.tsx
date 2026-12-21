@@ -78,6 +78,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const [repoRequired, setRepoRequired] = useState(false)
   const [pushRemote, setPushRemote] = useState('origin')
   const [pushBranch, setPushBranch] = useState('')
+  const [repoAutoPush, setRepoAutoPush] = useState(false)
   const [revertingCommit, setRevertingCommit] = useState<string | null>(null)
   const [revertReason, setRevertReason] = useState('')
 
@@ -102,7 +103,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
     setRepoRequired(Boolean(mapping.repo_required))
     setPushRemote(mapping.push_remote || 'origin')
     setPushBranch(mapping.push_branch ?? '')
-  }, [taskId, stageData?.repo_mapping?.repo_root, stageData?.repo_mapping?.repo_required, stageData?.repo_mapping?.push_remote, stageData?.repo_mapping?.push_branch])
+    setRepoAutoPush(Boolean(mapping.auto_push_on_pass))
+  }, [taskId, stageData?.repo_mapping?.repo_root, stageData?.repo_mapping?.repo_required, stageData?.repo_mapping?.push_remote, stageData?.repo_mapping?.push_branch, stageData?.repo_mapping?.auto_push_on_pass])
 
   useEffect(() => {
     let cancelled = false
@@ -113,6 +115,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
         if (mapping.repo_required !== undefined) setRepoRequired(Boolean(mapping.repo_required))
         if (mapping.push_remote) setPushRemote(mapping.push_remote)
         if (mapping.push_branch !== undefined) setPushBranch(mapping.push_branch ?? '')
+        if (mapping.auto_push_on_pass !== undefined) setRepoAutoPush(Boolean(mapping.auto_push_on_pass))
       })
       .catch(() => {})
     return () => { cancelled = true }
@@ -176,6 +179,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
         repo_required: repoRequired,
         push_remote: pushRemote.trim() || 'origin',
         push_branch: pushBranch.trim() || null,
+        auto_push_on_pass: repoAutoPush,
       }),
       t('planning.repoSaved'),
     )
@@ -637,6 +641,15 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                 placeholder={gate?.branch ?? 'main'}
                 onChange={(event) => setPushBranch(event.target.value)}
               />
+            </label>
+            <label className="flex items-center gap-2 self-end pb-1.5 text-[11px] text-fg-muted">
+              <input
+                type="checkbox"
+                data-testid="auto-push-on-pass"
+                checked={repoAutoPush}
+                onChange={(event) => setRepoAutoPush(event.target.checked)}
+              />
+              {t('planning.autoPushOnPass')}
             </label>
             <label className="flex items-center gap-2 self-end pb-1.5 text-[11px] text-fg-muted">
               <input

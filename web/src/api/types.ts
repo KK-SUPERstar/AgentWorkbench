@@ -494,6 +494,7 @@ export interface TaskRepoMapping {
   repo_required?: boolean
   push_remote?: string | null
   push_branch?: string | null
+  auto_push_on_pass?: boolean
 }
 
 export interface PushGateInfo {
