@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -57,6 +58,14 @@ class ModelService(ServiceBase):
         provider = str(config.provider or "").strip().lower()
         config.provider = provider or "openai-compatible"
         if self.is_route_placeholder(config):
+            return
+        strict = os.environ.get("AGENT_WORKBENCH_MODEL_CONFIG_STRICT", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        if not strict:
+            # 产品复核前的回退路径：只做去空白规范化，不因空 model_id/base_url 拒绝保存。
+            config.model_id = str(config.model_id or "").strip()
+            config.base_url = str(config.base_url or "").strip()
             return
         model_id = str(config.model_id or "").strip()
         if not model_id:

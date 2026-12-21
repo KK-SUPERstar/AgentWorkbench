@@ -36,12 +36,19 @@ class ObservabilityMixin:
         self._watchdog_task: asyncio.Task | None = None
         # R-02：上一份持久化指标快照（settings 表 runtime.metrics_last）。
         self._metrics_last_key = "runtime.metrics_last"
+        self._metrics_history_key = "runtime.metrics_history"
+        self._metrics_history_limit = 240
         try:
             self._last_persisted_metrics = self.repo.settings.get_json(
                 self._metrics_last_key, None,
             )
         except Exception:  # noqa: BLE001
             self._last_persisted_metrics = None
+        try:
+            history = self.repo.settings.get_json(self._metrics_history_key, [])
+            self._metrics_history = list(history) if isinstance(history, list) else []
+        except Exception:  # noqa: BLE001
+            self._metrics_history = []
 
     def scan_pause_timeouts(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """D-2 最小闭环：暂停（blocked/need_info 或人工）/ 预算暂停超时提醒。
@@ -155,12 +162,30 @@ class ObservabilityMixin:
                 self.event_bus.emit("error", None, message=f"空闲扫描失败：{redact(str(exc))}")
 
     def _persist_metrics_snapshot(self) -> dict[str, Any] | None:
-        """R-02：把当前快照写入 settings.runtime.metrics_last（不含 last_persisted）。"""
+        """R-02：写入最新快照 + 有界趋势历史（settings 表，无需新表）。"""
         try:
             snapshot = self.metrics_snapshot()
             persisted = {k: v for k, v in snapshot.items() if k != "last_persisted"}
             self.repo.settings.set_json(self._metrics_last_key, persisted)
             self._last_persisted_metrics = persisted
+            record = {
+                "at": persisted.get("generated_at"),
+                "watchdog_scans_total": persisted["watchdog"]["scans_total"],
+                "watchdog_compensated_sessions_total": persisted["watchdog"][
+                    "compensated_sessions_total"
+                ],
+                "tool_output_capped_total": persisted["tool_output"].get("capped_total", 0),
+                "context_budget_truncated_total": persisted["context_budget"]["truncated_total"],
+                "deliveries_backlog": persisted["deliveries"]["backlog"],
+                "inference_wait_ms": persisted["inference_semaphore"].get("wait_ms", {}),
+                "tool_wait_ms": persisted["tool_semaphore"].get("wait_ms", {}),
+                "turns_duration_ms": persisted["turns"]["duration_ms"],
+            }
+            history = list(getattr(self, "_metrics_history", []))
+            history.append(record)
+            history = history[-int(getattr(self, "_metrics_history_limit", 240)):]
+            self._metrics_history = history
+            self.repo.settings.set_json(self._metrics_history_key, history)
             return persisted
         except Exception:  # noqa: BLE001
             return None
@@ -227,6 +252,13 @@ class ObservabilityMixin:
             "context_budget": {
                 "truncated_total": int(counters.get("context_budget.truncated_total", 0)),
                 "last_audit": meta.get("context_budget.last_audit"),
+            },
+            "turns": {
+                "duration_ms": self.metrics.timing_summary("turn.duration_ms"),
+            },
+            "metrics_history": {
+                "count": len(getattr(self, "_metrics_history", [])),
+                "recent": list(getattr(self, "_metrics_history", []))[-24:],
             },
             "last_persisted": getattr(self, "_last_persisted_metrics", None),
         }

@@ -394,7 +394,13 @@ class SessionWorker(GroupOutcomeMixin):
             self._clear_effects()
 
     async def _run_agent(self, session: Session, model_config, api_key: str, turn: Turn, request: TurnRequest) -> None:
-        await self._pipeline.run_agent(session, model_config, api_key, turn, request)
+        started = time.perf_counter()
+        try:
+            await self._pipeline.run_agent(session, model_config, api_key, turn, request)
+        finally:
+            metrics = getattr(self.manager, "metrics", None)
+            if metrics is not None:
+                metrics.observe_ms("turn.duration_ms", (time.perf_counter() - started) * 1000.0)
 
     def _build_collaboration(self, collaboration_id: str | None, turn_id: str) -> ActiveCollaboration | None:
         return self._pipeline.build_collaboration(collaboration_id, turn_id)

@@ -173,19 +173,25 @@ def audit_injection(
     fields = intent_fields(raw_intent)
     structured = is_structured_intent(raw_intent)
     has_intent = bool(render_member_intent(raw_intent))
+    legacy = has_intent and not structured
     ask = build_intent_ask(raw_intent=raw_intent, round_no=round_no) if has_intent else None
     missing = (
         [key for key in ("goal", "done_criteria") if not fields.get(key)]
-        if structured
+        if structured or legacy
         else []
     )
     passed = True
     if structured:
         passed = bool(ask and ask.get("ask")) and not missing
+    elif legacy:
+        # legacy 纯字符串仍兼容执行，但审计必须显式失败，供
+        # intent_audit_warning 统计与 INTENT_REQUIRE_STRUCTURED 清零判断。
+        passed = False
     return {
         "group_objective_present": bool(str(group_objective or "").strip()),
         "has_intent": has_intent,
         "structured": structured,
+        "legacy": legacy,
         "fields": {key: bool(fields.get(key)) for key in INTENT_FIELDS},
         "ask": ask or {},
         "handoff": handoff or "",

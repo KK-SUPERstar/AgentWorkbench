@@ -147,11 +147,19 @@ def test_metrics_snapshot_persists_and_survives_restart(tmp_path):
     first = manager.metrics_snapshot()
     assert first["last_persisted"]["watchdog"]["scans_total"] == 3
     assert "last_persisted" not in first["last_persisted"]
+    assert first["turns"]["duration_ms"]["p50"] == 0.0
+    assert first["metrics_history"]["count"] == 1
+    assert first["metrics_history"]["recent"][-1]["watchdog_scans_total"] == 3
 
     restarted = _manager(tmp_path, repo)
     snapshot = restarted.metrics_snapshot()
     assert snapshot["last_persisted"]["generated_at"] == persisted["generated_at"]
     assert snapshot["last_persisted"]["watchdog"]["scans_total"] == 3
+    assert snapshot["metrics_history"]["count"] == 1
+    assert snapshot["metrics_history"]["recent"][-1]["tool_output_capped_total"] == 0
+    # 趋势历史跨重启保留，可继续追加
+    restarted._persist_metrics_snapshot()
+    assert restarted.metrics_snapshot()["metrics_history"]["count"] == 2
     # watchdog 搬移复核：manager 直接继承 ObservabilityMixin，无重复定义
     assert issubclass(RuntimeManager, ObservabilityMixin)
     for name in ("scan_pending", "_watchdog_loop", "metrics_snapshot"):
@@ -431,3 +439,27 @@ def test_model_config_validation_contract_r04():
         model_id="codex", capabilities={"route": "native"},
     )
     svc.validate_model_config(route)  # 路由占位模型豁免
+
+
+def test_model_config_strict_env_rollback_r04(monkeypatch):
+    from agent_workbench.application.services.model import ModelService
+
+    svc = object.__new__(ModelService)
+    partial = ModelConfig(
+        id="m5", display_name="x", provider="deepseek", base_url="", model_id="deepseek-chat",
+    )
+    with pytest.raises(ValueError):
+        svc.validate_model_config(partial)
+    monkeypatch.setenv("AGENT_WORKBENCH_MODEL_CONFIG_STRICT", "0")
+    svc.validate_model_config(partial)
+    assert partial.model_id == "deepseek-chat" and partial.base_url == ""
+
+
+def test_legacy_intent_audit_marks_failed_and_warns(monkeypatch):
+    from agent_workbench.runtime.intent import audit_injection
+
+    legacy = audit_injection(raw_intent="负责修复", group_objective="目标", handoff="task")
+    assert legacy["legacy"] is True and legacy["structured"] is False
+    assert legacy["passed"] is False and legacy["missing"] == ["done_criteria"]
+    structured = audit_injection(raw_intent={"goal": "g", "done_criteria": "d"})
+    assert structured["legacy"] is False and structured["passed"] is True

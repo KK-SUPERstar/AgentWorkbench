@@ -434,10 +434,11 @@ class ExecutionPipeline:
                 record_group_intent_audit(
                     self.repo, turn_id=turn.id, session_id=session.id, audit=audit,
                 )
-                if audit.get("structured") and not audit.get("passed"):
+                if audit.get("has_intent") and not audit.get("passed"):
                     self.event_bus.emit(
                         "group", None, status="intent_audit_warning",
                         group_id=group.id, member_session_id=session.id,
+                        legacy=bool(audit.get("legacy")),
                         missing=list(audit.get("missing") or []), turn_id=turn.id,
                     )
             except Exception as exc:  # noqa: BLE001
