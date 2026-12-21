@@ -357,6 +357,7 @@ async def session_context(session_id: str, service: AppService = Depends(get_ser
         "subscription_status": to_jsonable(service.subscription_status(session_id)),
         "collaborations": to_jsonable(service.active_collaborations(session_id)),
         "signals": to_jsonable(service.signals_for_session(session_id)),
+        "open_question": to_jsonable(service.open_session_question(session_id)),
         "task": to_jsonable(task),
         "pending": service.pending_count(session_id),
         "latest_error": to_jsonable(service.latest_turn_error(session_id)),

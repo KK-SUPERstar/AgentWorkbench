@@ -209,7 +209,10 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
           ),
         }))
         invalidate(['sessions'], 300)
-        if (sessionId) invalidate(qk.signals(sessionId), 150)
+        if (sessionId) {
+          invalidate(qk.signals(sessionId), 150)
+          if (sessionId === store().selectedSessionId) invalidate(qk.context(sessionId), 150)
+        }
         break
       }
       default:

@@ -26,6 +26,8 @@ from agent_workbench.tools.meta_tools import (
     detect_verification_command,
     run_verification,
 )
+from agent_workbench.tools.registry import build_default_registry
+from agent_workbench.application.services.session import SessionService
 
 
 def _repo(tmp_path: Path) -> Repository:
@@ -121,6 +123,54 @@ def test_migration_29_upgrades_legacy_rows_and_isolates_scope(tmp_path):
     assert repo.groups.open_intent_signal("grp_old", scope="collab")["reason"] == "协作缺信息"
 
 
+def test_migration_30_from_29_preserves_rows_and_uses_new_tables(tmp_path):
+    db = Database(tmp_path / "m30.db")
+    for version, script in sorted(MIGRATIONS, key=lambda item: item[0]):
+        if version > 29:
+            break
+        with db.transaction() as conn:
+            conn.executescript(script)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?, datetime('now'))",
+                (version,),
+            )
+    assert current_version(db) == 29
+    with db.transaction() as c:
+        c.execute(
+            """INSERT INTO group_intent_signals(
+                id, group_id, session_id, turn_id, kind, reason, details_json,
+                status, created_at, scope
+            ) VALUES ('gis_old','grp_old','s1','t1','blocked','旧信号','{}',
+                      'open','2026-01-01T00:00:00Z','group')"""
+        )
+    result = apply_migrations(db)
+    assert result.from_version == 29 and result.applied == [30]
+    assert current_version(db) == max(v for v, _ in MIGRATIONS)
+    repo = Repository(db)
+    rows = repo.groups.list_intent_signals("grp_old", scope="group")
+    assert len(rows) == 1 and rows[0]["reason"] == "旧信号"
+    assert db.scalar("SELECT COUNT(*) FROM group_done_criteria_reports") == 0
+    assert db.scalar("SELECT COUNT(*) FROM group_file_writes") == 0
+
+    report = repo.groups.add_done_criteria_report(
+        group_id="grp_old", session_id="s1", turn_id="t2",
+        satisfied=True, evidence="ok", round_no=1,
+    )
+    assert report["id"].startswith("gdcr_")
+    write = repo.groups.add_group_file_write(
+        group_id="grp_old", session_id="s1", turn_id="t2",
+        tool="write_file", path="src/a.py", round_no=1,
+    )
+    assert write["id"].startswith("gfw_")
+    plan = db.query(
+        """EXPLAIN QUERY PLAN
+           SELECT * FROM group_intent_signals
+           WHERE scope=? AND group_id=? ORDER BY created_at DESC LIMIT 50""",
+        ("group", "grp_old"),
+    )
+    assert any("idx_gis_target" in str(value) for row in plan for value in dict(row).values())
+
+
 # ---- R-02 分位与持久化 ------------------------------------------------------
 
 def test_metrics_quantiles_linear_interpolation():
@@ -169,6 +219,46 @@ def test_metrics_snapshot_persists_and_survives_restart(tmp_path):
 
 
 # ---- D-1 done_criteria 自报 + 聚合验收 + D-2 暂停合流 ---------------------
+
+@pytest.mark.asyncio
+async def test_done_criteria_mixed_legacy_and_structured_members(tmp_path):
+    """结构化成因 + legacy 字符串成员混用时：全员仍按群组规则自报，
+    未自报会被驳回且 verdict 事件带原因；补报后可正常通过。"""
+    repo = _repo(tmp_path)
+    _sessions(repo)
+    manager = _manager(tmp_path, repo)
+    group = await _make_group(manager, tmp_path)
+    manager.set_member_intents(group.id, {
+        "s_a": {
+            "role": "backend", "goal": "接口实现", "scope": "api",
+            "done_criteria": "pytest 通过", "handoff_rule": "交给前端",
+        },
+        "s_b": "旧版成员：负责验收",
+    })
+    captured: list[dict] = []
+    manager.event_bus.subscribe(
+        lambda e: captured.append(dict(e.data)) if e.kind == "group" else None
+    )
+    manager.record_done_criteria_report(
+        group.id, "s_a", "t_a", satisfied=True, evidence="pytest 退出码 0",
+    )
+    rejected = manager.record_group_verdict(group.id, "s_b", True, "前端 OK")
+    assert rejected["verdict"] == "rejected"
+    assert rejected["aggregate"]["missing"] == ["s_b"]
+    verdict_events = [e for e in captured if e.get("status") == "verdict"]
+    assert verdict_events and "未自报成员：s_b" in verdict_events[-1]["reason"]
+
+    group2 = repo.groups.get(group.id)
+    group2.status = "active"
+    group2.verdict = None
+    repo.groups.update(group2)
+    manager.record_done_criteria_report(
+        group.id, "s_b", "t_b", satisfied=True, evidence="验收通过",
+    )
+    accepted = manager.record_group_verdict(group.id, "s_b", True, "done")
+    assert accepted["verdict"] == "accepted"
+    assert accepted["aggregate"]["passed"] is True
+    await manager.shutdown()
 
 @pytest.mark.asyncio
 async def test_done_criteria_aggregate_accepts_only_when_all_reported(tmp_path):
@@ -387,6 +477,63 @@ async def test_run_verification_autodetect_and_explicit(tmp_path):
         kind="typecheck",
     )
     assert '"status":"error"' in out_missing
+
+
+@pytest.mark.asyncio
+async def test_run_verification_requires_terminal_permission_and_registration(tmp_path):
+    registry = build_default_registry()
+    read_only = SimpleNamespace(permissions={"read": True, "terminal": False}, tool_policy={})
+    names = {spec.name for spec in registry.for_session(
+        session=read_only, workspace=tmp_path, collaboration_mode=None,
+    )}
+    assert "run_verification" not in names
+    assert "ask_user" in names
+    assert registry.get("run_verification").permission == "terminal"
+
+    with_terminal = SimpleNamespace(permissions={"read": True, "terminal": True}, tool_policy={})
+    names2 = {spec.name for spec in registry.for_session(
+        session=with_terminal, workspace=tmp_path, collaboration_mode=None,
+    )}
+    assert "run_verification" in names2
+
+    denied = await run_verification(
+        SimpleNamespace(deps=SimpleNamespace(
+            workspace_root=tmp_path,
+            permissions={"read": True, "terminal": False},
+        )),
+        kind="test",
+    )
+    assert '"status":"denied"' in denied and "终端权限" in denied
+
+
+@pytest.mark.asyncio
+async def test_session_question_signal_is_exposed_and_resolved_by_reply(tmp_path):
+    repo = _repo(tmp_path)
+    _sessions(repo, ids=("s_a",))
+    bus = EventBus()
+    bus.set_journal(repo.events)
+    submitted: list[tuple] = []
+
+    class _FakeRuntime:
+        def submit_user_message(self, session_id, text, canvas_refs=None):
+            submitted.append((session_id, text, canvas_refs))
+
+    service = SessionService(repo=repo, runtime=_FakeRuntime(), event_bus=bus)
+    signal = repo.groups.add_intent_signal(
+        group_id="s_a", session_id="s_a", turn_id="t1", kind="need_info",
+        reason="选 A 还是 B？",
+        details={"source": "ask_user", "question": "选 A 还是 B？", "details": "影响发布"},
+        scope="session",
+    )
+    assert service.open_question("s_a")["id"] == signal["id"]
+    events: list[dict] = []
+    bus.subscribe(lambda e: events.append(dict(e.data)) if e.kind == "session_status" else None)
+
+    service.send_message("s_a", "选 A")
+    assert submitted == [("s_a", "选 A", None)]
+    assert service.open_question("s_a") is None
+    assert events and events[-1]["status"] == "queued"
+    assert events[-1]["resolved_question"] is True
 
 
 # ---- R-04 / legacy 意图清理扫描 --------------------------------------------

@@ -150,6 +150,9 @@ class AppService:
             "workspace_root": session.workspace_path,
         }
 
+    def open_session_question(self, session_id: str) -> dict[str, Any] | None:
+        return self.services.session.open_question(session_id)
+
     def send_message(self, session_id: str, text: str,
                       canvas_refs: list[dict] | None = None) -> None:
         """发送消息（规格 §12：画布引用先服务端核验，再进 Runtime）。"""

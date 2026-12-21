@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowRight, Copy, FolderOpen, RefreshCw, ScrollText, Sparkles } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Copy, FolderOpen, MessageCircleQuestion, RefreshCw, ScrollText, Sparkles } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -108,7 +108,11 @@ export function WorkbenchPage() {
     )
   }
 
-  const showBanners = requireWorkspace || Boolean(error)
+  const openQuestion = context.data?.open_question ?? null
+  const questionText = String(openQuestion?.details?.question ?? openQuestion?.reason ?? '')
+  const questionDetails = String(openQuestion?.details?.details ?? '')
+
+  const showBanners = requireWorkspace || Boolean(error) || Boolean(openQuestion)
 
   return (
     <div className="flex h-full min-h-0">
@@ -137,6 +141,33 @@ export function WorkbenchPage() {
                   <Button size="sm" variant="ghost" onClick={() => setWorkspacePrompt(null)}>
                     {t('common.close')}
                   </Button>
+                </div>
+              ) : null}
+
+              {openQuestion ? (
+                <div
+                  data-open-question="true"
+                  className="rounded-lg border border-warning/35 bg-warning-dim px-3.5 py-3"
+                >
+                  <div className="flex items-start gap-2">
+                    <MessageCircleQuestion size={15} className="mt-0.5 shrink-0 text-warning" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[var(--font-size-sm)] font-semibold text-fg">
+                        {t('chat.question.title')}
+                      </div>
+                      <div className="mt-1 whitespace-pre-wrap break-words text-[var(--font-size-sm)] leading-relaxed text-fg">
+                        {questionText}
+                      </div>
+                      {questionDetails ? (
+                        <div className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-fg-muted">
+                          {questionDetails}
+                        </div>
+                      ) : null}
+                      <div className="mt-1 text-[11px] text-fg-muted">
+                        {t('chat.question.hint')}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               ) : null}
 

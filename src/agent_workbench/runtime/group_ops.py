@@ -1605,6 +1605,16 @@ class GroupOpsMixin(GroupReadMixin):
     def _aggregate_done_criteria(
         self, group: AgentGroup, speakers: list[str],
     ) -> dict[str, Any]:
+        """D-1 聚合验收：仅「本轮有任意自报」时启用，避免旧流程被强制判失败。
+
+        - 本轮（group.round_no）没有任何自报：返回 ``verdict_only``，保持旧
+          ``report_verdict`` 语义兼容；
+        - 本轮一旦有成员自报：``required_sessions`` 是全部非 user 发言成员，
+          未自报或自报未达成都会令 ``passed=False``。这份自报要求由运行时对
+          所有 task 群组成员统一注入（见 agent_builder），与成员 intent 是
+          legacy 字符串还是结构化对象无关；legacy 成员同样可以（也必须）
+          调用 report_done_criteria 自报证据。
+        """
         reports = self.repo.groups.latest_done_criteria_reports(
             group.id, round_no=int(group.round_no or 0),
         )

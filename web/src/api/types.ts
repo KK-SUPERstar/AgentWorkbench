@@ -403,6 +403,7 @@ export interface SessionContext {
   subscription_status: Json
   collaborations: Collaboration[]
   signals: Json[]
+  open_question?: IntentSignal | null
   task?: Task | null
   pending: number
   latest_error?: TurnError | null

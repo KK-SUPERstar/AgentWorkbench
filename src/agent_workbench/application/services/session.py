@@ -463,8 +463,22 @@ class SessionService(ServiceBase):
         return POOL.busy(account_id)
 
     # ---- chat -----------------------------------------------------------
+    def open_question(self, session_id: str) -> dict[str, Any] | None:
+        """单聊 `ask_user` 的待回复信号（scope=session，group_id 存会话 id）。"""
+        return self.repo.groups.open_intent_signal(session_id, scope="session")
+
     def send_message(self, session_id: str, text: str,
                      canvas_refs: list[dict] | None = None) -> None:
+        # 用户发来新消息即视为回答了单聊待回复提问：先收口 open 信号，
+        # 否则前端会一直挂起「等待回复」横幅（群组/协作在 resume 时收口）。
+        resolved = self.repo.groups.resolve_intent_signals(
+            session_id, resolved_by="user", scope="session",
+        )
+        if resolved and self.event_bus is not None:
+            self.event_bus.emit(
+                "session_status", session_id, status="queued",
+                resolved_question=True,
+            )
         self.runtime.submit_user_message(session_id, text, canvas_refs=canvas_refs)
 
     def stop_session(self, session_id: str) -> bool:
