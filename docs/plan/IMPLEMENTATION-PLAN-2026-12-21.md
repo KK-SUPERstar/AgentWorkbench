@@ -524,3 +524,33 @@
 - 不纳入：RAG / Context Retriever + Embedding 独立立项；外部压缩执行器改造；旧任务自动迁移为阶段计划。
 - 既有稳定性项保持不动：`FileIndex.status()` 并发竞争、`test_v37_acceptance.py` warning、`INTENT_REQUIRE_STRUCTURED` 默认关闭、R-04 严格模式兼容保留。
 - 后续候选（独立排期）：阶段评审超时默认值产品化配置、阶段时间线筛选/分页、跨任务规划模板。
+
+## 14. 验证 agent / verifier 四道关（2026-12-22，提交 `bf85f31`）
+
+### 14.1 目标与边界
+- 把 verifier 做成 Stage-Gate reviewer 的只读专门化：只读工具集、客观 exit code 优先、基线测试防篡改、`verification_report` 可复现落库，并映射到现有 `review.decided → stage.passed/rework.requested/rejected/escalated → stage.unlocked` 门禁与返工投递。
+- 不新增 runtime/表迁移之外的第二套状态机；不改变普通会话工具权限与既有任务规划行为；语义审美、自动修复、P3 变异/覆盖率与多 verifier 交叉验证暂不做。
+
+### 14.2 任务分解与落地
+
+| 工作包 | 文件（新增/修改） | 结果 |
+|---|---|---|
+| Migration 32 + 仓储 | `storage/migrations.py`、`storage/task_planning_repo.py`、`storage/repositories.py` | `stage_baselines`/`verification_reports` 两表 + baseline/stage_roles 列；baseline 锁定/报告 CRUD；policy `stage_roles` 读写 |
+| 判定与命令白名单 | `runtime/verification.py` | 白名单校验（pytest/ruff/mypy/tsc/eslint，拒绝 npm/shell/写回参数）、基线哈希与完整性检查、verifier 阶段绑定、客观优先降级 |
+| 规划服务与工具 | `runtime/task_planning.py`、`tools/meta_tools.py`、`tools/workspace_tools.py`、`tools/context.py`、`tools/registry.py` | `report_verification(_async)` + 基线锁定/篡改检查；只读 verifier 工具集；`run_verification` 白名单自动探测映射；suggestions 注入 rework delivery |
+| 运行时接线 | `runtime/execution_pipeline.py`、`runtime/agent_builder.py`、`runtime/group_ops.py`、`api/schemas.py`、`api/routers/groups.py` | awaiting_review 自动进入 verifier mode；强制只读与 verifier instructions/不可信 artifact 声明；群组 policy 支持 `stage_roles` |
+| 前端接线 | `web/src/api/types.ts`、`features/tasks/TaskPlanningPanel.tsx`、`task-planning-utils.ts`、`lib/i18n.ts`、测试 | 阶段卡片展示 verification report（checks/suggestions/replay/基线路径）与 zh/en 文案 |
+| 测试 | `tests/test_stage_verifier.py`、`TaskPlanningPanel.test.tsx`、`task-planning-utils.test.ts` | 7 项后端 verifier 测试（只读工具集、白名单、客观优先、rework 建议渲染、pass 解锁、基线篡改、绑定/有效只读） |
+
+### 14.3 验证表
+
+| 项 | 结果 |
+|---|---|
+| 功能提交 | `bf85f31`（verifier 功能/测试/前端/迁移） |
+| 干净快照 | `%TEMP%\aw-v0.1.0-bf85f31`（`git archive`，独立 `AGENT_WORKBENCH_DATA_DIR`） |
+| 后端全量 | **789 passed, 3 skipped, 1 warning in 871.12s**；日志 `%TEMP%\aw-snap-bf85f31-pytest.log` |
+| 定向测试 | verifier 7 + 规划/群组策略/元工具/ContextManager 合计 **61 passed** |
+| 门禁 | `check_boundaries.py --strict-size` PASS；`check_feature_parity.py --root .` PASS |
+| 真实库迁移 | 备份 `workbench_pre_m32_20261222_015336.db` 后 31→32；新表/新列均存在 |
+| 活服务（8766） | `ready=true, db_version=32`；metrics.stage_sync 存在；旧任务 stages GET 正常；SPA 与 `index-CIzzkH1s.js` 1,584,808 bytes / `index-9Q56JBbb.css` 78,866 bytes 均 200 |
+| 前端 | 17 files / 98 tests passed；`npm run build` 成功 |
