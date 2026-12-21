@@ -278,14 +278,26 @@ async def test_gate_event_signature_changes_when_reason_codes_change(tmp_path: P
     ev1_again = await gate._record_gate_event("t1", dict(base_gate))
     assert ev1 is not None and ev1_again is not None
     assert ev1["event_id"] == ev1_again["event_id"]
-    changed_gate = dict(base_gate, reason_codes=["baseline_tampered"], reasons=["基线被改"])
+    # 展示文本 reasons 即使带动态内容也不改变签名（只认稳定 reason_codes）
+    same_code_new_text = dict(base_gate, reasons=["缺 verifier（动态细节 abc123）"])
+    ev1_same = await gate._record_gate_event("t1", same_code_new_text)
+    assert ev1_same is not None and ev1_same["event_id"] == ev1["event_id"]
+    changed_gate = dict(base_gate, reason_codes=["baseline_modified_commit:st1"], reasons=["基线被改"])
     ev2 = await gate._record_gate_event("t1", changed_gate)
     assert ev2 is not None and ev2["event_id"] != ev1["event_id"]
     blocked = [e for e in svc.list_stage_events("t1") if e["kind"] == "gate.blocked"]
     assert len(blocked) == 2
     assert {tuple(e["payload"]["reason_codes"]) for e in blocked} == {
-        ("verifier_actor_missing",), ("baseline_tampered",),
+        ("verifier_actor_missing",), ("baseline_modified_commit:st1",),
     }
+    # gate.passed 同一 commit 同样幂等（只发一次）
+    ok_gate = {"ok": True, "commit": c2, "stages": [{"stage_id": "st2"}],
+               "reason_codes": [], "reasons": []}
+    p1 = await gate._record_gate_event("t1", ok_gate)
+    p2 = await gate._record_gate_event("t1", dict(ok_gate))
+    assert p1 is not None and p2 is not None and p1["event_id"] == p2["event_id"]
+    passed = [e for e in svc.list_stage_events("t1") if e["kind"] == "gate.passed"]
+    assert len(passed) == 1
 
 
 @pytest.mark.asyncio
@@ -307,6 +319,69 @@ async def test_auto_push_failure_emits_push_failed_and_rework_on_final_stage(tmp
     assert rework[-1]["payload"]["feedback"]["reason"] == "push_failed"
     stage = repo.planning.get_projection("st2")
     assert stage is not None and stage["status"] == "reworking"
+
+
+@pytest.mark.asyncio
+async def test_auto_push_failure_retries_automatically_after_rework_repass(tmp_path: Path):
+    """auto_push_on_pass=True 时失败回 rework，修复后再次 pass 会自动重试 push（非人工）。"""
+    remote = tmp_path / "remote.git"
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path, remote=remote)
+    _git(repo_dir, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    await svc.plan_stages("t1", _stages())
+    await _pass_stage(svc, "st1", c1)
+    await _pass_stage(svc, "st2", c2)
+    assert any(e["kind"] == "artifact.push_failed" for e in svc.list_stage_events("t1"))
+    # 修复远端；producer 基于 rework 新提交 c3，reviewer 重新 pass
+    _git(repo_dir, "remote", "set-url", "origin", str(remote))
+    c3 = _commit_file(repo_dir, "src/app.py", "VALUE = 3\n", "stage 2 retry")
+    out = await _pass_stage(svc, "st2", c3, revision=2)
+    assert out["verification_report"]["decision"] == "pass"
+    events = svc.list_stage_events("t1")
+    pushed = [e for e in events if e["kind"] == "artifact.pushed"]
+    assert pushed and pushed[-1]["payload"]["commit"] == c3
+    assert pushed[-1]["payload"]["auto"] is True
+    assert _git(remote, "rev-parse", "refs/heads/main") == c3
+    # 新 commit 的 gate.passed 不被旧去重吞掉：应有两次（c2 失败尝试 + c3 成功）
+    passed = [e for e in events if e["kind"] == "gate.passed"]
+    assert [e["payload"]["commit"] for e in passed] == [c2, c3]
+
+
+@pytest.mark.asyncio
+async def test_no_diff_confirmation_stage_without_commit_passes_gate(tmp_path: Path):
+    """显式 no-diff 审核/确认阶段不要求绑定 commit；最终 push 使用实现阶段的 commit。"""
+    remote = tmp_path / "remote.git"
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path, remote=remote)
+    stages = [{
+        "stage_id": "st1", "title": "实现", "producer_session_id": "s1", "reviewer_session_id": "s2",
+        "exit_criteria": ["测试通过"], "depends_on": [], "baseline_paths": ["tests/baseline"],
+    }, {
+        "stage_id": "st2", "title": "确认", "producer_session_id": "s1", "reviewer_session_id": "s2",
+        "exit_criteria": ["确认需求理解正确"], "depends_on": ["st1"], "baseline_paths": ["tests/baseline"],
+        "substantive_change_required": False,
+    }]
+    await svc.plan_stages("t1", stages)
+    await _pass_stage(svc, "st1", c2)
+    trigger = [
+        ev for ev in svc.list_stage_events("t1")
+        if ev["kind"] == "stage.unlocked" and (ev.get("payload") or {}).get("stage_id") == "st2"
+    ][-1]
+    intent_ref = str(trigger["payload"]["intent_ref"])
+    # 确认阶段无代码改动、不绑定 commit，仅提交文本 artifact + verifier 通过
+    await svc.submit_artifact_async(
+        "t1", "st2", ref="artifact://confirm/v1", commit_sha=None, summary="确认需求理解正确",
+        actor_session_id="s1", request_review=True, intent_ref=intent_ref,
+    )
+    out = await svc.report_verification_async(
+        "t1", "st2", 1, requested_decision="pass", summary="确认通过",
+        checks=[{"name": "baseline", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "ok", "evidence": "run"}],
+        causal_consistency={"responds_to_ask": {"ok": True, "detail": "确认结论回应 ask"}},
+        actor_session_id="s2",
+    )
+    assert out["verification_report"]["decision"] == "pass"
+    info = gate.inspect("t1")
+    assert info["ok"] is True, info.get("reasons")
+    pushed = [e for e in svc.list_stage_events("t1") if e["kind"] == "artifact.pushed"]
+    assert pushed and pushed[-1]["payload"]["commit"] == c2
 
 
 async def test_no_remote_falls_back_to_local_integration_branch(tmp_path: Path):

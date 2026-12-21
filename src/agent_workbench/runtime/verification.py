@@ -377,8 +377,17 @@ def evaluate_causal_consistency(
         and bool(artifact.get("changed_paths_empty"))
     )
     # git diff 是权威来源：它给出空路径且没有 verified_empty（算不出/缺 commit）时同样 fail-closed。
-    substantive_ok = not (changed_paths_source == "git_diff" and not changed_paths)
-    if empty_diff_verified:
+    substantive_required = bool(causal_slice.get("substantive_change_required", True))
+    if substantive_required:
+        substantive_ok = not (changed_paths_source == "git_diff" and not changed_paths)
+    else:
+        substantive_ok = True
+    if not substantive_required:
+        substantive_detail = (
+            "stage 显式声明无需实质文件改动（substantive_change_required=false，"
+            "审核/确认类阶段）；是否有效交付由 responds_to_ask/exit_criteria 判定"
+        )
+    elif empty_diff_verified:
         substantive_detail = (
             "commit 为合法空提交（git diff 成功但无任何文件改动）；空提交不能作为有效交付，"
             "必须产生实质文件变更后重新提交"
@@ -396,6 +405,7 @@ def evaluate_causal_consistency(
         "name": "substantive_change", "ok": substantive_ok, "source": "rule",
         "detail": substantive_detail,
         "evidence": {
+            "required": substantive_required,
             "empty_diff": empty_diff_verified,
             "changed_paths_source": changed_paths_source or "none",
             "changed_paths": changed_paths,
@@ -511,6 +521,7 @@ def evaluate_causal_consistency(
         "passed": not failed,
         "failed_checks": failed,
         "scope_checked": scope_declared,
+        "substantive_change_required": substantive_required,
         "override_attempts": overrides,
         "changed_paths": changed_paths,
         "changed_paths_source": changed_paths_source,
@@ -593,6 +604,10 @@ def render_causal_context(causal_slice: dict[str, Any] | None) -> str:
         "Required intent_ref: " + ", ".join(causal_slice.get("allowed_intent_refs") or []),
         "Artifact: " + json.dumps(causal_slice.get("artifact") or {}, ensure_ascii=False)[:1200],
         "Scope paths: " + (", ".join(causal_slice.get("scope_paths") or []) or "(未声明)"),
+        "substantive_change_required=" + (
+            "true (empty diff fails this rule)" if bool(causal_slice.get("substantive_change_required", True))
+            else "false (review/confirmation stage; empty diff is allowed, still judged by responds_to_ask/exit_criteria)"
+        ),
         "Recent relevant events:",
     ]
     for ev in (causal_slice.get("events") or [])[-24:]:

@@ -315,6 +315,7 @@ class TaskService(ServiceBase):
                 reviewer_session_id=payload.get("reviewer_session_id"),
                 max_rework=int(payload.get("max_rework", 2)),
                 max_reject=int(payload.get("max_reject", 1)),
+                no_diff_plan_item_ids=list(payload.get("no_diff_plan_item_ids") or []),
                 actor=actor,
             )
         return await self._planning.plan_stages(task_id, payload.get("stages") or [], actor=actor)

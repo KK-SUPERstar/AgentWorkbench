@@ -66,6 +66,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const [draft, setDraft] = useState<DraftItem[]>([])
   const [rejecting, setRejecting] = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
+  const [noDiffItemIds, setNoDiffItemIds] = useState<string[]>([])
 
   const [artifactStage, setArtifactStage] = useState<string | null>(null)
   const [artifactRef, setArtifactRef] = useState('')
@@ -93,6 +94,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
     setEditing(false)
     setRevertingCommit(null)
     setRevertReason('')
+    setNoDiffItemIds([])
   }, [taskId])
 
   const stageData = stagesQuery.data
@@ -514,6 +516,21 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         </button>
                       </div>
                       {item.criteria ? <p className="mt-1 text-[11px] leading-relaxed text-fg-muted">{item.criteria}</p> : null}
+                      {!stageData?.has_stage_plan ? (
+                        <label className="mt-1.5 flex items-center gap-1.5 text-[10px] text-fg-subtle">
+                          <input
+                            type="checkbox"
+                            data-testid={`no-diff-item-${item.id}`}
+                            checked={noDiffItemIds.includes(item.id)}
+                            onChange={(event) => setNoDiffItemIds((prev) => (
+                              event.target.checked
+                                ? [...new Set([...prev, item.id])]
+                                : prev.filter((id) => id !== item.id)
+                            ))}
+                          />
+                          {t('planning.noDiffStage')}
+                        </label>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
@@ -559,6 +576,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                   from_baseline: true,
                   producer_session_id: producerDefault || null,
                   reviewer_session_id: reviewerDefault || null,
+                  no_diff_plan_item_ids: noDiffItemIds,
                 }),
                 t('planning.stageSaved'),
               )}
@@ -763,6 +781,15 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                     <span>{t('planning.attempt', { attempt: stage.attempt ?? 0, max: stage.max_rework ?? 0 })}</span>
                     <span>{t('planning.producer')}: {sessionLabel(stage.producer_session_id)}</span>
                     <span>{t('planning.reviewer')}: {sessionLabel(stage.reviewer_session_id)}</span>
+                    {stage.substantive_change_required === false ? (
+                      <Badge
+                        variant="neutral"
+                        data-testid={`stage-no-diff-${stage.stage_id}`}
+                        className="text-[9px]"
+                      >
+                        {t('planning.noDiffStageBadge')}
+                      </Badge>
+                    ) : null}
                     {stage.producer_session_id && stage.reviewer_session_id
                       && stage.producer_session_id === stage.reviewer_session_id ? (
                         <Badge

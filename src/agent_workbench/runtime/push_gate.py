@@ -306,14 +306,14 @@ class PushGateService:
                 reason_codes.append(code)
 
         if not mapping["repo_required"]:
-            reasons.append("repo_required=false（未启用 push 门禁）")
+            add_reason("repo_required_false", "repo_required=false（未启用 push 门禁）")
             return result
         try:
             ws, root = validate_repo_mapping(
                 mapping["workspace_path"], mapping["repo_root"], True,
             )
         except ValueError as exc:
-            reasons.append(f"repo 映射无效：{exc}")
+            add_reason("repo_mapping_invalid", f"repo 映射无效：{exc}")
             return result
         assert ws is not None and root is not None
         result["repo_root"] = str(root)
@@ -321,13 +321,13 @@ class PushGateService:
         result["workspace_scope"] = _workspace_scope(ws, root)
 
         if self.planning is None:
-            reasons.append("planning 服务未挂载")
+            add_reason("planning_unavailable", "planning 服务未挂载")
             return result
         if sync is None:
             sync = self.planning.get_stage_sync(task_id, include_push=False)
         stages = sync.get("stages") or []
         if not stages:
-            reasons.append("尚未规划阶段")
+            add_reason("stages_not_planned", "尚未规划阶段")
             return result
         result["stages"] = [
             {"stage_id": s.get("stage_id"), "status": s.get("status"), "revision": s.get("current_revision")}
@@ -335,7 +335,7 @@ class PushGateService:
         ]
         result["all_passed"] = bool(stages) and all(s.get("status") == "passed" for s in stages)
         if not result["all_passed"]:
-            reasons.append("存在未 passed 的阶段（当前任务列表未全部通过）")
+            add_reason("stages_incomplete", "存在未 passed 的阶段（当前任务列表未全部通过）")
 
         stage_commits: list[tuple[dict[str, Any], str]] = []
         for stage in sorted(stages, key=lambda s: int(s.get("seq") or 0)):
@@ -351,7 +351,7 @@ class PushGateService:
             reviews = [r for r in (stage.get("reviews") or []) if int(r.get("revision") or 0) == rev]
             latest_review = reviews[-1] if reviews else None
             if latest_review is None or latest_review.get("decision") != "pass":
-                reasons.append(f"{sid}: 缺少当前 revision 的 review pass")
+                add_reason(f"review_pass_missing:{sid}", f"{sid}: 缺少当前 revision 的 review pass")
             else:
                 actor = str(latest_review.get("actor") or "")
                 if producer and actor == producer:
@@ -365,10 +365,13 @@ class PushGateService:
             ]
             latest_report = reports[-1] if reports else None
             if latest_report is None:
-                reasons.append(f"{sid}: 缺少独立 verifier 报告")
+                add_reason(f"verifier_report_missing:{sid}", f"{sid}: 缺少独立 verifier 报告")
             else:
                 if latest_report.get("decision") != "pass" or not latest_report.get("objective_passed"):
-                    reasons.append(f"{sid}: verifier 报告未 pass 或客观检查未通过")
+                    add_reason(
+                        f"verifier_report_not_passed:{sid}",
+                        f"{sid}: verifier 报告未 pass 或客观检查未通过",
+                    )
                 vactor = latest_report.get("actor_session_id")
                 if not vactor:
                     add_reason(
@@ -387,7 +390,10 @@ class PushGateService:
                     if int(c.get("exit_code", 1)) != 0
                 ]
                 if failed_checks:
-                    reasons.append(f"{sid}: 客观检查失败：{', '.join(str(x) for x in failed_checks[:4])}")
+                    add_reason(
+                        f"objective_checks_failed:{sid}",
+                        f"{sid}: 客观检查失败：{', '.join(str(x) for x in failed_checks[:4])}",
+                    )
 
             artifacts = [
                 a for a in (stage.get("artifacts") or [])
@@ -398,11 +404,17 @@ class PushGateService:
             if artifact:
                 commit = _ref_commit(artifact.get("commit_sha")) or _ref_commit(artifact.get("ref"))
             if not commit:
-                reasons.append(f"{sid}: artifact 未绑定 commit（需要 commit_sha 或 7-40 位 commit ref）")
+                # No-diff review/confirmation stages explicitly opted out of substantive
+                # changes do not need to bind a new commit.
+                if bool(stage.get("substantive_change_required", True)):
+                    add_reason(
+                        f"artifact_commit_missing:{sid}",
+                        f"{sid}: artifact 未绑定 commit（需要 commit_sha 或 7-40 位 commit ref）",
+                    )
             else:
                 exists = self._run_git(["cat-file", "-e", f"{commit}^{{commit}}"], root, timeout=20)
                 if not exists.ok:
-                    reasons.append(f"{sid}: commit 不存在于仓库：{commit}")
+                    add_reason(f"commit_not_found:{sid}", f"{sid}: commit 不存在于仓库：{commit}")
                 else:
                     stage_commits.append((stage, commit))
 
@@ -416,16 +428,23 @@ class PushGateService:
                 work_check = baseline_integrity_check(baseline, ws)
                 if work_check and int(work_check.get("exit_code", 1)) != 0:
                     changed = work_check.get("changed_files") or []
-                    reasons.append(f"{sid}: 工作区基线测试被修改：{', '.join(changed[:6])}")
+                    add_reason(
+                        f"baseline_modified_workspace:{sid}",
+                        f"{sid}: 工作区基线测试被修改：{', '.join(changed[:6])}",
+                    )
                 if commit:
-                    reasons.extend(f"{sid}: {msg}" for msg in self._baseline_check_in_commit(root, ws, commit, baseline))
+                    for msg in self._baseline_check_in_commit(root, ws, commit, baseline):
+                        add_reason(f"baseline_modified_commit:{sid}", f"{sid}: {msg}")
 
         final_commit = stage_commits[-1][1] if stage_commits else None
-        if final_commit and len(stage_commits) == len(stages):
+        if final_commit:
             for stage, commit in stage_commits[:-1]:
                 anc = self._run_git(["merge-base", "--is-ancestor", commit, final_commit], root, timeout=20)
                 if not anc.ok:
-                    reasons.append(f"{stage.get('stage_id')}: commit {commit} 不是最终提交 {final_commit} 的祖先")
+                    add_reason(
+                        f"commit_not_ancestor:{stage.get('stage_id')}",
+                        f"{stage.get('stage_id')}: commit {commit} 不是最终提交 {final_commit} 的祖先",
+                    )
         if final_commit:
             result["commit"] = self._resolve_commit(final_commit, root)
         if not result["branch"]:
@@ -602,13 +621,10 @@ class PushGateService:
         commit = str(gate.get("commit") or "none")
         codes = list(gate.get("reason_codes") or [])
         reasons = list(gate.get("reasons") or [])
-        # 去重签名必须包含 reason_codes 的具体集合：同一 commit 阻塞原因变化
-# （如 缺 verifier → 基线被改）应产生新的 gate.blocked 事件，而不是卡在旧事件。
+        # 去重签名只使用稳定 reason_codes（含 stage 维度），reasons 仅作展示文本：
+        # 同一阻塞原因换路径/sha/自由文本不会刷屏；原因 code 变化才产生新事件。
         signature = hashlib.sha1(
-            json.dumps(
-                [sorted(str(c) for c in codes), sorted(str(r) for r in reasons)],
-                ensure_ascii=False, sort_keys=True,
-            ).encode("utf-8")
+            json.dumps(sorted(str(c) for c in codes), ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:10]
         event_id = f"gate:{kind}:{task_id}:{commit}:{signature}"
         existing = [

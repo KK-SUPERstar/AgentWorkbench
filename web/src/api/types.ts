@@ -461,6 +461,7 @@ export interface StageItem {
   exit_criteria?: string[]
   scope_paths?: string[]
   scope_limit?: string
+  substantive_change_required?: boolean
   trigger_intent_ref?: string
   trigger_event_id?: string
   trigger_kind?: string

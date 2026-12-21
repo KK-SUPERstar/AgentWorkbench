@@ -341,6 +341,32 @@ describe('TaskPlanningPanel', () => {
     expect(screen.getByTestId('stage-role-conflict-st1')).toHaveTextContent('身份冲突')
   })
 
+  it('lets a confirmation stage opt out of substantive file changes and shows the badge', async () => {
+    const baseStage = mocks.stages.current!.stages[0]
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      has_stage_plan: false,
+      stages: [],
+    }
+    const { unmount } = renderPanel()
+    fireEvent.click(screen.getByTestId('no-diff-item-pi1'))
+    fireEvent.click(screen.getByRole('button', { name: '按当前基线生成阶段计划' }))
+    await waitFor(() => {
+      expect(mocks.api.setTaskStages).toHaveBeenCalledWith('t1', expect.objectContaining({
+        from_baseline: true,
+        no_diff_plan_item_ids: ['pi1'],
+      }))
+    })
+    unmount()
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      has_stage_plan: true,
+      stages: [{ ...baseStage, substantive_change_required: false }],
+    }
+    renderPanel()
+    expect(screen.getByTestId('stage-no-diff-st1')).toHaveTextContent('无需实质文件改动')
+  })
+
   it('distinguishes gate passed but not pushed from gate pushed', () => {
     mocks.stages.current = {
       ...mocks.stages.current!,

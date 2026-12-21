@@ -70,6 +70,14 @@ STAGE_STATUSES = {
     "passed", "rejected", "rolled_back", "escalated",
 }
 
+
+def _stage_substantive_required(stage: dict[str, Any]) -> bool:
+    """Explicit stage-level opt-out for no-diff review/confirmation stages (default True)."""
+    raw = stage.get("substantive_change_required", True)
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(raw)
+
 PLAN_STATUS_FOR_STAGE = {
     "unlocked": "in_progress",
     "in_progress": "in_progress",
@@ -631,6 +639,7 @@ class TaskPlanningService:
                     if str(raw_stage.get("stage_id") or "") == proj["stage_id"]:
                         proj["scope_paths"] = list(raw_stage.get("scope_paths") or [])
                         proj["scope_limit"] = str(raw_stage.get("scope_limit") or "")
+                        proj["substantive_change_required"] = _stage_substantive_required(raw_stage)
         stream_id = f"task-{task_id}"
         version = self.repo.planning.get_stream_version(stream_id)
         data = {
@@ -729,6 +738,7 @@ class TaskPlanningService:
                 "exit_criteria": [str(c)[:500] for c in criteria],
                 "scope_paths": scope_paths[:50],
                 "scope_limit": str(raw.get("scope_limit") or raw.get("handoff_rule") or "")[:500],
+                "substantive_change_required": _stage_substantive_required(raw),
                 "depends_on": [str(d) for d in deps],
                 "baseline_paths": [
                     str(p).strip().replace("\\", "/")
@@ -767,6 +777,7 @@ class TaskPlanningService:
         reviewer_session_id: str | None = None,
         max_rework: int = 2,
         max_reject: int = 1,
+        no_diff_plan_item_ids: list[str] | None = None,
         actor: str = "user",
     ) -> dict[str, Any]:
         task = self._require_task(task_id)
@@ -795,6 +806,7 @@ class TaskPlanningService:
             raise PlanningError(role_error)
         stages: list[dict[str, Any]] = []
         previous: str | None = None
+        no_diff_ids = {str(x) for x in (no_diff_plan_item_ids or []) if str(x)}
         for idx, item in enumerate(items, start=1):
             sid = f"stage-{idx}-{str(item['id'])[-6:]}"
             criteria = [item["criteria"]] if item.get("criteria") else [
@@ -807,6 +819,7 @@ class TaskPlanningService:
                 "producer_session_id": producer,
                 "reviewer_session_id": reviewer,
                 "exit_criteria": criteria,
+                "substantive_change_required": str(item["id"]) not in no_diff_ids,
                 "depends_on": [previous] if previous else [],
                 "baseline_paths": ["tests/baseline"],
                 "baseline_commit": None,
@@ -2025,6 +2038,7 @@ class TaskPlanningService:
             "exit_criteria": list(stage_def.get("exit_criteria") or proj.get("exit_criteria") or []),
             "scope_paths": list(stage_def.get("scope_paths") or []),
             "scope_limit": str(stage_def.get("scope_limit") or ""),
+            "substantive_change_required": _stage_substantive_required(stage_def),
             "trigger": trigger_view,
             "review_request": review_req_view,
             "artifact": artifact_view,

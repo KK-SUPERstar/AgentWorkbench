@@ -17,6 +17,7 @@ from agent_workbench.runtime.verification import (
     enforce_objective_verdict,
     evaluate_causal_consistency,
     hash_baseline_paths,
+    render_causal_context,
     resolve_verifier_stage,
     validate_stage_roles_policy,
     validate_verifier_command,
@@ -686,6 +687,18 @@ def test_causal_within_scope_distinguishes_verified_empty_commit_from_unresolvab
     suggestions = build_causal_suggestions(causal)
     assert any("substantive_change" in s["failed_criteria"] for s in suggestions)
 
+    # 显式 no-diff 审核/确认阶段（substantive_change_required=false）可合法空提交通过因果规则
+    exempt_slice = json.loads(json.dumps(base_slice))
+    exempt_slice["substantive_change_required"] = False
+    exempt = evaluate_causal_consistency(exempt_slice, _causal(True))
+    exempt_by_name = {c["name"]: c for c in exempt["checks"]}
+    assert exempt["passed"] is True
+    assert exempt["substantive_change_required"] is False
+    assert exempt_by_name["substantive_change"]["ok"] is True
+    assert exempt_by_name["substantive_change"]["evidence"]["required"] is False
+    assert exempt_by_name["substantive_change"]["evidence"]["empty_diff"] is True
+    assert "substantive_change_required=false" in render_causal_context(exempt_slice)
+
     # 不可解析/缺失 commit 仍 fail closed
     bad = json.loads(json.dumps(base_slice))
     bad["artifact"].update({
@@ -705,6 +718,21 @@ def test_causal_within_scope_distinguishes_verified_empty_commit_from_unresolvab
     assert paths2 == [] and error2 and verified_empty2 is False
     paths3, error3, verified_empty3 = svc2._git_changed_paths("bad sha", ws)
     assert paths3 == [] and "格式非法" in error3 and verified_empty3 is False
+
+
+@pytest.mark.asyncio
+async def test_plan_stages_from_baseline_no_diff_plan_item_ids_sets_stage_exemption(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "确认需求", "criteria": "确认理解正确"},
+                             {"id": "pi2", "title": "实现", "criteria": "单测通过"}])
+    await svc.plan_stages_from_baseline("t1", reviewer_session_id="s2", no_diff_plan_item_ids=["pi1"])
+    planned = [e for e in svc.list_stage_events("t1") if e["kind"] == "stage.planned"][-1]
+    by_item = {s["plan_item_id"]: s for s in planned["payload"]["stages"]}
+    assert by_item["pi1"]["substantive_change_required"] is False
+    assert by_item["pi2"]["substantive_change_required"] is True
+    sync_by_item = {s.get("plan_item_id"): s for s in svc.get_stage_sync("t1")["stages"]}
+    assert sync_by_item["pi1"]["substantive_change_required"] is False
+    assert sync_by_item["pi2"]["substantive_change_required"] is True
 
 
 @pytest.mark.asyncio
