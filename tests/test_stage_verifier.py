@@ -13,6 +13,7 @@ from agent_workbench.domain.entities import AgentGroup, ModelConfig, Session, Ta
 from agent_workbench.runtime.task_planning import PlanningError, TaskPlanningService
 from agent_workbench.runtime.verification import (
     baseline_integrity_check,
+    build_causal_suggestions,
     enforce_objective_verdict,
     evaluate_causal_consistency,
     hash_baseline_paths,
@@ -674,9 +675,16 @@ def test_causal_within_scope_distinguishes_verified_empty_commit_from_unresolvab
         "last_reject": None, "last_unlock": {"seq": 1, "kind": "rework.requested"},
     }
     causal = evaluate_causal_consistency(base_slice, _causal(True))
-    within = {c["name"]: c for c in causal["checks"]}["within_scope"]
+    by_name = {c["name"]: c for c in causal["checks"]}
+    within = by_name["within_scope"]
     assert within["ok"] is True and within["evidence"]["empty_diff"] is True
     assert "空提交" in within["detail"]
+    # 空提交不再能靠 LLM 放行：substantive_change 规则强制失败，pass 必须降级 rework
+    assert by_name["substantive_change"]["ok"] is False
+    assert by_name["substantive_change"]["source"] == "rule"
+    assert causal["passed"] is False and "substantive_change" in causal["failed_checks"]
+    suggestions = build_causal_suggestions(causal)
+    assert any("substantive_change" in s["failed_criteria"] for s in suggestions)
 
     # 不可解析/缺失 commit 仍 fail closed
     bad = json.loads(json.dumps(base_slice))
@@ -684,8 +692,10 @@ def test_causal_within_scope_distinguishes_verified_empty_commit_from_unresolvab
         "commit_sha": None, "changed_paths_empty": False, "changed_paths_error": "commit_sha 格式非法",
     })
     bad_causal = evaluate_causal_consistency(bad, _causal(True))
-    bad_within = {c["name"]: c for c in bad_causal["checks"]}["within_scope"]
-    assert bad_within["ok"] is False and bad_within["evidence"]["empty_diff"] is False
+    bad_by_name = {c["name"]: c for c in bad_causal["checks"]}
+    assert bad_by_name["within_scope"]["ok"] is False
+    assert bad_by_name["within_scope"]["evidence"]["empty_diff"] is False
+    assert bad_by_name["substantive_change"]["ok"] is False
 
     # _git_changed_paths 对真实空提交返回 ([] , "", True)，对非法 sha 返回 error+False
     repo2, svc2, *_ = _setup(tmp_path, with_workspace=True)

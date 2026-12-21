@@ -171,6 +171,10 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const pushPayload = (latestPushEvent?.payload ?? {}) as Record<string, unknown>
   const pushedPayload = (latestPushedEvent?.payload ?? {}) as Record<string, unknown>
   const pushReasons = gate?.reasons ?? []
+  const pushedCurrentCommit = Boolean(
+    gate?.commit && latestPushedEvent
+    && String(pushedPayload.commit ?? '') === String(gate.commit),
+  )
 
   async function saveRepoMapping() {
     await run(
@@ -592,11 +596,16 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[12px] font-medium text-fg">
               <ShieldCheck size={14} /> {t('planning.pushGate')}
-              <Badge variant={!gate?.enabled ? 'neutral' : gate?.ok ? 'success' : gate?.all_passed ? 'danger' : 'warning'}>
+              <Badge
+                data-testid="push-gate-status"
+                variant={!gate?.enabled ? 'neutral' : gate?.ok
+                  ? (pushedCurrentCommit ? 'success' : 'accent')
+                  : gate?.all_passed ? 'danger' : 'warning'}
+              >
                 {!gate?.enabled
                   ? t('planning.pushDisabled')
                   : gate?.ok
-                    ? t('planning.pushEligible')
+                    ? (pushedCurrentCommit ? t('planning.pushPushed') : t('planning.pushReadyNotPushed'))
                     : t('planning.pushBlocked')}
               </Badge>
             </div>

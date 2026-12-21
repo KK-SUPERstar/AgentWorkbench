@@ -265,6 +265,50 @@ async def test_gate_blocked_event_emitted_with_reason_codes(tmp_path: Path):
     assert events[-1]["kind"] != "gate.blocked" or True
 
 
+@pytest.mark.asyncio
+async def test_gate_event_signature_changes_when_reason_codes_change(tmp_path: Path):
+    """同一 commit：相同原因去重，原因集合变化产生新的 gate.blocked 事件。"""
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path)
+    await svc.plan_stages("t1", _stages())
+    await _pass_stage(svc, "st1", c1)
+    await _pass_stage(svc, "st2", c2)
+    base_gate = {"ok": False, "commit": c2, "stages": [{"stage_id": "st2"}],
+                 "reason_codes": ["verifier_actor_missing"], "reasons": ["缺 verifier"]}
+    ev1 = await gate._record_gate_event("t1", base_gate)
+    ev1_again = await gate._record_gate_event("t1", dict(base_gate))
+    assert ev1 is not None and ev1_again is not None
+    assert ev1["event_id"] == ev1_again["event_id"]
+    changed_gate = dict(base_gate, reason_codes=["baseline_tampered"], reasons=["基线被改"])
+    ev2 = await gate._record_gate_event("t1", changed_gate)
+    assert ev2 is not None and ev2["event_id"] != ev1["event_id"]
+    blocked = [e for e in svc.list_stage_events("t1") if e["kind"] == "gate.blocked"]
+    assert len(blocked) == 2
+    assert {tuple(e["payload"]["reason_codes"]) for e in blocked} == {
+        ("verifier_actor_missing",), ("baseline_tampered",),
+    }
+
+
+@pytest.mark.asyncio
+async def test_auto_push_failure_emits_push_failed_and_rework_on_final_stage(tmp_path: Path):
+    """自动 push 失败与手动同路径：artifact.push_failed + 末阶段 rework.requested。"""
+    remote = tmp_path / "remote.git"
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path, remote=remote)
+    # 把 origin 指向不存在的仓库，模拟自动推送失败（不影响本地 commit）。
+    _git(repo_dir, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    await svc.plan_stages("t1", _stages())
+    await _pass_stage(svc, "st1", c1)
+    await _pass_stage(svc, "st2", c2)
+    events = svc.list_stage_events("t1")
+    failed = [e for e in events if e["kind"] == "artifact.push_failed"]
+    assert failed, [e["kind"] for e in events]
+    assert failed[-1]["payload"]["auto"] is True
+    rework = [e for e in events if e["kind"] == "rework.requested"]
+    assert rework and rework[-1]["payload"]["stage_id"] == "st2"
+    assert rework[-1]["payload"]["feedback"]["reason"] == "push_failed"
+    stage = repo.planning.get_projection("st2")
+    assert stage is not None and stage["status"] == "reworking"
+
+
 async def test_no_remote_falls_back_to_local_integration_branch(tmp_path: Path):
     repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path, remote=None)
     stages = [{

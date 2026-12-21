@@ -602,8 +602,13 @@ class PushGateService:
         commit = str(gate.get("commit") or "none")
         codes = list(gate.get("reason_codes") or [])
         reasons = list(gate.get("reasons") or [])
+        # 去重签名必须包含 reason_codes 的具体集合：同一 commit 阻塞原因变化
+# （如 缺 verifier → 基线被改）应产生新的 gate.blocked 事件，而不是卡在旧事件。
         signature = hashlib.sha1(
-            json.dumps([codes, reasons], ensure_ascii=False, sort_keys=True).encode("utf-8")
+            json.dumps(
+                [sorted(str(c) for c in codes), sorted(str(r) for r in reasons)],
+                ensure_ascii=False, sort_keys=True,
+            ).encode("utf-8")
         ).hexdigest()[:10]
         event_id = f"gate:{kind}:{task_id}:{commit}:{signature}"
         existing = [

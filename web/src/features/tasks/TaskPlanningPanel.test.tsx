@@ -341,6 +341,37 @@ describe('TaskPlanningPanel', () => {
     expect(screen.getByTestId('stage-role-conflict-st1')).toHaveTextContent('身份冲突')
   })
 
+  it('distinguishes gate passed but not pushed from gate pushed', () => {
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      repo_mapping: {
+        workspace_path: '/repo', repo_root: '/repo', repo_required: true,
+        push_remote: 'origin', push_branch: 'main',
+      },
+      push_gate: {
+        enabled: true, eligible: true, ok: true, all_passed: true,
+        reasons: [], reason_codes: [], blocked: false,
+        commit: 'abcdef1234567890', remote: 'origin', branch: 'main',
+        repo_root: '/repo', workspace_path: '/repo', workspace_scope: '.',
+      },
+    }
+    const { unmount } = renderPanel()
+    expect(screen.getByTestId('push-gate-status')).toHaveTextContent('门禁通过 · 待推送')
+    unmount()
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      push_gate: {
+        ...mocks.stages.current!.push_gate!,
+        last_pushed: {
+          event_id: 'e10', seq: 10, kind: 'artifact.pushed',
+          payload: { stage_id: 'st1', commit: 'abcdef1234567890' },
+        },
+      },
+    }
+    renderPanel()
+    expect(screen.getByTestId('push-gate-status')).toHaveTextContent('已推送')
+  })
+
   it('saves repo mapping with auto_push_on_pass toggle (off by default)', async () => {
     mocks.stages.current = {
       ...mocks.stages.current!,
