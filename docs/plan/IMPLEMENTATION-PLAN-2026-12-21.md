@@ -359,11 +359,51 @@
 
 - **R-03**：预算统一按估算 token 判定（CJK ≈1 token/字，其余 4 字符/token，向上取整）；`clamp(25% 窗口, 500, 24000)`；25% 只作用 `memory_context` 整个记忆块，不是每层 25%；`budget_chars` 仅为兼容参考字段，`unit="token_estimate"`。
 - **R-01**：`limit` 约束保留前缀；同 cap 或更宽松 cap 幂等返回同一对象；更小 cap 收紧前缀并用原总量重算省略数，始终只有一个标记。默认三层 cap：registry 20000 → adapter 20000（兜底）→ store 64000；即使 env 把 registry 调大到 >64000，store 走收紧分支仍单标记不漏截。
-- **R-04**：保存即校验，路由占位模型豁免。
-- **INTENT_REQUIRE_STRUCTURED**：默认关闭；扫描清零并观察后再单独提交改默认。
+- **R-04**：工程先行收紧、待产品复核：默认保存即校验（路由占位模型豁免），回退开关 `AGENT_WORKBENCH_MODEL_CONFIG_STRICT=0`；待产品确认是否存在「先建空配置后补」流程。
+- **INTENT_REQUIRE_STRUCTURED**：默认关闭但 legacy 提交仍写审计 `passed=False` 并触发 `intent_audit_warning(legacy=true)`；清理门槛为连续 2 个发布窗口 `legacy_members=0` 且 warning 为 0 → 开 env 观察 1 个窗口 → 单独改默认。
 
 ### 9.5 后续待办（未扩大本轮范围）
 
 - D-3 语义/scope 重叠启发式冲突预测（当前仅同路径显式写入冲突）。
 - `INTENT_REQUIRE_STRUCTURED` 代码默认值收紧（待连续两个发布窗口 `legacy_members=0` 且开 env 观察无反弹后单独提交）。
 - 本轮 `test_v37_acceptance.py::test_acceptance_isolation_matrix` 产生 1 条既有 `RuntimeWarning`（未 await `shutdown()`），不影响 749 passed，可另行清理。
+- 既有 `tools/file_index.py::FileIndex.status()` 在锁外调用 `_meta_get`，与并发 `close()` 存在竞争窗口；全量测试中曾触发一次 Windows access violation 进程退出（重跑通过），建议后续把 `_meta_get` 移入 `with self._lock` 并补并发关闭测试。
+
+## 10. 评审回音闭环（2026-12-21 第二轮）
+
+### 10.1 提交链
+
+| 提交 | 说明 |
+|---|---|
+| `b7b497d` | v0.1.0 基线（快照 737 passed / 3 skipped） |
+| `8656d59` | 第 2–6 项后续功能（快照 749 passed / 3 skipped） |
+| `00d21b4` | 评审回音：legacy 意图审计告警、`turns.duration_ms` + 有界 `metrics_history`、R-04 回退开关（首次快照 750 passed / 1 failed，失败为测试断言假设进程级计数为 0） |
+| `9708bc9` | 测试断言修正（本轮最终验收快照） |
+
+### 10.2 最终干净快照（`9708bc9`）
+
+| 项 | 结果 |
+|---|---|
+| 快照目录 | `%TEMP%\aw-v0.1.0-9708bc9`（`git archive`，1660 文件，`PYTHONPATH` 指向快照 `src`） |
+| 后端全量 | **751 passed, 3 skipped, 1 warning in 846.28s**，0 failed / 0 errors；日志 `%TEMP%\aw-snap-9708bc9-pytest-rerun.log` |
+| 门禁 | `check_boundaries.py --strict-size` PASS（manager 459 行、session_worker 500 行、cycles 0）；`check_feature_parity.py` PASS（routes 186 / missing 0） |
+| 定向测试 | `test_v010_followups.py` 14 passed；与 `test_structured_intent + test_runtime_p0_optimizations` 合计 51 passed |
+| 前端 | 未改前端；沿用 8656d59 构建产物 `assets/index-d9DFpwWU.js` / `index-Bn6xujKF.css`（typecheck / 14 files 87 tests / build 上次已通过） |
+| 稳定性说明 | `9708bc9` 首次全量执行在既有 `FileIndex` 后台线程触发一次 Windows access violation 进程退出（无断言失败）；清理数据目录重跑通过。根因窗口：`FileIndex.status()` 在锁外调用 `_meta_get`，与 `close()` 竞争；列为 §10.4 后续修复 |
+
+### 10.3 评审点回音
+
+1. **工作树提交/基线**：已提交并快照复跑；当前 HEAD `9708bc9`，工作树仅剩本计划与审计文档提交。
+2. **R-02 趋势**：已补 `turns.duration_ms` 分位、`wait_ms` 分位、`runtime.metrics_history`（上限 240 条，含 watchdog compensated / tool_output capped / context_budget truncated / deliveries backlog / wait 与 turn 分位）；明确不做跨进程累计值累加，重启后当前计数器从 0 开始但历史保留。
+3. **watchdog Mixin 复核**：`start()` 顺序与 `shutdown()` 取消顺序不变，MRO 清晰、显式 `_init_observability`；判断为真分解，后续若 watchdog 承担重试/改派/自动策略再拆独立 scheduler（详见审计文档 §3.3）。
+4. **R-04 产品拍板**：改为「工程先行收紧，待产品复核」，增加 `AGENT_WORKBENCH_MODEL_CONFIG_STRICT=0` 回退开关，并列出待产品确认问题（先建后补、旧客户端/脚本依赖、草稿态设计）。
+5. **INTENT_REQUIRE_STRUCTURED 默认关闭 warning**：legacy 提交继续写 `intent_audit_json`，标记 `legacy=True, passed=False, missing=["done_criteria"]`，触发 `intent_audit_warning(legacy=true)`；触发条件量化为「连续 2 个发布窗口 `legacy_members=0` 且 warning=0 → 开 env 观察 1 个窗口 → 单独改默认」。
+6. **API 级旧数据读取**：活服务 `GET /sessions` 9 条、9 会话消息合计 77 条、`GET /collaborations` 2 条、`GET /collaborations/{id}/edges` 1 条；无 `GET /collaborations/{id}` 单条路由，旧协作经列表+边接口读通。
+7. **活服务重启**：PID 1276、`db_version=30`、`/system/metrics` `available=true`、`turns`/`metrics_history`/`last_persisted` 均存在；运行至 `scans_total=14` 时 `metrics_history.count=14`。
+
+### 10.4 后续待办
+
+- 修复 `FileIndex.status()` 锁外 `_meta_get` 与 `close()` 的并发竞争（把 `_meta_get` 移入 `with self._lock`，补并发关闭测试）。
+- 产品复核 R-04：确认后可移除 `AGENT_WORKBENCH_MODEL_CONFIG_STRICT` 回退开关或改为草稿态。
+- `INTENT_REQUIRE_STRUCTURED`：按 §10.3 第 5 条门槛达标后再单独提交改默认严格。
+- D-3 scope 文本重叠启发式冲突预测（最小口径外）。
