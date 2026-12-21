@@ -473,6 +473,16 @@
 - 不捆绑：Context Retriever + Embedding（RAG 独立立项）、`/system/metrics` 独立监控图表页。
 - v0.1.0 之后：D-3 同群跨轮写冲突与 scope 文本重叠启发式；`FileIndex.status()` 并发竞争修复；`test_v37_acceptance.py` warning 清理；混合路线协作取证。
 
+### 12.5 评审 P0 加固补丁（2026-12-22，提交 `26b6e01`）
+
+- **配对与活跃段**：保留官方安全切点配对保障，补“工具调用/返回跨 keep 边界”回归；`_find_active_start` 改为反向命中最新 ask。
+- **前缀快照**：`_prepared` 增 `source_prefix`；`before_turn` 允许前缀未变、尾部追加新消息时应用快照并保留新消息（旧快照兼容）。
+- **审计隔离**：`HarnessRepository.list_context_manifests` 默认排除 `context_manager%`，`list_compaction_audits` 单列读取，隔离靠 `adapter_id` 而非 `step=901`。
+- **90% 真阻断**：`before_turn` 压缩失败/无效/仍超阈值返回 `blocked` + 事件 + `force_blocked_total`；`execution_pipeline` 在创建 adapter 前抛 `ContextForceBlockedError`，不发起模型调用。
+- **External 授权/脱敏**：`external_ack_full_history` 必确认、`external_include_tool_results` 默认 false；默认剥离工具消息/工具结果摘录/非文本上轮产出；设置页新增复选框与隐私说明。
+- **预算关系**：memory ≤25% + pinned ≤12.5% 两个独立静态切片（总 ≤37.5%），不改 R-03 口径。
+- 验证：`test_context_manager.py` 14 passed；关联定向 27 passed；干净快照 `%TEMP%\aw-v0.1.0-26b6e01` 全量 **782 passed, 3 skipped, 1 warning in 851.34s**；前端 17 files / 98 tests + build；门禁 PASS；活服务 PID 27364（db_version=31），外部未授权 PUT 400，SPA 引用 `assets/index-CsQ3oaCd.js`。
+
 ---
 
 ## 13. 双层任务规划 + 事件级阶段同步（2026-12-22）
