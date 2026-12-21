@@ -43,6 +43,29 @@ async def report_verdict(
     return _json(result)
 
 
+async def report_done_criteria(
+    ctx: RunContext[SessionDeps],
+    satisfied: bool,
+    evidence: str = "",
+) -> str:
+    """上报你这一棒的完成判据自报（D-1 聚合验收）。
+
+    群组任务模式的每位发言成员完成后都应调用本工具，最后一位成员在调用
+    report_verdict 之前也必须调用；末位验收会聚合本轮全部成员的自报：
+    全部成员均已自报且 satisfied=true 才能通过，否则强制驳回并写明缺口。
+    satisfied=false 时会暂停自动接力等待人工处理（与结构化意图 blocked 合流）。
+
+    Args:
+        satisfied: 你的职责部分是否已满足完成判据。
+        evidence: 完成证据（测试命令与结果、改动文件、验收点对照等）。
+    """
+    deps = ctx.deps
+    if deps.done_criteria_report is None:
+        return _json({"status": "denied", "error": "当前会话不在群组任务模式的完成判据自报上下文中"})
+    result = await deps.done_criteria_report(bool(satisfied), evidence or "")
+    return _json(result)
+
+
 async def report_intent(
     ctx: RunContext[SessionDeps],
     status: Literal["blocked", "need_info", "handoff"],

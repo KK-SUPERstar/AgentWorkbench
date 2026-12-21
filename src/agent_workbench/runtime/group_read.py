@@ -91,6 +91,10 @@ class GroupReadMixin:
             "progress": progress,
             # 结构化意图：open 的成员意图信号（blocked / need_info / handoff）。
             "intent_signals": self.repo.groups.list_intent_signals(group_id, limit=20),
+            # D-1：本轮各成员完成判据自报（末位验收聚合的依据）。
+            "done_criteria_reports": self.repo.groups.latest_done_criteria_reports(
+                group_id, round_no=int(group.round_no or 0),
+            ),
         }
 
     def group_progress(self, group_id: str) -> dict[str, Any]:

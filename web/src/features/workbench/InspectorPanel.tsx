@@ -1,6 +1,6 @@
-import { Activity, BrainCircuit, Cpu, Gauge, Info, ShieldCheck, Wrench } from 'lucide-react'
+import { Activity, BrainCircuit, Cpu, Gauge, Info, Radio, ShieldCheck, Wrench } from 'lucide-react'
 import type { ReactNode } from 'react'
-import { useSessionContext, useSessionMetrics } from '../../api/queries'
+import { useSessionContext, useSessionMetrics, useSessionSignals } from '../../api/queries'
 import type { Json, LiveTurn } from '../../api/types'
 import { useT } from '../../lib/i18n'
 import { formatNumber, formatTime, shortId } from '../../lib/utils'
@@ -12,6 +12,8 @@ import { ResizeHandle } from '../../components/ui/resize-handle'
 import { Tooltip } from '../../components/ui/tooltip'
 import { SectionTitle } from '../../components/ui/page'
 import { Skeleton } from '../../components/ui/spinner'
+import { SessionSubscriptionsPanel } from './SessionSubscriptionsPanel'
+import { formatSignalAge } from './subscription-utils'
 
 const EMPTY_ADVICE: Json[] = []
 
@@ -19,6 +21,7 @@ export function InspectorPanel({ sessionId, live }: { sessionId: string; live?: 
   const t = useT()
   const context = useSessionContext(sessionId)
   const metrics = useSessionMetrics(sessionId)
+  const signals = useSessionSignals(sessionId)
   const indexState = useAppStore((state) => state.indexStates[sessionId])
   const advice = useAppStore((state) => state.readAdvice[sessionId]) ?? EMPTY_ADVICE
   const width = useAppStore((state) => state.prefs.inspectorWidth)
@@ -97,6 +100,53 @@ export function InspectorPanel({ sessionId, live }: { sessionId: string; live?: 
             {task ? <Row label="Task" value={String(task.title ?? task.id)} /> : null}
           </div>
         </section>
+
+        {/* F-06：SignalHub 协作成员信号（状态 / age / stale 告警） */}
+        <section className="flex flex-col gap-2">
+          <SectionTitle hint={`${signals.data?.length ?? 0}`}>
+            {t('inspector.signals.title')}
+          </SectionTitle>
+          {signals.isLoading ? (
+            <Skeleton className="h-12" />
+          ) : !signals.data || signals.data.length === 0 ? (
+            <EmptyState compact icon={<Radio />} title={t('inspector.signals.empty')} />
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              {signals.data.map((item, index) => {
+                const name = String(item.name ?? item.session_id ?? '—')
+                const status = String(item.status ?? 'idle')
+                const stale = Boolean(item.stale)
+                const age = formatSignalAge(item.last_event_age_s as number | null | undefined)
+                return (
+                  <div
+                    key={`${String(item.collaboration_id ?? '')}:${String(item.session_id ?? index)}`}
+                    className="rounded-lg border border-border bg-surface-2 px-2.5 py-2 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-fg">{name}</span>
+                      <div className="flex items-center gap-1">
+                        <Badge variant={status === 'failed' ? 'danger' : status === 'running' || status === 'tool' ? 'accent' : 'outline'}>
+                          {status}
+                        </Badge>
+                        {stale ? <Badge variant="warning">{t('inspector.signals.stale')}</Badge> : null}
+                      </div>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-[10px] text-fg-subtle">
+                      <span>
+                        age {age} · pending {String(item.pending_deliveries ?? 0)}
+                      </span>
+                      <span className="truncate font-mono">
+                        {String(item.turn_status ?? item.last_event_kind ?? '')}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+
+        <SessionSubscriptionsPanel sessionId={sessionId} />
 
         {indexState ? (
           <section className="flex flex-col gap-2">

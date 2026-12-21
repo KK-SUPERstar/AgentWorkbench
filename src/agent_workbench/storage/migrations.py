@@ -1198,6 +1198,35 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_gis_target
             ON group_intent_signals(scope, group_id, status, created_at);
     """),
+    (30, """
+        -- D-1 成员完成判据自报（done_criteria 证据，供末位 verdict 聚合验收）；
+        -- D-3 群组共享工作区写入声明（同一轮内跨成员写同一相对路径时提示冲突）。
+        CREATE TABLE IF NOT EXISTS group_done_criteria_reports (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_id TEXT,
+            satisfied INTEGER NOT NULL CHECK(satisfied IN (0,1)),
+            evidence TEXT NOT NULL DEFAULT '',
+            round_no INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_gdcr_group
+            ON group_done_criteria_reports(group_id, round_no, session_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS group_file_writes (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            turn_id TEXT,
+            tool TEXT NOT NULL,
+            path TEXT NOT NULL,
+            round_no INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_gfw_group_path
+            ON group_file_writes(group_id, round_no, path, created_at);
+    """),
 ]
 
 

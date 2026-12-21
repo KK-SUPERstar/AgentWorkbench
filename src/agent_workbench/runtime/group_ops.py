@@ -110,6 +110,7 @@ class GroupOpsMixin(GroupReadMixin):
         roles: dict[str, str] | None = None,
         workspace_path: str | None = None,
         max_rounds: int = 0,
+        retry_limit: int = 5,
         handoff: str = "message",
         budget: dict[str, Any] | None = None,
     ) -> AgentGroup:
@@ -161,6 +162,7 @@ class GroupOpsMixin(GroupReadMixin):
             auto_relay=True,
             collaboration_id=collab.id,
             task_id=collab.task_id,
+            retry_limit=max(0, min(100, int(retry_limit))),
         )
         self.repo.groups.create(group)
         self._conversations.ensure_conversation("group", group.id, title=group.name)
@@ -198,6 +200,7 @@ class GroupOpsMixin(GroupReadMixin):
         roles: dict[str, str] | None = None,
         workspace_path: str | None = None,
         max_rounds: int = 0,
+        retry_limit: int = 5,
         handoff: str = "message",
         budget: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -245,6 +248,7 @@ class GroupOpsMixin(GroupReadMixin):
             handoff=handoff if handoff in ("task", "message") else "task",
             max_rounds=max(0, int(max_rounds)),
             auto_relay=True,
+            retry_limit=max(0, min(100, int(retry_limit))),
         )
         self.repo.groups.create(group)
         group_session.group_id = group.id
@@ -497,6 +501,7 @@ class GroupOpsMixin(GroupReadMixin):
 
     def update_group(self, group_id: str, *, name: str | None = None, objective: str | None = None,
                      speak_policy: str | None = None, max_rounds: int | None = None,
+                     retry_limit: int | None = None,
                      auto_relay: bool | None = None) -> AgentGroup:
         group = self.repo.groups.get(group_id)
         if group is None:
@@ -520,6 +525,8 @@ class GroupOpsMixin(GroupReadMixin):
                 group.speak_policy = speak_policy
             if max_rounds is not None:
                 group.max_rounds = max(0, int(max_rounds))
+            if retry_limit is not None:
+                group.retry_limit = max(0, min(100, int(retry_limit)))
             if auto_relay is not None:
                 group.auto_relay = bool(auto_relay)
         self.repo.groups.update(group)
@@ -1531,10 +1538,117 @@ class GroupOpsMixin(GroupReadMixin):
                     seen.append(session_id)
         return seen
 
+    def record_done_criteria_report(
+        self,
+        group_id: str,
+        session_id: str,
+        turn_id: str | None,
+        *,
+        satisfied: bool,
+        evidence: str = "",
+    ) -> dict[str, Any]:
+        """D-1：成员自报完成判据与证据；未达成时合流 D-2 暂停等待人工。"""
+        group = self.repo.groups.get(group_id)
+        if group is None:
+            return {"status": "error", "error": "群组不存在"}
+        if group.handoff == "message":
+            return {"status": "denied", "error": "会话式接力不启用完成判据自报"}
+        if group.status != "active":
+            return {"status": "denied", "error": f"群组状态为 {group.status}，不能提交完成判据"}
+        if session_id not in set(self.repo.groups.member_session_ids(group_id)):
+            return {"status": "denied", "error": "当前会话不是该群组成员"}
+        clean_evidence = (evidence or "").strip()[:4000]
+        report = self.repo.groups.add_done_criteria_report(
+            group_id=group_id, session_id=session_id, turn_id=turn_id,
+            satisfied=bool(satisfied), evidence=clean_evidence,
+            round_no=int(group.round_no or 0),
+        )
+        member = self.repo.sessions.get(session_id)
+        member_name = member.name if member else session_id
+        status_text = "已达成" if satisfied else "未达成"
+        self._append_round_system_message(
+            group,
+            f"成员 {member_name} 自报完成判据{status_text}" + (
+                f"：{clean_evidence}" if clean_evidence else ""
+            ),
+            kind="done_criteria",
+            extra_metadata={
+                "report_id": report["id"], "session_id": session_id,
+                "satisfied": bool(satisfied), "evidence": clean_evidence,
+                "round_no": report["round_no"],
+            },
+        )
+        self.event_bus.emit(
+            "group", None, status="done_criteria_reported", group_id=group_id,
+            member_session_id=session_id, report_id=report["id"],
+            satisfied=bool(satisfied), evidence=clean_evidence,
+            round_no=report["round_no"], turn_id=turn_id,
+        )
+        result: dict[str, Any] = {
+            "status": "ok", "report": report, "satisfied": bool(satisfied),
+            "round_no": report["round_no"], "paused": False,
+        }
+        if not satisfied:
+            signal_result = self.record_intent_signal(
+                group_id, session_id, turn_id, "blocked",
+                reason=f"完成判据未达成：{clean_evidence or '成员自报未满足'}",
+                details={
+                    "source": "done_criteria_report",
+                    "report_id": report["id"],
+                    "satisfied": False,
+                },
+            )
+            result["signal"] = signal_result
+            result["paused"] = bool(signal_result.get("paused"))
+        return result
+
+    def _aggregate_done_criteria(
+        self, group: AgentGroup, speakers: list[str],
+    ) -> dict[str, Any]:
+        reports = self.repo.groups.latest_done_criteria_reports(
+            group.id, round_no=int(group.round_no or 0),
+        )
+        if not reports:
+            return {
+                "mode": "verdict_only",
+                "required_sessions": speakers,
+                "reported": [],
+                "missing": [],
+                "unsatisfied": [],
+                "passed": None,
+            }
+        report_map = {str(item["session_id"]): item for item in reports}
+        missing = [sid for sid in speakers if sid not in report_map]
+        unsatisfied = [
+            sid for sid in speakers
+            if sid in report_map and not bool(report_map[sid]["satisfied"])
+        ]
+        return {
+            "mode": "criteria_aggregate",
+            "required_sessions": speakers,
+            "reported": [
+                {
+                    "session_id": sid,
+                    "satisfied": bool(item["satisfied"]),
+                    "evidence": item.get("evidence", ""),
+                    "round_no": item.get("round_no", 0),
+                }
+                for sid, item in report_map.items()
+            ],
+            "missing": missing,
+            "unsatisfied": unsatisfied,
+            "passed": not missing and not unsatisfied,
+        }
+
     def record_group_verdict(
         self, group_id: str, session_id: str, accepted: bool, reason: str = "",
     ) -> dict[str, Any]:
-        """G2：末位成员提交验收结论。只有发言顺序最后一位可以写。"""
+        """G2：末位成员提交验收结论。只有发言顺序最后一位可以写。
+
+        D-1：若本轮已有成员 done_criteria 自报，则做聚合验收——全部发言成员
+        都已自报且均 satisfied 才能 accepted，否则强制 rejected 并写明缺口；
+        本轮没有任何自报时保持 verdict_only 兼容。
+        """
         group = self.repo.groups.get(group_id)
         if group is None:
             return {"status": "error", "error": "群组不存在"}
@@ -1557,21 +1671,83 @@ class GroupOpsMixin(GroupReadMixin):
         if group.handoff == "task" and group.verdict == "accepted":
             return {"status": "duplicate", "verdict": "accepted"}
 
-        group.verdict = "accepted" if accepted else "rejected"
-        group.verdict_reason = (reason or "").strip()[:500] or None
+        aggregate = self._aggregate_done_criteria(group, speakers)
+        clean_reason = (reason or "").strip()[:500]
+        effective_accepted = bool(accepted)
+        if aggregate["mode"] == "criteria_aggregate" and not aggregate["passed"]:
+            effective_accepted = False
+            parts: list[str] = []
+            if aggregate["missing"]:
+                parts.append("未自报成员：" + "、".join(aggregate["missing"]))
+            if aggregate["unsatisfied"]:
+                parts.append("未达成成员：" + "、".join(aggregate["unsatisfied"]))
+            prefix = "完成判据聚合未通过（" + "；".join(parts) + "）"
+            clean_reason = (f"{prefix}；{clean_reason}" if clean_reason else prefix)[:500]
+
+        group.verdict = "accepted" if effective_accepted else "rejected"
+        group.verdict_reason = clean_reason or None
         self.repo.groups.update(group)
         self.event_bus.emit(
             "group", None, status="verdict", group_id=group.id,
-            accepted=bool(accepted), reason=group.verdict_reason,
+            accepted=bool(effective_accepted), requested_accepted=bool(accepted),
+            reason=group.verdict_reason,
             round_no=int(group.round_no or 0), speaker_session_id=session_id,
+            aggregate=aggregate,
         )
         return {
             "status": "ok",
             "verdict": group.verdict,
             "reason": group.verdict_reason,
             "round_no": int(group.round_no or 0),
-            "will_end": bool(accepted and group.handoff == "task"),
+            "will_end": bool(effective_accepted and group.handoff == "task"),
+            "aggregate": aggregate,
         }
+
+    def record_group_file_write(
+        self,
+        group_id: str,
+        session_id: str,
+        turn_id: str | None,
+        *,
+        tool: str,
+        path: str,
+    ) -> dict[str, Any]:
+        """D-3：记录共享工作区写入；同一轮次跨成员写同一相对路径时告警。"""
+        group = self.repo.groups.get(group_id)
+        if group is None:
+            return {"conflict": False}
+        round_no = int(group.round_no or 0)
+        conflicts = self.repo.groups.conflicting_group_file_writes(
+            group_id, path=path, round_no=round_no, exclude_session_id=session_id,
+        )
+        self.repo.groups.add_group_file_write(
+            group_id=group_id, session_id=session_id, turn_id=turn_id,
+            tool=tool, path=path, round_no=round_no,
+        )
+        if not conflicts:
+            return {"conflict": False, "path": path, "round_no": round_no}
+        payload = {
+            "status": "conflict",
+            "path": path,
+            "round_no": round_no,
+            "conflicting_sessions": [c["session_id"] for c in conflicts],
+            "conflicts": conflicts,
+            "message": (
+                f"共享工作区写入冲突：{path} 在本轮已由其他成员写入 "
+                f"({', '.join(c['session_id'] for c in conflicts)})"
+            ),
+        }
+        self._append_round_system_message(
+            group, payload["message"], kind="conflict",
+            extra_metadata=payload,
+        )
+        self.event_bus.emit(
+            "group", None, status="shared_state_conflict",
+            group_id=group_id, member_session_id=session_id,
+            path=path, round_no=round_no,
+            conflicting_sessions=payload["conflicting_sessions"], turn_id=turn_id,
+        )
+        return {"conflict": True, **payload}
 
     async def on_group_turn_failed(self, turn: Any, exc: BaseException) -> str | None:
         """G5：接力中的一轮失败 → 原地重试同一发言者；额度用完才终止整组。

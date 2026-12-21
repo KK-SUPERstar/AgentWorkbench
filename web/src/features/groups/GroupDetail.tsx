@@ -284,6 +284,26 @@ export function GroupDetail({
                 ) : null}
               </div>
             ))}
+            {group.done_criteria_reports && group.done_criteria_reports.length > 0 ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-fg-subtle">
+                <span>{t('group.doneCriteria.title')}</span>
+                {group.done_criteria_reports.map((report) => {
+                  const row = report as Record<string, unknown>
+                  const ok = Boolean(row.satisfied)
+                  const sid = String(row.session_id ?? '')
+                  return (
+                    <Badge
+                      key={String(row.id ?? sid)}
+                      variant={ok ? 'success' : 'danger'}
+                      title={String(row.evidence ?? '')}
+                    >
+                      {memberName(sid, members, sid)} ·{' '}
+                      {ok ? t('group.doneCriteria.ok') : t('group.doneCriteria.no')}
+                    </Badge>
+                  )
+                })}
+              </div>
+            ) : null}
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">

@@ -240,6 +240,7 @@ class CollaborationService(ServiceBase):
         roles: dict[str, str] | None = None,
         workspace_path: str | None = None,
         max_rounds: int = 0,
+        retry_limit: int = 5,
         handoff: str = "message",
         budget: dict[str, Any] | None = None,
     ):
@@ -250,6 +251,7 @@ class CollaborationService(ServiceBase):
             roles=roles,
             workspace_path=workspace_path,
             max_rounds=max_rounds,
+            retry_limit=retry_limit,
             handoff=handoff,
             budget=budget,
         )

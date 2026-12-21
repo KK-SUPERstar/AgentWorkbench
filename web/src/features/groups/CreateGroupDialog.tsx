@@ -44,6 +44,7 @@ export function CreateGroupDialog({
   const [objective, setObjective] = useState('')
   const [workspace, setWorkspace] = useState('')
   const [maxRounds, setMaxRounds] = useState('0')
+  const [retryLimit, setRetryLimit] = useState('5')
   const [handoff, setHandoff] = useState<'task' | 'message'>(DEFAULT_GROUP_HANDOFF)
   const [selected, setSelected] = useState<string[]>([])
   const [budgetValues, setBudgetValues] = useState<BudgetFieldValues>(EMPTY_BUDGET_FIELDS)
@@ -60,6 +61,7 @@ export function CreateGroupDialog({
     setObjective('')
     setWorkspace('')
     setMaxRounds('0')
+    setRetryLimit('5')
     setHandoff(DEFAULT_GROUP_HANDOFF)
     setSelected([])
     setBudgetValues(EMPTY_BUDGET_FIELDS)
@@ -92,6 +94,7 @@ export function CreateGroupDialog({
         roles,
         workspace_path: workspace.trim() || null,
         max_rounds: Math.max(0, Number.parseInt(maxRounds, 10) || 0),
+        retry_limit: Math.max(0, Math.min(100, Number.parseInt(retryLimit, 10) || 0)),
         handoff,
         ...(Object.keys(budget).length > 0 ? { budget } : {}),
       })
@@ -138,6 +141,16 @@ export function CreateGroupDialog({
                 min={0}
                 value={maxRounds}
                 onChange={(event) => setMaxRounds(event.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-medium text-fg-muted">{t('group.dialog.retryLimit')}</span>
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                value={retryLimit}
+                onChange={(event) => setRetryLimit(event.target.value)}
               />
             </label>
             <label className="flex flex-col gap-1.5">

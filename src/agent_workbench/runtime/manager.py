@@ -415,6 +415,7 @@ class RuntimeManager(
 
     async def shutdown(self, drain_timeout: float = 30.0) -> None:
         """Graceful drain：停接新任务，在途轮次 drain 宽限内跑完，再关资源池。"""
+        self._persist_metrics_snapshot()
         self._started = False
         self.subscriptions.stop()
         self.signals.stop()

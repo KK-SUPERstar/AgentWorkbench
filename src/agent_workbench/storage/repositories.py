@@ -3353,6 +3353,135 @@ class AgentGroupRepository:
             )
             return int(cursor.rowcount or 0)
 
+    # ---- D-1 成员完成判据自报（Migration 30） ------------------------------
+    def add_done_criteria_report(
+        self,
+        *,
+        group_id: str,
+        session_id: str,
+        turn_id: str | None,
+        satisfied: bool,
+        evidence: str = "",
+        round_no: int = 0,
+    ) -> dict[str, Any]:
+        report_id = new_id("gdcr")
+        created_at = utc_now()
+        self.db.run_transaction(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO group_done_criteria_reports(
+                    id, group_id, session_id, turn_id, satisfied, evidence,
+                    round_no, created_at
+                ) VALUES (?,?,?,?,?,?,?,?)
+                """,
+                (
+                    report_id, group_id, session_id, turn_id,
+                    1 if satisfied else 0, evidence or "", int(round_no), created_at,
+                ),
+            )
+        )
+        return {
+            "id": report_id, "group_id": group_id, "session_id": session_id,
+            "turn_id": turn_id, "satisfied": bool(satisfied),
+            "evidence": evidence or "", "round_no": int(round_no),
+            "created_at": created_at,
+        }
+
+    def latest_done_criteria_reports(
+        self, group_id: str, *, round_no: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """每位成员在该轮次（默认全部轮次）的最新一条自报。"""
+        sql = "SELECT * FROM group_done_criteria_reports WHERE group_id=?"
+        params: list[Any] = [group_id]
+        if round_no is not None:
+            sql += " AND round_no=?"
+            params.append(int(round_no))
+        sql += " ORDER BY created_at DESC, rowid DESC"
+        latest: dict[str, dict[str, Any]] = {}
+        for row in self.db.query(sql, params):
+            session_id = str(row["session_id"])
+            if session_id in latest:
+                continue
+            latest[session_id] = self._done_criteria_row(row)
+        return list(latest.values())
+
+    def list_done_criteria_reports(
+        self, group_id: str, *, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            """
+            SELECT * FROM group_done_criteria_reports
+            WHERE group_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?
+            """,
+            (group_id, max(1, int(limit))),
+        )
+        return [self._done_criteria_row(row) for row in rows]
+
+    @staticmethod
+    def _done_criteria_row(row: Any) -> dict[str, Any]:
+        return {
+            "id": row["id"], "group_id": row["group_id"],
+            "session_id": row["session_id"], "turn_id": row["turn_id"],
+            "satisfied": bool(row["satisfied"]), "evidence": row["evidence"],
+            "round_no": int(row["round_no"] or 0), "created_at": row["created_at"],
+        }
+
+    # ---- D-3 群组共享工作区写入声明（Migration 30） -------------------------
+    def add_group_file_write(
+        self,
+        *,
+        group_id: str,
+        session_id: str,
+        turn_id: str | None,
+        tool: str,
+        path: str,
+        round_no: int = 0,
+    ) -> dict[str, Any]:
+        write_id = new_id("gfw")
+        created_at = utc_now()
+        self.db.run_transaction(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO group_file_writes(
+                    id, group_id, session_id, turn_id, tool, path, round_no, created_at
+                ) VALUES (?,?,?,?,?,?,?,?)
+                """,
+                (
+                    write_id, group_id, session_id, turn_id, tool, path,
+                    int(round_no), created_at,
+                ),
+            )
+        )
+        return {
+            "id": write_id, "group_id": group_id, "session_id": session_id,
+            "turn_id": turn_id, "tool": tool, "path": path,
+            "round_no": int(round_no), "created_at": created_at,
+        }
+
+    def conflicting_group_file_writes(
+        self, group_id: str, *, path: str, round_no: int, exclude_session_id: str,
+    ) -> list[dict[str, Any]]:
+        """同一群组、同一轮次内其他成员对同一相对路径的最近一次写入。"""
+        rows = self.db.query(
+            """
+            SELECT * FROM group_file_writes
+            WHERE group_id=? AND round_no=? AND path=? AND session_id<>?
+            ORDER BY created_at DESC, rowid DESC LIMIT 20
+            """,
+            (group_id, int(round_no), path, exclude_session_id),
+        )
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            sid = str(row["session_id"])
+            if sid in latest:
+                continue
+            latest[sid] = {
+                "id": row["id"], "session_id": sid, "turn_id": row["turn_id"],
+                "tool": row["tool"], "path": row["path"],
+                "round_no": int(row["round_no"] or 0), "created_at": row["created_at"],
+            }
+        return list(latest.values())
+
     def delete(self, group_id: str) -> None:
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM group_members WHERE group_id=?", (group_id,))

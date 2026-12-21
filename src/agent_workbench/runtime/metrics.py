@@ -58,15 +58,35 @@ class RuntimeMetrics:
     def gauges(self) -> dict[str, int]:
         return self._gauges
 
+    @staticmethod
+    def _quantile(sorted_values: list[float], q: float) -> float:
+        """线性插值分位数（与 numpy 默认线性法一致），空样本由调用方兜底。"""
+        if not sorted_values:
+            return 0.0
+        if len(sorted_values) == 1:
+            return sorted_values[0]
+        rank = max(0.0, min(1.0, q)) * (len(sorted_values) - 1)
+        lower = int(rank)
+        upper = min(len(sorted_values) - 1, lower + 1)
+        fraction = rank - lower
+        return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction
+
     def timing_summary(self, name: str) -> dict[str, Any]:
         bucket = self._timings.get(name)
         if not bucket:
-            return {"count": 0, "avg": 0.0, "max": 0.0}
+            return {
+                "count": 0, "avg": 0.0, "max": 0.0,
+                "p50": 0.0, "p95": 0.0, "p99": 0.0,
+            }
         values = list(bucket)
+        ordered = sorted(values)
         return {
             "count": len(values),
             "avg": round(sum(values) / len(values), 2),
             "max": round(max(values), 2),
+            "p50": round(self._quantile(ordered, 0.50), 2),
+            "p95": round(self._quantile(ordered, 0.95), 2),
+            "p99": round(self._quantile(ordered, 0.99), 2),
         }
 
     def snapshot(self) -> dict[str, Any]:

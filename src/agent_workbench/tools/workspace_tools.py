@@ -185,6 +185,23 @@ def _finish_effect(deps: SessionDeps, decision, result: str, status: str = "succ
         )
 
 
+def _shared_state_warning(deps: SessionDeps, target: Path, tool: str) -> Any | None:
+    """D-3：把共享工作区写入声明给群组回调；返回冲突信息（如有）。"""
+    if deps.group_file_write is None or deps.workspace_root is None:
+        return None
+    try:
+        rel = target.resolve().relative_to(deps.workspace_root.resolve()).as_posix()
+    except ValueError:
+        rel = target.name
+    try:
+        outcome = deps.group_file_write(rel, tool)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(outcome, dict) and outcome.get("conflict"):
+        return outcome
+    return None
+
+
 async def write_file(ctx: RunContext[SessionDeps], path: str, content: str) -> str:
     """Write UTF-8 text to a file inside the session workspace.
 
@@ -231,10 +248,14 @@ async def write_file(ctx: RunContext[SessionDeps], path: str, content: str) -> s
         message = redact(f"{type(exc).__name__}: {exc}")
         _finish_effect(deps, decision, "", status="failed", error=message)
         return _error("write_file", message)
-    result = _json({
+    payload = {
         "status": "success", "tool": "write_file", "path": str(target),
         "bytes": len(content.encode("utf-8")),
-    })
+    }
+    conflict = _shared_state_warning(deps, target, "write_file")
+    if conflict:
+        payload["shared_state_conflict"] = conflict
+    result = _json(payload)
     _finish_effect(deps, decision, result)
     return result
 
@@ -420,7 +441,7 @@ async def apply_patch(ctx: RunContext[SessionDeps], path: str, patch: str) -> st
         return _error("apply_patch", message, elapsed)
 
     elapsed = int((time.perf_counter() - started) * 1000)
-    payload = _json({
+    payload_dict = {
         "status": "success",
         "tool": "apply_patch",
         "path": str(target),
@@ -429,6 +450,10 @@ async def apply_patch(ctx: RunContext[SessionDeps], path: str, patch: str) -> st
         "hunks": result.hunks,
         "post_sha256": _file_sha256(target),
         "duration_ms": elapsed,
-    })
+    }
+    conflict = _shared_state_warning(deps, target, "apply_patch")
+    if conflict:
+        payload_dict["shared_state_conflict"] = conflict
+    payload = _json(payload_dict)
     _finish_effect(deps, decision, payload)
     return payload

@@ -77,6 +77,7 @@ export function EditGroupDialog({
   const [objective, setObjective] = useState(group.objective ?? '')
   const [workspace, setWorkspace] = useState(group.workspace_path ?? '')
   const [maxRounds, setMaxRounds] = useState(String(group.max_rounds ?? 0))
+  const [retryLimit, setRetryLimit] = useState(String(group.retry_limit ?? 5))
   const [autoRelay, setAutoRelay] = useState(Boolean(group.auto_relay))
   const [rows, setRows] = useState<MemberRow[]>(() => memberRows(group))
   const [busy, setBusy] = useState(false)
@@ -107,6 +108,7 @@ export function EditGroupDialog({
         name: name.trim(),
         objective: objective.trim(),
         max_rounds: Math.max(0, Number.parseInt(maxRounds, 10) || 0),
+        retry_limit: Math.max(0, Math.min(100, Number.parseInt(retryLimit, 10) || 0)),
         auto_relay: autoRelay,
       })
       // F-05：共享工作区修改（后端 set_group_workspace 同步成员会话）。
@@ -227,6 +229,17 @@ export function EditGroupDialog({
                 min={0}
                 value={maxRounds}
                 onChange={(event) => setMaxRounds(event.target.value)}
+                disabled={running}
+              />
+            </label>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-medium text-fg-muted">{t('group.dialog.retryLimit')}</span>
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                value={retryLimit}
+                onChange={(event) => setRetryLimit(event.target.value)}
                 disabled={running}
               />
             </label>

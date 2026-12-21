@@ -48,6 +48,7 @@ async def create_group(payload: GroupCreatePayload, service: AppService = Depend
             roles=payload.roles,
             workspace_path=payload.workspace_path,
             max_rounds=payload.max_rounds,
+            retry_limit=payload.retry_limit,
             handoff=payload.handoff,
             budget=payload.budget,
         )
@@ -63,6 +64,7 @@ async def create_group(payload: GroupCreatePayload, service: AppService = Depend
         roles=payload.roles,
         workspace_path=payload.workspace_path,
         max_rounds=payload.max_rounds,
+        retry_limit=payload.retry_limit,
         handoff=payload.handoff,
         budget=payload.budget,
     )
@@ -87,6 +89,7 @@ async def update_group(group_id: str, payload: GroupUpdatePayload, service: AppS
         objective=payload.objective,
         speak_policy=payload.speak_policy,
         max_rounds=payload.max_rounds,
+        retry_limit=payload.retry_limit,
         auto_relay=payload.auto_relay,
     )
     if payload.routes is not None:

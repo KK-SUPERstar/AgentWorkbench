@@ -34,6 +34,14 @@ class ObservabilityMixin:
         self.pause_timeout_s = DEFAULT_PAUSE_TIMEOUT_SECONDS
         self._pause_timeout_notified: set[str] = set()
         self._watchdog_task: asyncio.Task | None = None
+        # R-02：上一份持久化指标快照（settings 表 runtime.metrics_last）。
+        self._metrics_last_key = "runtime.metrics_last"
+        try:
+            self._last_persisted_metrics = self.repo.settings.get_json(
+                self._metrics_last_key, None,
+            )
+        except Exception:  # noqa: BLE001
+            self._last_persisted_metrics = None
 
     def scan_pause_timeouts(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """D-2 最小闭环：暂停（blocked/need_info 或人工）/ 预算暂停超时提醒。
@@ -137,6 +145,7 @@ class ObservabilityMixin:
                 self.metrics.inc("watchdog.compensated_sessions_total", len(woken))
                 self.metrics.set_gauge("watchdog.last_woken_sessions", len(woken))
                 self.metrics.set_meta("watchdog.last_run_at", utc_now())
+                self._persist_metrics_snapshot()
                 self.event_bus.emit(
                     "runtime", None, status="idle_scan",
                     interval_s=self.idle_scan_interval, woken_sessions=woken,
@@ -144,6 +153,17 @@ class ObservabilityMixin:
                 )
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit("error", None, message=f"空闲扫描失败：{redact(str(exc))}")
+
+    def _persist_metrics_snapshot(self) -> dict[str, Any] | None:
+        """R-02：把当前快照写入 settings.runtime.metrics_last（不含 last_persisted）。"""
+        try:
+            snapshot = self.metrics_snapshot()
+            persisted = {k: v for k, v in snapshot.items() if k != "last_persisted"}
+            self.repo.settings.set_json(self._metrics_last_key, persisted)
+            self._last_persisted_metrics = persisted
+            return persisted
+        except Exception:  # noqa: BLE001
+            return None
 
     def metrics_snapshot(self) -> dict[str, Any]:
         """P0-2：运行时关键指标快照（只读，不触发执行）。
@@ -208,4 +228,5 @@ class ObservabilityMixin:
                 "truncated_total": int(counters.get("context_budget.truncated_total", 0)),
                 "last_audit": meta.get("context_budget.last_audit"),
             },
+            "last_persisted": getattr(self, "_last_persisted_metrics", None),
         }

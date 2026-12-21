@@ -241,7 +241,16 @@ def build_default_registry() -> ToolRegistry:
         send_message,
     )
     from agent_workbench.tools.git_tools import git_diff
-    from agent_workbench.tools.group_tools import report_intent, report_verdict
+    from agent_workbench.tools.group_tools import (
+        report_done_criteria,
+        report_intent,
+        report_verdict,
+    )
+    from agent_workbench.tools.meta_tools import (
+        ask_user,
+        budget_self_check,
+        run_verification,
+    )
     from agent_workbench.tools.workspace_tools import (
         apply_patch,
         git_status,
@@ -334,6 +343,27 @@ def build_default_registry() -> ToolRegistry:
             name="report_intent", func=report_intent, requires_group=True,
             side_effect=True, capability="collaboration",
             summary="Report your explicit intent status: blocked / need_info / handoff.",
+        ),
+        ToolSpec(
+            name="report_done_criteria", func=report_done_criteria, requires_group=True,
+            side_effect=True, capability="collaboration",
+            summary="Report your done_criteria self-assessment and evidence (D-1 aggregate acceptance).",
+        ),
+        # ---- P1 元工具：human-in-the-loop / 预算自查 / 统一验证 ----------------
+        ToolSpec(
+            name="ask_user", func=ask_user, permission="read", side_effect=True,
+            capability="collaboration",
+            summary="Ask the user a blocking question and wait for a reply (pauses relay).",
+        ),
+        ToolSpec(
+            name="budget_self_check", func=budget_self_check, permission="read",
+            capability="runtime",
+            summary="Read-only snapshot of the current task budget usage, limits and remaining.",
+        ),
+        ToolSpec(
+            name="run_verification", func=run_verification, permission="terminal",
+            side_effect=True, timeout_s=None, capability="terminal",
+            summary="Run a unified test/lint/typecheck verification with auto-detected command.",
         ),
         # ---- 画布 / 代码图谱（规格 §9）------------------------------------
         ToolSpec(

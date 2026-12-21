@@ -170,13 +170,32 @@ def build_agent(
               "codegraph_index again (force). If it shows 'failed', the index "
               "failed — report the error, do not retry in a loop."
         )
+    meta_policy_parts: list[str] = []
+    if "ask_user" in authorized:
+        meta_policy_parts.append(
+            "When you are blocked on information or a decision only the user can provide, "
+            "call ask_user(question=...) instead of guessing or fabricating; after it returns, "
+            "stop and wait for the user's reply."
+        )
+    if "budget_self_check" in authorized:
+        meta_policy_parts.append(
+            "In long task turns or multi-round tool loops, call budget_self_check to inspect "
+            "remaining task budget and converge or report before the runtime pauses the task."
+        )
+    if "run_verification" in authorized:
+        meta_policy_parts.append(
+            "Before claiming tests/lint/typecheck pass or reporting done_criteria, run the "
+            "relevant check with run_verification (kind=test|lint|typecheck) and cite its "
+            "command and exit_code as evidence; never claim verification without a tool result."
+        )
+    meta_policy = ("\nMeta tool policy: " + " ".join(meta_policy_parts)) if meta_policy_parts else ""
     instructions = (
         "You are a session in AgentWorkbench, a Windows 11 desktop multi-session agent workbench.\n"
         f"Session: {session.name}. Workspace: {workspace_text}. Enabled permissions: {permission_text}.\n"
         "Use the provided tools for real work. Never claim a file operation, command, or message succeeded "
         "unless a tool result confirms it. If a tool is denied, explain the permission boundary instead of "
         "trying to bypass it. Keep answers concise unless the user asks for detail.\n"
-    ) + no_workspace_note + workspace_path_note + canvas_policy
+    ) + no_workspace_note + workspace_path_note + canvas_policy + meta_policy
     if deps.collaboration is not None:
         c = deps.collaboration
         instructions += (
@@ -188,11 +207,19 @@ def build_agent(
             "Do not invent messages or claim a peer replied.\n"
         )
     if deps.group_verdict is not None:
+        done_criteria_note = ""
+        if deps.done_criteria_report is not None:
+            done_criteria_note = (
+                "完成本轮工作后必须先调用 report_done_criteria(satisfied=..., evidence=...) 上报"
+                "你的完成判据自报（evidence 写清验证命令/退出码/改动文件）；satisfied=false 会"
+                "暂停接力等待人工。末位成员的 report_verdict 会聚合本轮全部成员的自报：任一人"
+                "未自报或未达成都会强制驳回。"
+            )
         if deps.group_is_last_speaker:
             instructions += (
                 "\n<group-verdict>\n"
-                "你是本群组发言顺序的最后一位，负责最终验收。完成本轮工作后必须调用 "
-                "report_verdict 提交结论：任务真正达标用 accepted=true；未达标用 "
+                "你是本群组发言顺序的最后一位，负责最终验收。" + done_criteria_note +
+                "随后必须调用 report_verdict 提交结论：任务真正达标用 accepted=true；未达标用 "
                 "accepted=false，并在 reason 里写清楚下一轮需要修复什么（会原样传回给"
                 "第一位成员）。不要用普通文本代替这个工具调用。\n"
                 "</group-verdict>\n"
@@ -200,8 +227,8 @@ def build_agent(
         else:
             instructions += (
                 "\n<group-verdict>\n"
-                "你不是末位成员，不要调用 report_verdict。完成后把本轮结果作为公开输出"
-                "交给下一位成员即可。\n"
+                "你不是末位成员，不要调用 report_verdict。" + done_criteria_note +
+                "完成后把本轮结果作为公开输出交给下一位成员即可。\n"
                 "</group-verdict>\n"
             )
     # 结构化意图（分层注入，优先级从高到低）：

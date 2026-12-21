@@ -94,6 +94,37 @@ export function useSessionMetrics(id: string | null) {
   })
 }
 
+/** F-06：SignalHub 协作成员信号（成员状态/age/stale），InspectorPanel 展示。 */
+export function useSessionSignals(id: string | null) {
+  return useQuery({
+    queryKey: qk.signals(id ?? ''),
+    queryFn: () => api.sessionSignals(id as string).then((r) => r.items),
+    enabled: Boolean(id),
+    staleTime: 3_000,
+    refetchInterval: 5_000,
+  })
+}
+
+/** F-04：会话订阅列表（观察/唤醒规则）。 */
+export function useSubscriptions(id: string | null) {
+  return useQuery({
+    queryKey: qk.subscriptions(id ?? ''),
+    queryFn: () => api.subscriptions(id as string).then((r) => r.items),
+    enabled: Boolean(id),
+    staleTime: 3_000,
+  })
+}
+
+/** F-04：会话订阅收件箱（已接收事件）。 */
+export function useSubscriptionInbox(id: string | null, limit = 30) {
+  return useQuery({
+    queryKey: qk.inbox(id ?? ''),
+    queryFn: () => api.subscriptionInbox(id as string, limit).then((r) => r.items),
+    enabled: Boolean(id),
+    staleTime: 3_000,
+  })
+}
+
 export function useSessionErrors(id: string | null) {
   return useQuery({
     queryKey: qk.errors(id ?? ''),

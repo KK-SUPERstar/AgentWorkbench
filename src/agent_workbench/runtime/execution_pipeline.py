@@ -262,11 +262,78 @@ class ExecutionPipeline:
         # send_message），所以这里必须按 collaboration_id 直接反查群组。
         group, group_is_last_speaker = self.build_group_context(request.collaboration_id)
         group_verdict = None
+        done_criteria_report = None
+        group_file_write = None
         if group is not None and group.handoff == "task":
             async def _report(accepted: bool, reason: str) -> dict[str, Any]:
                 return self.manager.record_group_verdict(group.id, session.id, accepted, reason)
 
             group_verdict = _report
+
+            async def _done_criteria(satisfied: bool, evidence: str = "") -> dict[str, Any]:
+                return self.manager.record_done_criteria_report(
+                    group.id, session.id, turn.id,
+                    satisfied=satisfied, evidence=evidence,
+                )
+
+            done_criteria_report = _done_criteria
+            if group.workspace_path:
+                def _file_write(path: str, tool: str) -> dict[str, Any]:
+                    return self.manager.record_group_file_write(
+                        group.id, session.id, turn.id, tool=tool, path=path,
+                    )
+
+                group_file_write = _file_write
+
+        async def _user_question(question: str, details: str = "") -> dict[str, Any]:
+            """单聊 human-in-the-loop：写会话级 need_info 信号并通知前端等待。"""
+            signal = self.repo.groups.add_intent_signal(
+                group_id=session.id, session_id=session.id, turn_id=turn.id,
+                kind="need_info", reason=question,
+                details={
+                    "source": "ask_user", "question": question,
+                    "details": details or "",
+                },
+                scope="session",
+            )
+            self.event_bus.emit(
+                "session_status", session.id, status="waiting_user",
+                question=question, turn_id=turn.id, signal_id=signal["id"],
+            )
+            return {"status": "ok", "signal_id": signal["id"], "question": question}
+
+        async def _budget_snapshot() -> dict[str, Any]:
+            task_id = turn.task_id or (group.task_id if group is not None else None)
+            if not task_id:
+                return {"available": False, "reason": "当前会话没有关联任务预算"}
+            task = self.repo.tasks.get(task_id)
+            report = self.manager.budget.evaluate(task_id)
+            if task is None or report is None:
+                return {"available": False, "reason": "关联任务不存在", "task_id": task_id}
+            usage_key_map = {
+                "max_tokens": "total_tokens",
+                "max_model_calls": "model_calls",
+                "max_tool_calls": "tool_calls",
+                "max_wall_seconds": "wall_seconds",
+            }
+            remaining: dict[str, float] = {}
+            for limit_key, usage_key in usage_key_map.items():
+                if limit_key in report.limits:
+                    remaining[limit_key] = max(
+                        0.0, float(report.limits[limit_key]) - float(report.usage.get(usage_key, 0)),
+                    )
+            return {
+                "available": True,
+                "task_id": task_id,
+                "task_status": task.status,
+                "limits": report.limits,
+                "usage": report.usage,
+                "remaining": remaining,
+                "exceeded": [item.to_dict() for item in report.exceeded],
+                "blocked": report.blocked,
+                "reason": report.reason(),
+            }
+
         # 26：群组范围内人工定义的工具执行能力（可放大、仅群组内生效）与成员分工。
         # 结构化意图：member_intent 支持 legacy 字符串与结构化对象（role/goal/
         # scope/done_criteria/handoff_rule），统一渲染为带标签的分层注入文本。
@@ -342,6 +409,10 @@ class ExecutionPipeline:
             group_handoff=group.handoff if group is not None else None,
             group_verdict=group_verdict,
             group_is_last_speaker=group_is_last_speaker,
+            done_criteria_report=done_criteria_report,
+            group_file_write=group_file_write,
+            user_question=_user_question,
+            budget_snapshot=_budget_snapshot,
             member_intent=member_intent,
             group_objective=group_objective,
             group_intent_signal=group_intent_signal,

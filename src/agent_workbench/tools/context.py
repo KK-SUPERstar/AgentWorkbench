@@ -39,6 +39,12 @@ class SessionDeps:
     group_handoff: str | None = None
     group_verdict: Callable[[bool, str], Awaitable[dict[str, Any]]] | None = None
     group_is_last_speaker: bool = False
+    # D-1：成员自报完成判据与证据；D-3：共享工作区写入声明（返回冲突信息）。
+    done_criteria_report: Callable[[bool, str], Awaitable[dict[str, Any]]] | None = None
+    group_file_write: Callable[[str, str], dict[str, Any]] | None = None
+    # P1 元工具：human-in-the-loop 提问回调与任务预算只读快照回调。
+    user_question: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None
+    budget_snapshot: Callable[[], Awaitable[dict[str, Any]]] | None = None
     # 人工定义的成员分工（26）：本成员在群组内的职责/交付物，非空时注入系统提示。
     # 结构化意图（Migration 28）：可带 role/goal/scope/done_criteria/handoff_rule。
     member_intent: str = ""

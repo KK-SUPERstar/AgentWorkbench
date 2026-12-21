@@ -119,6 +119,8 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
       intent_signals_resolved: '意图信号已处理，接力已恢复',
       intent_audit_warning: '结构化意图缺少完成判据（done_criteria），请补全成员意图',
       pause_timeout: `暂停已超时（${data.waited_s ?? '—'}s），仍等待人工处理`,
+      done_criteria_reported: `成员完成判据自报：${data.satisfied ? '已达成' : `未达成（${asString(data.evidence) ?? '待人工处理'}）`}`,
+      shared_state_conflict: `共享工作区写入冲突：${asString(data.path) ?? '同一文件被多个成员修改'}`,
     }
     const text = notices[status]
     if (text) {
@@ -207,6 +209,7 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
           ),
         }))
         invalidate(['sessions'], 300)
+        if (sessionId) invalidate(qk.signals(sessionId), 150)
         break
       }
       default:

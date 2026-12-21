@@ -244,6 +244,8 @@ export interface Group {
   workspace_path?: string | null
   speak_policy?: string
   max_rounds?: number
+  /** F-13：接力失败重试上限（0 = 不重试） */
+  retry_limit?: number
   auto_relay?: boolean
   collaboration_id?: string | null
   task_id?: string | null
@@ -253,6 +255,8 @@ export interface Group {
   progress?: GroupProgress
   /** 结构化意图：成员 open 的意图信号（blocked / need_info / handoff） */
   intent_signals?: IntentSignal[]
+  /** D-1：本轮各成员完成判据自报（末位验收聚合依据） */
+  done_criteria_reports?: Json[]
   created_at?: string
   updated_at?: string
   [key: string]: unknown

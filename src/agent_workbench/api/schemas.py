@@ -151,6 +151,7 @@ class GroupCreatePayload(BaseModel):
     roles: dict[str, str] = Field(default_factory=dict)
     workspace_path: str | None = None
     max_rounds: int = 0
+    retry_limit: int = Field(default=5, ge=0, le=100)
     # 普通群组默认是持续对话；工程任务/末位验收必须由用户显式选择 task。
     handoff: str = "message"  # task（消息当任务轮）| message（会话式收消息自然回复）
     budget: dict[str, Any] | None = None
@@ -212,6 +213,7 @@ class GroupUpdatePayload(BaseModel):
     objective: str | None = None
     speak_policy: str | None = None
     max_rounds: int | None = None
+    retry_limit: int | None = Field(default=None, ge=0, le=100)
     auto_relay: bool | None = None
     routes: list[GroupRoutePayload] | None = None
 
