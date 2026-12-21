@@ -79,6 +79,8 @@ async def submit_stage_artifact(
     summary: str = "",
     commit_sha: str | None = None,
     revision: int | None = None,
+    intent_ref: str | None = None,
+    changed_paths: list[str] | None = None,
     request_review: bool = False,
 ) -> str:
     """提交当前阶段的产出（artifact.submitted，revision 由版本锁单调递增）。
@@ -88,6 +90,10 @@ async def submit_stage_artifact(
         ref: 产出引用（文件路径 / commit / 附件 / 交付物标识）。
         summary: 产出摘要与证据。
         revision: 可选，必须等于当前 revision+1；过期会被 revision lock 拒绝。
+        intent_ref: 触发本阶段的 stage.unlocked / rework.requested 事件 intent_ref
+            （见 <stage-sync> 的 intent_ref，因果一致性规则必检）。
+        changed_paths: 本次改动仓库相对路径列表；声明了 scope_paths 的阶段必须提供
+            （或提供可解析 diff 的 commit_sha）。
         request_review: 是否同一事务顺带发起评审（等价于再调 request_stage_review）。
     """
     guarded = _guard(ctx)
@@ -98,6 +104,7 @@ async def submit_stage_artifact(
         result = await service.submit_artifact_async(
             task_id, stage_id, ref=ref, summary=summary,
             commit_sha=commit_sha, revision=revision,
+            intent_ref=intent_ref, changed_paths=changed_paths or [],
             actor_session_id=ctx.deps.session_id, actor_source="agent",
             request_review=request_review,
         )

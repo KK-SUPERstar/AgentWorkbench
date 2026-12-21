@@ -352,6 +352,8 @@ export interface StageArtifact {
   revision?: number
   ref?: string
   commit_sha?: string | null
+  intent_ref?: string | null
+  changed_paths?: string[]
   summary?: string
   actor_session_id?: string
   created_at?: string
@@ -392,6 +394,38 @@ export interface StageVerificationReplay {
   [key: string]: unknown
 }
 
+export interface CausalConsistencyCheck {
+  name?: string
+  ok?: boolean
+  source?: 'llm' | 'rule' | string
+  detail?: string
+  evidence?: Record<string, unknown>
+}
+
+export interface CausalOverrideAttempt {
+  check?: string
+  claimed_ok?: boolean | null
+  claimed_source?: string
+  actual_ok?: boolean
+  rejected?: boolean
+  detail?: string
+}
+
+export interface CausalConsistency {
+  stage_id?: string
+  revision?: number
+  passed?: boolean
+  failed_checks?: string[]
+  scope_checked?: boolean
+  checks?: CausalConsistencyCheck[]
+  override_attempts?: CausalOverrideAttempt[]
+  changed_paths?: string[]
+  scope_paths?: string[]
+  artifact_intent_ref?: string
+  allowed_intent_refs?: string[]
+  checked_at?: string
+}
+
 export interface StageVerificationReport {
   id?: string
   stage_id?: string
@@ -399,6 +433,8 @@ export interface StageVerificationReport {
   decision?: string
   requested_decision?: string
   objective_passed?: boolean
+  causal_passed?: boolean
+  causal_consistency?: CausalConsistency
   summary?: string
   checks?: StageVerificationCheck[]
   suggestions?: StageVerificationSuggestion[]
@@ -423,6 +459,11 @@ export interface StageItem {
   producer_session_id?: string | null
   reviewer_session_id?: string | null
   exit_criteria?: string[]
+  scope_paths?: string[]
+  scope_limit?: string
+  trigger_intent_ref?: string
+  trigger_event_id?: string
+  trigger_kind?: string
   depends_on?: string[]
   baseline_paths?: string[]
   baseline_commit?: string | null

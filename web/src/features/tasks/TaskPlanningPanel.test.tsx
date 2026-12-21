@@ -98,11 +98,25 @@ function seed() {
         reviews: [{ decision: 'rework', revision: 1, feedback: { reason: '缺少测试' } }],
         baseline_paths: ['tests/baseline'],
         baseline_commit: 'abc1234',
+        scope_paths: ['src/calc.py', 'tests/test_calc.py'],
+        scope_limit: '仅 src/calc.py 与 tests/test_calc.py',
+        trigger_intent_ref: 'sevt_unlock_1',
         verification_reports: [{
           revision: 2,
           decision: 'rework',
           requested_decision: 'pass',
           objective_passed: false,
+          causal_passed: false,
+          causal_consistency: {
+            passed: false,
+            scope_checked: true,
+            failed_checks: ['within_scope'],
+            checks: [
+              { name: 'responds_to_ask', ok: true, source: 'llm', detail: 'responds' },
+              { name: 'within_scope', ok: false, source: 'rule', detail: '越界改动：src/out_of_scope.py' },
+            ],
+            override_attempts: [{ check: 'within_scope', claimed_ok: true, actual_ok: false, rejected: true }],
+          },
           summary: 'unittest failed',
           checks: [{
             name: 'test',
@@ -183,6 +197,35 @@ describe('TaskPlanningPanel', () => {
     expect(screen.getAllByText(/仅 src\/calc\.py/).length).toBeGreaterThan(0)
     expect(screen.getAllByText(/python -m pytest -q tests\/baseline/).length).toBeGreaterThan(0)
     expect(screen.getAllByText(/artifact:\/\/run\/9/).length).toBeGreaterThan(0)
+    expect(screen.getByTestId('causal-consistency')).toBeInTheDocument()
+    expect(screen.getByText('因果一致性（方案 B）')).toBeInTheDocument()
+    expect(screen.getByText('因果检查未通过')).toBeInTheDocument()
+    expect(screen.getByText('系统规则')).toBeInTheDocument()
+    expect(screen.getByText(/越界改动：src\/out_of_scope\.py/)).toBeInTheDocument()
+    expect(screen.getByText(/已拒绝 LLM 覆盖规则尝试: within_scope/)).toBeInTheDocument()
+  })
+
+  it('submits artifact with auto-filled intent_ref and changed_paths for causal review', async () => {
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      stages: [{ ...mocks.stages.current!.stages[0], status: 'unlocked' }],
+    }
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: '提交产出' }))
+    expect(screen.getByDisplayValue('sevt_unlock_1')).toBeInTheDocument()
+    fireEvent.change(screen.getByPlaceholderText(/^产出引用/), { target: { value: 'commit://abc' } })
+    fireEvent.change(screen.getByPlaceholderText(/changed_paths/), { target: { value: 'src/calc.py\ntests/test_calc.py' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认提交' }))
+    await waitFor(() => {
+      expect(mocks.api.submitTaskStageArtifact).toHaveBeenCalledWith('t1', 'st1', {
+        ref: 'commit://abc',
+        commit_sha: undefined,
+        intent_ref: 'sevt_unlock_1',
+        changed_paths: ['src/calc.py', 'tests/test_calc.py'],
+        summary: '',
+        request_review: true,
+      })
+    })
   })
 
   it('approves a pending proposal and submits a review decision', async () => {

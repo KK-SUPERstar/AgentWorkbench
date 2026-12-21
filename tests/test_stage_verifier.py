@@ -13,6 +13,7 @@ from agent_workbench.runtime.task_planning import PlanningError, TaskPlanningSer
 from agent_workbench.runtime.verification import (
     baseline_integrity_check,
     enforce_objective_verdict,
+    evaluate_causal_consistency,
     hash_baseline_paths,
     resolve_verifier_stage,
     validate_verifier_command,
@@ -91,6 +92,22 @@ def _deps(tmp_path: Path, svc, workspace: Path, checks: list[dict] | None = None
         verifier_mode=True, verifier_stage_id="st1", verifier_revision=revision,
         verifier_checks=checks if checks is not None else [],
     )
+
+
+def _causal(ok: bool = True, detail: str = "responds to ask", **extra) -> dict:
+    data = {"responds_to_ask": {"ok": ok, "detail": detail}}
+    data.update(extra)
+    return data
+
+
+def _trigger_ref(svc: TaskPlanningService, stage_id: str) -> str:
+    events = svc.list_stage_events("t1")
+    picked = None
+    for ev in events:
+        if ev["kind"] in ("stage.unlocked", "rework.requested") and (ev.get("payload") or {}).get("stage_id") == stage_id:
+            picked = ev
+    assert picked is not None
+    return str((picked.get("payload") or {}).get("intent_ref") or picked["event_id"])
 
 
 def _suggestion() -> dict[str, str]:
@@ -193,6 +210,7 @@ async def test_report_objective_override_rework_suggestions_and_escalation(tmp_p
     await svc.plan_stages("t1", _stages(max_rework=1))
     await svc.submit_artifact_async(
         "t1", "st1", ref="artifact://st1/v1", summary="v1", actor_session_id="s1", request_review=True,
+        intent_ref=_trigger_ref(svc, "st1"),
     )
     baseline = repo.planning.get_stage_baseline("st1")
     assert baseline is not None and "tests/baseline/test_base.py" in baseline["hashes"]
@@ -203,6 +221,7 @@ async def test_report_objective_override_rework_suggestions_and_escalation(tmp_p
     }])
     no_sugg = json.loads(await report_verification(
         SimpleNamespace(deps=deps_fail), "pass", summary="looks good",
+        causal_consistency=_causal(),
     ))
     assert no_sugg["status"] == "error"
     # 带 suggestions：pass 被强制降级为 rework，并驱动 rework 投递注入建议
@@ -212,6 +231,7 @@ async def test_report_objective_override_rework_suggestions_and_escalation(tmp_p
     }])
     out = json.loads(await report_verification(
         SimpleNamespace(deps=deps), "pass", summary="LLM thought ok", suggestions=[_suggestion()],
+        causal_consistency=_causal(),
     ))
     assert out["status"] == "success"
     assert out["requested_decision"] == "pass" and out["decision"] == "rework"
@@ -226,12 +246,14 @@ async def test_report_objective_override_rework_suggestions_and_escalation(tmp_p
     # revision 2 重新提交，再次失败 -> 超 max_rework -> escalated
     await svc.submit_artifact_async(
         "t1", "st1", ref="artifact://st1/v2", summary="v2", actor_session_id="s1", request_review=True,
+        intent_ref=_trigger_ref(svc, "st1"),
     )
     deps2 = _deps(tmp_path, svc, ws, checks=[{
         "name": "test", "cmd": "python -m pytest -q", "exit_code": 1, "summary": "still failed", "evidence": "",
     }], revision=2)
     esc = json.loads(await report_verification(
         SimpleNamespace(deps=deps2), "rework", summary="still bad", suggestions=[_suggestion()],
+        causal_consistency=_causal(),
     ))
     assert "stage.escalated" in esc["events"]
     assert len(escalations) == 1 and escalations[0]["reason"] == "max_rework"
@@ -245,6 +267,7 @@ async def test_pass_unlocks_next_and_baseline_tamper_blocks_pass(tmp_path: Path)
     await svc.plan_stages("t1", _stages())
     await svc.submit_artifact_async(
         "t1", "st1", ref="artifact://st1/v1", summary="v1", actor_session_id="s1", request_review=True,
+        intent_ref=_trigger_ref(svc, "st1"),
     )
     # 超时无 suggestions 的 rework 被拒；全绿 pass 解锁 st2
     deps = _deps(tmp_path, svc, ws, checks=[{
@@ -252,6 +275,7 @@ async def test_pass_unlocks_next_and_baseline_tamper_blocks_pass(tmp_path: Path)
     }])
     out = json.loads(await report_verification(
         SimpleNamespace(deps=deps), "pass", summary="all green",
+        causal_consistency=_causal(),
     ))
     assert out["status"] == "success" and out["decision"] == "pass" and out["objective_passed"] is True
     event_kinds = [e["kind"] for e in svc.list_stage_events("t1")]
@@ -266,6 +290,7 @@ async def test_pass_unlocks_next_and_baseline_tamper_blocks_pass(tmp_path: Path)
     # 第二关基线防篡改：producer 改了 tests/baseline，即使 run_verification 全绿也禁止 pass
     await svc.submit_artifact_async(
         "t1", "st2", ref="artifact://st2/v1", summary="v1", actor_session_id="s1", request_review=True,
+        intent_ref=_trigger_ref(svc, "st2"),
     )
     (ws / "tests" / "baseline" / "test_base.py").write_text("def test_ok():\n    pass  # tampered\n", encoding="utf-8")
     deps2 = SessionDeps(
@@ -277,6 +302,7 @@ async def test_pass_unlocks_next_and_baseline_tamper_blocks_pass(tmp_path: Path)
     )
     tampered = json.loads(await report_verification(
         SimpleNamespace(deps=deps2), "pass", summary="green but tampered", suggestions=[_suggestion()],
+        causal_consistency=_causal(),
     ))
     assert tampered["decision"] == "rework" and tampered["objective_passed"] is False
     report = tampered["report"]
@@ -327,3 +353,156 @@ def test_baseline_integrity_changed_hash(tmp_path: Path):
     f.unlink()
     missing = baseline_integrity_check(locked, ws)
     assert missing["exit_code"] == 1
+
+
+@pytest.mark.asyncio
+async def test_causal_scope_violation_forces_rework_and_records_override(tmp_path: Path):
+    """方案 B：越界改动由系统规则判 fail，pass 强制 rework，LLM 覆盖尝试被拒并记录。"""
+    from agent_workbench.runtime.verification import render_causal_context
+
+    repo, svc, deliveries, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    stages = _stages()
+    stages[0]["scope_paths"] = ["src/calc.py", "tests/test_calc.py"]
+    stages[0]["scope_limit"] = "仅允许改 calc 与对应测试"
+    await svc.plan_stages("t1", stages)
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://calc/v1", summary="cache hack", actor_session_id="s1",
+        request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+        changed_paths=["src/calc.py", "src/out_of_scope.py"],
+    )
+    causal_slice = svc.build_causal_slice("t1", "st1", 1)
+    assert causal_slice["scope_paths"] == ["src/calc.py", "tests/test_calc.py"]
+    assert causal_slice["artifact"]["changed_paths"] == ["src/calc.py", "src/out_of_scope.py"]
+    prompt = render_causal_context(causal_slice)
+    assert "<causal-context" in prompt and "responds_to_ask" in prompt
+    assert causal_slice["trigger"]["event_id"] in prompt
+
+    deps = _deps(tmp_path, svc, ws, checks=[{
+        "name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "3 passed", "evidence": "",
+    }])
+    # LLM 试图把规则检查全部声明为 ok / 由 llm 判定：系统必须忽略并记录 override_attempts。
+    out = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "pass", summary="objective green",
+        causal_consistency=_causal(
+            within_scope={"ok": True, "source": "llm", "detail": "looks scoped"},
+            intent_ref_correct={"ok": True, "source": "llm"},
+            no_decision_conflict={"ok": True, "source": "llm"},
+        ),
+    ))
+    assert out["status"] == "success"
+    assert out["requested_decision"] == "pass" and out["decision"] == "rework"
+    assert out["objective_passed"] is True and out["causal_passed"] is False
+    causal = out["report"]["causal_consistency"]
+    checks = {c["name"]: c for c in causal["checks"]}
+    assert checks["within_scope"]["ok"] is False and checks["within_scope"]["source"] == "rule"
+    assert "src/out_of_scope.py" in checks["within_scope"]["detail"]
+    assert checks["intent_ref_correct"]["ok"] is True
+    assert checks["no_decision_conflict"]["ok"] is True
+    assert {o["check"] for o in causal["override_attempts"]} == {
+        "within_scope", "intent_ref_correct", "no_decision_conflict",
+    }
+    assert all(o["rejected"] for o in causal["override_attempts"])
+    assert causal["scope_checked"] is True
+    assert any("out_of_scope.py" in (s.get("reason") or "") for s in out["report"]["suggestions"])
+    events = [e["kind"] for e in svc.list_stage_events("t1")]
+    assert "review.decided" in events and "rework.requested" in events and "stage.passed" not in events
+    stored = svc.get_stage_sync("t1")["stages"][0]["verification_reports"][-1]
+    assert stored["causal_passed"] is False
+    assert stored["causal_consistency"]["failed_checks"] == ["within_scope"]
+
+
+@pytest.mark.asyncio
+async def test_causal_intent_ref_and_llm_verdict_failure_force_rework(tmp_path: Path):
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/wrong", summary="wrong task", actor_session_id="s1",
+        request_review=True, intent_ref="sevt_wrong_intent",
+    )
+    deps = _deps(tmp_path, svc, ws, checks=[{
+        "name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "3 passed", "evidence": "",
+    }])
+    # 缺 causal_consistency 必须 error（不默认 pass）。
+    missing = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "pass", summary="no causal",
+    ))
+    assert missing["status"] == "error" and "causal_consistency" in missing["error"]
+    missing_ok = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "pass", summary="null ok",
+        causal_consistency={"responds_to_ask": {"ok": None}},
+    ))
+    assert missing_ok["status"] == "error" and "responds_to_ask.ok" in missing_ok["error"]
+
+    out = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "pass", summary="tests green but wrong ask",
+        causal_consistency=_causal(False, "changed cache instead of query path"),
+    ))
+    assert out["decision"] == "rework" and out["requested_decision"] == "pass"
+    assert out["causal_passed"] is False
+    causal = out["report"]["causal_consistency"]
+    assert set(causal["failed_checks"]) == {"responds_to_ask", "intent_ref_correct"}
+    assert causal["scope_checked"] is False
+    criteria = {s["failed_criteria"] for s in out["report"]["suggestions"]}
+    assert any("responds_to_ask" in c for c in criteria)
+    assert any("intent_ref_correct" in c for c in criteria)
+    assert "causal override" in out["report"]["summary"]
+
+
+def test_causal_no_decision_conflict_and_scope_helpers():
+    from agent_workbench.runtime.verification import path_in_scope
+
+    assert path_in_scope("src/calc.py", ["src/calc.py"])
+    assert path_in_scope("src/pkg/a.py", ["src/pkg"])
+    assert not path_in_scope("tests/test_calc.py", ["src/calc.py"])
+    slice_data = {
+        "stage_id": "st1", "revision": 2,
+        "scope_paths": [],
+        "allowed_intent_refs": ["evt_new"],
+        "trigger": {"event_id": "evt_new", "kind": "rework.requested", "intent_ref": "evt_new"},
+        "review_request": {"revision": 2},
+        "artifact": {
+            "event_id": "evt_art2", "revision": 2, "ref": "artifact://bad",
+            "intent_ref": "evt_new", "changed_paths": [],
+        },
+        "artifact_history": [
+            {"revision": 1, "ref": "artifact://bad", "intent_ref": "evt_old", "decision": "reject"},
+            {"revision": 2, "ref": "artifact://bad", "intent_ref": "evt_new", "decision": ""},
+        ],
+        "last_reject": {"seq": 5, "decision": "reject"},
+        "last_unlock": {"seq": 8, "kind": "rework.requested"},
+    }
+    causal = evaluate_causal_consistency(slice_data, _causal())
+    checks = {c["name"]: c for c in causal["checks"]}
+    assert checks["no_decision_conflict"]["ok"] is False
+    assert "artifact://bad" in checks["no_decision_conflict"]["detail"]
+    assert causal["passed"] is False
+    # reject 之后没有新 unlock/resume：即使 unlock seq 很大但 last_reject 更晚也冲突。
+    slice_data["last_unlock"] = {"seq": 3}
+    causal2 = evaluate_causal_consistency(slice_data, _causal())
+    assert any("没有新的解锁" in c["detail"] for c in causal2["checks"] if c["name"] == "no_decision_conflict")
+
+
+@pytest.mark.asyncio
+async def test_causal_reject_not_constrained_by_failed_rule(tmp_path: Path):
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", summary="bad", actor_session_id="s1",
+        request_review=True, intent_ref="wrong",
+    )
+    deps = _deps(tmp_path, svc, ws, checks=[{
+        "name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "passed", "evidence": "",
+    }])
+    out = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "reject", summary="wrong direction", replan=True,
+        causal_consistency=_causal(True),
+    ))
+    assert out["status"] == "success" and out["decision"] == "reject"
+    assert out["causal_passed"] is False
+    assert any(e["kind"] == "stage.escalated" for e in svc.list_stage_events("t1"))

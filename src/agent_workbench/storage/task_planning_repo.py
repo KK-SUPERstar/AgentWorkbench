@@ -123,6 +123,7 @@ def _projection(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _verification_report(row: sqlite3.Row) -> dict[str, Any]:
+    report_body = _loads(row["report_json"], {})
     return {
         "id": row["id"],
         "task_id": row["task_id"],
@@ -135,7 +136,9 @@ def _verification_report(row: sqlite3.Row) -> dict[str, Any]:
         "checks": _loads(row["checks_json"], []),
         "suggestions": _loads(row["suggestions_json"], []),
         "replay": _loads(row["replay_json"], {}),
-        "report": _loads(row["report_json"], {}),
+        "report": report_body,
+        "causal_consistency": (report_body or {}).get("causal_consistency") or {},
+        "causal_passed": bool((report_body or {}).get("causal_passed")),
         "actor_session_id": row["actor_session_id"],
         "created_at": row["created_at"],
     }

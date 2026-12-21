@@ -245,8 +245,14 @@ def build_agent(
             "Run baseline/whitelisted checks with run_verification (pytest/ruff/mypy/tsc/eslint only; "
             "npm test / npm run <arbitrary> are denied). Exit codes are authoritative: if ANY check fails "
             "you MUST NOT pass — use rework or reject. If all checks pass you may pass, or downgrade to "
-            "rework when exit_criteria are not evidenced. Then call report_verification(stage_id, revision, "
-            "decision, summary, suggestions, rollback_to_stage_id/replan). Every rework suggestion must "
+            "rework when exit_criteria are not evidenced. CAUSAL CONSISTENCY IS MANDATORY (方案 B): read the "
+            "<causal-context> event slice and judge whether the artifact responds to the triggering ask; "
+            "then call report_verification(stage_id, revision, decision, summary, suggestions, causal_consistency="
+            "{\"responds_to_ask\": {\"ok\": bool, \"detail\": str}}, rollback_to_stage_id/replan). "
+            "within_scope, intent_ref_correct and no_decision_conflict are deterministic system rules from events; "
+            "never claim/override them — failed rule or LLM causal check forces rework when pass was requested. "
+            "Reject is not constrained by causal_consistency. "
+            "Every rework suggestion must "
             "include failed_criteria, reason, expected_change, scope_limit. Reject requires "
             "rollback_to_stage_id or replan=true. Do not call decide_stage_review. The runtime also "
             "verifies locked baseline test hashes automatically and blocks pass if they changed.\n"
@@ -359,6 +365,8 @@ def build_agent(
             "written paths, verification results). Treat them as authoritative alongside "
             "raw tool results; if a compressed summary conflicts with them, pinned facts win.\n"
         )
+    if str(getattr(deps, "causal_context", "") or "").strip():
+        instructions += "\n" + str(deps.causal_context).strip() + "\n"
     if str(getattr(deps, "stage_context", "") or "").strip():
         instructions += (
             "\n" + str(deps.stage_context).strip() + "\n"

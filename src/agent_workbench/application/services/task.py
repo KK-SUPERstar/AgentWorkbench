@@ -323,6 +323,8 @@ class TaskService(ServiceBase):
             task_id, stage_id,
             ref=str(payload.get("ref") or ""), summary=str(payload.get("summary") or ""),
             commit_sha=str(payload.get("commit_sha") or "").strip() or None,
+            intent_ref=str(payload.get("intent_ref") or "").strip() or None,
+            changed_paths=payload.get("changed_paths") or [],
             revision=payload.get("revision"),
             expected_revision=payload.get("expected_revision"),
             expected_stream_version=payload.get("expected_stream_version"),

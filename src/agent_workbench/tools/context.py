@@ -74,5 +74,7 @@ class SessionDeps:
     verifier_revision: int | None = None
     verifier_checks: list[dict[str, Any]] = field(default_factory=list)
     verifier_baseline_commit: str | None = None
+    causal_slice: dict[str, Any] | None = None
+    causal_context: str = ""
     # 审计/评审角色（非 bound verifier 流程）同样强制只读：无 write/terminal/git push。
     audit_readonly: bool = False

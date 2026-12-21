@@ -70,6 +70,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const [artifactStage, setArtifactStage] = useState<string | null>(null)
   const [artifactRef, setArtifactRef] = useState('')
   const [artifactCommit, setArtifactCommit] = useState('')
+  const [artifactIntentRef, setArtifactIntentRef] = useState('')
+  const [artifactChangedPaths, setArtifactChangedPaths] = useState('')
   const [artifactSummary, setArtifactSummary] = useState('')
 
   const [repoRoot, setRepoRoot] = useState('')
@@ -224,6 +226,11 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
       () => api.submitTaskStageArtifact(taskId, artifactStage, {
         ref: artifactRef.trim(),
         commit_sha: artifactCommit.trim() || undefined,
+        intent_ref: artifactIntentRef.trim() || undefined,
+        changed_paths: artifactChangedPaths
+          .split(/[\n,]+/)
+          .map((item) => item.trim())
+          .filter(Boolean),
         summary: artifactSummary.trim(),
         request_review: true,
       }),
@@ -233,6 +240,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
       setArtifactStage(null)
       setArtifactRef('')
       setArtifactCommit('')
+      setArtifactIntentRef('')
+      setArtifactChangedPaths('')
       setArtifactSummary('')
     }
   }
@@ -746,6 +755,13 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                       {stage.baseline_commit ? ` @ ${stage.baseline_commit}` : ''}
                     </p>
                   ) : null}
+                  {(stage.scope_paths ?? []).length > 0 || stage.trigger_intent_ref ? (
+                    <p className="text-[10px] text-fg-subtle">
+                      {t('planning.scopePaths')}: {(stage.scope_paths ?? []).join(', ') || '—'}
+                      {stage.scope_limit ? ` · ${stage.scope_limit}` : ''}
+                      {stage.trigger_intent_ref ? ` · intent_ref: ${stage.trigger_intent_ref}` : ''}
+                    </p>
+                  ) : null}
                   {latestVerification ? (
                     <div className="rounded-md border border-border bg-surface-1 px-2.5 py-2 text-[10px] text-fg-muted">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -761,6 +777,49 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                           <span>{t('planning.requestedDecision')}: {latestVerification.requested_decision}</span>
                         ) : null}
                       </div>
+                      {(latestVerification.causal_consistency || latestVerification.causal_passed !== undefined) ? (
+                        <div className="mt-1.5 rounded border border-border px-1.5 py-1" data-testid="causal-consistency">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-fg-muted">{t('planning.causalConsistency')}</span>
+                            <Badge
+                              variant={(latestVerification.causal_passed ?? latestVerification.causal_consistency?.passed) ? 'success' : 'danger'}
+                              className="text-[9px]"
+                            >
+                              {(latestVerification.causal_passed ?? latestVerification.causal_consistency?.passed)
+                                ? t('planning.causalPassed')
+                                : t('planning.causalFailed')}
+                            </Badge>
+                            {latestVerification.causal_consistency?.scope_checked === false ? (
+                              <span>{t('planning.scopeUnchecked')}</span>
+                            ) : null}
+                          </div>
+                          <ul className="mt-1 flex flex-col gap-1">
+                            {(latestVerification.causal_consistency?.checks ?? []).map((check, idx) => (
+                              <li key={`${check.name ?? idx}`} className="flex flex-col gap-0.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-fg">{check.name}</span>
+                                  <Badge variant={check.source === 'rule' ? 'neutral' : 'info'} className="text-[9px]">
+                                    {check.source === 'rule' ? t('planning.causalRule') : t('planning.causalLlm')}
+                                  </Badge>
+                                  <Badge variant={check.ok ? 'success' : 'danger'} className="text-[9px]">
+                                    {check.ok ? t('planning.causalCheckOk') : t('planning.causalCheckFail')}
+                                  </Badge>
+                                </div>
+                                {check.detail ? <div className="break-words text-fg-subtle">{check.detail}</div> : null}
+                              </li>
+                            ))}
+                          </ul>
+                          {(latestVerification.causal_consistency?.override_attempts ?? []).length > 0 ? (
+                            <div className="mt-1 text-danger">
+                              {t('planning.causalOverrides')}:{' '}
+                              {(latestVerification.causal_consistency?.override_attempts ?? [])
+                                .map((attempt) => attempt.check)
+                                .filter(Boolean)
+                                .join(', ')}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
                       {latestVerification.summary ? (
                         <p className="mt-1 text-fg-subtle">{latestVerification.summary}</p>
                       ) : null}
@@ -828,6 +887,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                           setArtifactStage(stage.stage_id)
                           setArtifactRef('')
                           setArtifactCommit('')
+                          setArtifactIntentRef(stage.trigger_intent_ref ?? stage.trigger_event_id ?? '')
+                          setArtifactChangedPaths('')
                           setArtifactSummary('')
                         }}
                       >
@@ -910,6 +971,18 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
               value={artifactCommit}
               placeholder={t('planning.artifactCommit')}
               onChange={(event) => setArtifactCommit(event.target.value)}
+            />
+            <input
+              className={inputClass}
+              value={artifactIntentRef}
+              placeholder={t('planning.artifactIntentRef')}
+              onChange={(event) => setArtifactIntentRef(event.target.value)}
+            />
+            <textarea
+              className={`${inputClass} min-h-[56px] font-mono`}
+              value={artifactChangedPaths}
+              placeholder={t('planning.artifactChangedPaths')}
+              onChange={(event) => setArtifactChangedPaths(event.target.value)}
             />
             <textarea
               className={`${inputClass} min-h-[92px]`}

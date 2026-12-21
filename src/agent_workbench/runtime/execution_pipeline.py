@@ -430,6 +430,21 @@ class ExecutionPipeline:
 
             verifier_stage = resolve_verifier_stage(stage_sync, session.id)
         verifier_mode = verifier_stage is not None
+        causal_slice: dict[str, Any] | None = None
+        causal_context = ""
+        if verifier_mode and planning_service is not None and planning_task_id and verifier_stage:
+            try:
+                from agent_workbench.runtime.verification import render_causal_context
+
+                causal_slice = planning_service.build_causal_slice(
+                    planning_task_id, str(verifier_stage.get("stage_id") or ""),
+                    int(verifier_stage.get("current_revision") or 0),
+                )
+                causal_context = render_causal_context(causal_slice)
+            except Exception as exc:  # noqa: BLE001 - slice failure must not crash pipeline
+                self.event_bus.emit(
+                    "error", self.session_id, message=f"因果一致性切片构建失败：{redact(str(exc))}",
+                )
         audit_readonly = False
         if verifier_mode:
             # 只读隔离：verifier 不继承写/终端权限；run_verification 通过自身白名单放行。
@@ -510,6 +525,8 @@ class ExecutionPipeline:
             verifier_stage_id=(verifier_stage or {}).get("stage_id"),
             verifier_revision=(verifier_stage or {}).get("current_revision"),
             verifier_baseline_commit=(verifier_stage or {}).get("baseline_commit"),
+            causal_slice=causal_slice,
+            causal_context=causal_context,
         )
         # 结构化意图审计：把本轮实际注入的总目标 / 成员意图 / 本轮 ask /
         # 完成判据写入 context_manifests.intent_audit_json；结构化意图缺

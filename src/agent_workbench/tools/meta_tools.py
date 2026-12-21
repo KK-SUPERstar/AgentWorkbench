@@ -266,6 +266,7 @@ async def report_verification(
     decision: Literal["pass", "rework", "reject"],
     summary: str = "",
     suggestions: list[dict[str, str]] | None = None,
+    causal_consistency: dict[str, Any] | None = None,
     rollback_to_stage_id: str | None = None,
     replan: bool = False,
 ) -> str:
@@ -275,6 +276,10 @@ async def report_verification(
     exit code 权威：任一 check 失败时 pass 会被强制降级为 rework。rework 必须给
     suggestions（每条含 failed_criteria/reason/expected_change/scope_limit），
     reject 必须提供 rollback_to_stage_id 或 replan=true。
+
+    方案 B 因果一致性必填：causal_consistency={"responds_to_ask":{"ok":bool,"detail":str}}。
+    within_scope / intent_ref_correct / no_decision_conflict 由系统按事件切片判定，
+    不接受 LLM 覆盖；任一因果检查失败时 pass 强制降级 rework（reject 不受限）。
     """
     deps = ctx.deps
     if not getattr(deps, "verifier_mode", False):
@@ -317,6 +322,7 @@ async def report_verification(
             deps.planning_task_id, str(stage_id), int(revision),
             requested_decision=decision, summary=summary or "",
             checks=checks, suggestions=suggestions or [], replay=replay,
+            causal_consistency=causal_consistency,
             actor_session_id=deps.session_id,
             rollback_to_stage_id=rollback_to_stage_id, replan=bool(replan),
         )
@@ -330,6 +336,8 @@ async def report_verification(
         "decision": report.get("decision"),
         "requested_decision": report.get("requested_decision"),
         "objective_passed": report.get("objective_passed"),
+        "causal_passed": report.get("causal_passed"),
+        "causal_consistency": report.get("causal_consistency"),
         "report": report,
         "events": [e.get("kind") for e in events],
         "derived": [d.get("kind") for d in (result.get("derived") or [])],
