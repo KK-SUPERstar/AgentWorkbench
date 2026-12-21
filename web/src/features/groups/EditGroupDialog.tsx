@@ -33,6 +33,7 @@ type MemberRow = {
   write: boolean
   terminal: boolean
   dangerous: boolean
+  stageRole: string
 }
 
 type IntentFieldKey = 'goal' | 'scope' | 'done_criteria' | 'handoff_rule'
@@ -44,10 +45,19 @@ function memberRows(group: Group): MemberRow[] {
     .filter((member) => member.role !== 'user')
     .map((member) => {
       const policy = member.tool_policy as
-        | { permissions?: Record<string, boolean>; allow?: string[]; deny?: string[] }
+        | {
+          permissions?: Record<string, boolean>
+          allow?: string[]
+          deny?: string[]
+          stage_roles?: { role?: string; default?: string; roles?: string[] }
+        }
         | null
         | undefined
       const permissions = policy?.permissions ?? {}
+      const stageRoles = policy?.stage_roles ?? {}
+      const stageRole = String(
+        stageRoles.role || stageRoles.default || (stageRoles.roles ?? [])[0] || '',
+      ).toLowerCase()
       return {
         session_id: member.session_id,
         name: member.name || member.session_id,
@@ -57,6 +67,7 @@ function memberRows(group: Group): MemberRow[] {
         write: Boolean(permissions.write),
         terminal: Boolean(permissions.terminal),
         dangerous: Boolean(permissions.dangerous),
+        stageRole,
       }
     })
 }
@@ -151,6 +162,12 @@ export function EditGroupDialog({
           write: row.write,
           terminal: row.terminal,
           dangerous: row.dangerous,
+        },
+        // stage_roles 是群组内只读/角色元数据；阶段级 reviewer/verifier 绑定仍由阶段计划决定。
+        stage_roles: {
+          role: row.stageRole,
+          default: '',
+          roles: row.stageRole ? [row.stageRole] : [],
         },
       })
       await Promise.all([
@@ -301,6 +318,29 @@ export function EditGroupDialog({
                             {t('group.dialog.member.perm.' + label)}
                           </label>
                         ))}
+                        <label className="flex items-center gap-1 text-[10px] text-fg-muted">
+                          <span>{t('group.dialog.member.stageRole')}</span>
+                          <select
+                            aria-label={t('group.dialog.member.stageRole')}
+                            className="h-7 rounded-md border border-border bg-surface-2 px-1.5 text-[10px] text-fg"
+                            value={row.stageRole}
+                            onChange={(event) =>
+                              setRows((prev) =>
+                                prev.map((item) =>
+                                  item.session_id === row.session_id
+                                    ? { ...item, stageRole: event.target.value }
+                                    : item,
+                                ),
+                              )
+                            }
+                          >
+                            <option value="">{t('group.dialog.member.stageRole.none')}</option>
+                            <option value="producer">{t('group.dialog.member.stageRole.producer')}</option>
+                            <option value="reviewer">{t('group.dialog.member.stageRole.reviewer')}</option>
+                            <option value="verifier">{t('group.dialog.member.stageRole.verifier')}</option>
+                            <option value="auditor">{t('group.dialog.member.stageRole.auditor')}</option>
+                          </select>
+                        </label>
                         <Button
                           variant="ghost"
                           size="sm"
@@ -370,6 +410,8 @@ export function EditGroupDialog({
               </div>
               <p className="text-[10px] text-fg-subtle">
                 {t('group.dialog.member.policy.hint')}
+                {' '}
+                {t('group.dialog.member.stageRole.hint')}
               </p>
             </div>
           ) : null}

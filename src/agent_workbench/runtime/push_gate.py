@@ -281,6 +281,8 @@ class PushGateService:
             "ok": False,
             "all_passed": False,
             "reasons": [],
+            "reason_codes": [],
+            "blocked": False,
             "commit": None,
             "remote": mapping["push_remote"],
             "branch": mapping["push_branch"],
@@ -290,6 +292,13 @@ class PushGateService:
             "stages": [],
         }
         reasons: list[str] = result["reasons"]
+        reason_codes: list[str] = result["reason_codes"]
+
+        def add_reason(code: str | None, text: str) -> None:
+            reasons.append(text)
+            if code and code not in reason_codes:
+                reason_codes.append(code)
+
         if not mapping["repo_required"]:
             reasons.append("repo_required=false（未启用 push 门禁）")
             return result
@@ -326,7 +335,13 @@ class PushGateService:
         for stage in sorted(stages, key=lambda s: int(s.get("seq") or 0)):
             sid = str(stage.get("stage_id") or "")
             rev = int(stage.get("current_revision") or 0)
-            producer = stage.get("producer_session_id")
+            producer = str(stage.get("producer_session_id") or "") or None
+            reviewer = str(stage.get("reviewer_session_id") or "") or None
+            if producer and reviewer and producer == reviewer:
+                add_reason(
+                    "producer_equals_reviewer_or_verifier_config",
+                    f"{sid}: 配置冲突：producer 与 reviewer/verifier 不能为同一会话（{producer}）",
+                )
             reviews = [r for r in (stage.get("reviews") or []) if int(r.get("revision") or 0) == rev]
             latest_review = reviews[-1] if reviews else None
             if latest_review is None or latest_review.get("decision") != "pass":
@@ -334,7 +349,10 @@ class PushGateService:
             else:
                 actor = str(latest_review.get("actor") or "")
                 if producer and actor == producer:
-                    reasons.append(f"{sid}: producer 自审不具权威（review actor=producer）")
+                    add_reason(
+                        "producer_equals_reviewer_legacy",
+                        f"{sid}: producer 自审不具权威（review actor=producer）",
+                    )
             reports = [
                 r for r in (stage.get("verification_reports") or [])
                 if int(r.get("revision") or 0) == rev
@@ -346,8 +364,16 @@ class PushGateService:
                 if latest_report.get("decision") != "pass" or not latest_report.get("objective_passed"):
                     reasons.append(f"{sid}: verifier 报告未 pass 或客观检查未通过")
                 vactor = latest_report.get("actor_session_id")
-                if not vactor or (producer and vactor == producer):
-                    reasons.append(f"{sid}: verifier 必须独立于 producer")
+                if not vactor:
+                    add_reason(
+                        "verifier_actor_missing",
+                        f"{sid}: verifier 报告缺少 actor，无法确认独立性",
+                    )
+                elif producer and vactor == producer:
+                    add_reason(
+                        "producer_equals_verifier_legacy",
+                        f"{sid}: verifier 必须独立于 producer（producer_equals_verifier_legacy）",
+                    )
                 # 客观 exit code 权威：任一 check 非 0 不得 pass
                 failed_checks = [
                     c.get("name") or c.get("cmd") or "check"
@@ -401,6 +427,7 @@ class PushGateService:
             result["branch"] = branch or "main"
         result["eligible"] = not reasons
         result["ok"] = result["eligible"]
+        result["blocked"] = not result["ok"]
         return result
 
     def _resolve_commit(self, rev: str, root: Path) -> str:
@@ -478,6 +505,7 @@ class PushGateService:
                     "stage_id": (gate.get("stages") or [{}])[-1].get("stage_id"),
                     "commit": gate.get("commit"),
                     "reasons": gate.get("reasons") or [],
+                    "reason_codes": gate.get("reason_codes") or [],
                     "remote": gate.get("remote"),
                     "branch": gate.get("branch"),
                     "auto": auto,

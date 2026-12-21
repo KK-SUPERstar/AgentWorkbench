@@ -189,7 +189,7 @@ export const api = {
   setMemberPolicy: (
     id: string,
     sessionId: string,
-    body: { permissions?: Record<string, boolean>; allow?: string[]; deny?: string[]; expires_at?: string },
+    body: { permissions?: Record<string, boolean>; allow?: string[]; deny?: string[]; stage_roles?: Record<string, unknown>; expires_at?: string },
   ) => http.patch<Json>(`/groups/${id}/members/${sessionId}/policy`, body),
   // 26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）
   setMemberIntents: (id: string, intents: Record<string, string | MemberIntent>) =>

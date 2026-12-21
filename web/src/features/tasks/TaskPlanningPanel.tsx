@@ -194,7 +194,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   }
 
   const producerDefault = ownerSessionId || sessionIds[0] || ''
-  const reviewerDefault = sessionIds.find((sid) => sid !== producerDefault) || producerDefault
+  const reviewerDefault = sessionIds.find((sid) => sid !== producerDefault) || ''
+  const canPlanStages = Boolean(producerDefault && reviewerDefault && reviewerDefault !== producerDefault)
   const sessionLabel = (sid?: string | null) => (sid ? sessionNameById.get(sid) ?? sid : '—')
 
   function beginEdit() {
@@ -543,7 +544,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             <Button
               size="sm"
               variant="default"
-              disabled={busy || items.length === 0}
+              disabled={busy || items.length === 0 || !canPlanStages}
+              title={canPlanStages ? undefined : t('planning.independentReviewerRequired')}
               onClick={() => void run(
                 () => api.setTaskStages(taskId, {
                   from_baseline: true,
@@ -557,6 +559,14 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             </Button>
           ) : null}
         </div>
+        {!stageData?.has_stage_plan && !canPlanStages ? (
+          <p
+            data-testid="stage-role-required-hint"
+            className="rounded-md border border-danger/40 bg-danger-dim px-2.5 py-1.5 text-[11px] text-danger"
+          >
+            {t('planning.independentReviewerRequired')}
+          </p>
+        ) : null}
 
         {awaiting ? (
           <p className="rounded-md border border-warning/40 bg-warning-dim px-2.5 py-1.5 text-[11px] text-warning">
@@ -643,6 +653,13 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             {gate?.workspace_scope && gate.workspace_scope !== '.' ? ` · scope: ${gate.workspace_scope}` : ''}
             {gate?.commit ? ` · commit: ${gate.commit.slice(0, 12)}` : ''}
           </p>
+          {(gate?.reason_codes ?? []).length > 0 ? (
+            <div data-testid="push-gate-reason-codes" className="flex flex-wrap items-center gap-1">
+              {(gate?.reason_codes ?? []).map((code) => (
+                <Badge key={code} variant="danger" className="font-mono text-[9px]">{code}</Badge>
+              ))}
+            </div>
+          ) : null}
           {pushReasons.length > 0 && gate?.enabled ? (
             <ul className="list-disc pl-4 text-[10px] leading-relaxed text-warning">
               {pushReasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
@@ -724,6 +741,16 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                     <span>{t('planning.attempt', { attempt: stage.attempt ?? 0, max: stage.max_rework ?? 0 })}</span>
                     <span>{t('planning.producer')}: {sessionLabel(stage.producer_session_id)}</span>
                     <span>{t('planning.reviewer')}: {sessionLabel(stage.reviewer_session_id)}</span>
+                    {stage.producer_session_id && stage.reviewer_session_id
+                      && stage.producer_session_id === stage.reviewer_session_id ? (
+                        <Badge
+                          variant="danger"
+                          data-testid={`stage-role-conflict-${stage.stage_id}`}
+                          className="text-[9px]"
+                        >
+                          {t('planning.roleConflict')}
+                        </Badge>
+                      ) : null}
                   </div>
                   {stage.depends_on && stage.depends_on.length > 0 ? (
                     <p className="text-[10px] text-fg-subtle">{t('planning.depends')}: {stage.depends_on.join(', ')}</p>

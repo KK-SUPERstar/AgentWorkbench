@@ -17,6 +17,7 @@ from agent_workbench.runtime.verification import (
     evaluate_causal_consistency,
     hash_baseline_paths,
     resolve_verifier_stage,
+    validate_stage_roles_policy,
     validate_verifier_command,
 )
 from agent_workbench.storage.database import Database
@@ -616,3 +617,77 @@ async def test_causal_reject_not_constrained_by_failed_rule(tmp_path: Path):
     assert out["status"] == "success" and out["decision"] == "reject"
     assert out["causal_passed"] is False
     assert any(e["kind"] == "stage.escalated" for e in svc.list_stage_events("t1"))
+
+
+def test_stage_roles_policy_rejects_producer_audit_overlap_and_allows_reviewer_verifier():
+    assert validate_stage_roles_policy({"role": "producer"}) is None
+    assert validate_stage_roles_policy({"role": "verifier"}) is None
+    # reviewer 与 verifier 是同一审阅 mode 的别名/组合，同属非 producer 审阅侧，允许。
+    assert validate_stage_roles_policy({"roles": ["reviewer", "verifier"]}) is None
+    for conflict in (
+        {"role": "producer", "default": "reviewer"},
+        {"roles": ["producer", "verifier"]},
+        {"roles": ["producer", "auditor"]},
+    ):
+        error = validate_stage_roles_policy(conflict)
+        assert error and "producer" in error
+
+
+def test_group_ops_set_member_policy_rejects_stage_role_conflict(tmp_path: Path):
+    repo, *_ = _setup(tmp_path)
+    repo.groups.create(AgentGroup(id="g1", name="G"))
+    for i, sid in enumerate(("s1", "s2"), start=1):
+        repo.groups.add_member("g1", sid, "member", i)
+    from agent_workbench.runtime.group_ops import GroupOpsMixin
+
+    class _Ops(GroupOpsMixin):
+        pass
+
+    ops = _Ops()
+    ops.repo = repo
+    ops.event_bus = SimpleNamespace(emit=lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="producer"):
+        ops.set_member_policy("g1", "s1", stage_roles={"role": "producer", "default": "verifier"})
+    # 合法角色仍可写入
+    policy = ops.set_member_policy("g1", "s1", stage_roles={"role": "reviewer"})
+    assert policy["stage_roles"]["role"] == "reviewer"
+    assert ops.set_member_policy("g1", "s2", stage_roles={"role": "verifier", "roles": ["verifier"]})["stage_roles"]["role"] == "verifier"
+
+
+def test_scan_conflicts_script_detects_legacy_producer_verifier(tmp_path: Path):
+    import sqlite3
+    import subprocess
+    import sys
+
+    repo, *_ = _setup(tmp_path)
+    db_path = tmp_path / "verifier.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO stage_projection (stage_id, task_id, seq, title, status, "
+            "producer_session_id, reviewer_session_id, updated_at) "
+            "VALUES ('st_old', 't1', 1, 'legacy', 'passed', 's1', 's1', '2026-12-22T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO verification_reports (id, task_id, stage_id, revision, decision, "
+            "requested_decision, objective_passed, summary, checks_json, suggestions_json, "
+            "replay_json, report_json, actor_session_id, created_at) "
+            "VALUES ('vr1', 't1', 'st_old', 1, 'pass', 'pass', 1, 'self', '[]', '[]', '{}', '{}', 's1', '2026-12-22T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    script = Path(__file__).resolve().parents[1] / "scripts" / "scan_producer_reviewer_conflicts.py"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--db", str(db_path), "--json", "--fail-on-conflicts"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert proc.returncode == 1, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["conflicts"] >= 2
+    kinds = {item["kind"] for item in data["items"]}
+    assert "producer=reviewer/verifier_config" in kinds
+    assert "producer=verifier_report_actor" in kinds
+    legacy = [i for i in data["items"] if i["kind"] == "producer=verifier_report_actor"][0]
+    assert legacy["legacy_passed"] is True
+    assert legacy["gate_reason_code"] == "producer_equals_verifier_legacy"

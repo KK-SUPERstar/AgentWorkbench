@@ -138,8 +138,40 @@ def baseline_integrity_check(
     }
 
 
+def validate_stage_roles_policy(stage_roles: dict[str, Any] | None) -> str | None:
+    """Reject a single member's stage_roles that combine producer with an audit role.
+
+    ``group_member_policy.stage_roles`` is advisory role metadata (it decides read-only
+    isolation); the runtime authority for stage assignment remains
+    ``stage_projection.producer_session_id`` / ``reviewer_session_id`` (verifier is the
+    reviewer mode). This guard keeps role metadata consistent with that invariant.
+    """
+    if not isinstance(stage_roles, dict):
+        return None
+    declared: set[str] = set()
+    for key in ("role", "default"):
+        value = stage_roles.get(key)
+        if isinstance(value, str) and value.strip():
+            declared.add(value.strip().lower())
+    values = stage_roles.get("roles")
+    if isinstance(values, list):
+        declared.update(str(v).strip().lower() for v in values if str(v).strip())
+    audit_roles = declared & {"reviewer", "verifier", "auditor"}
+    if "producer" in declared and audit_roles:
+        return (
+            "stage_roles 不能同时声明 producer 与 reviewer/verifier/auditor："
+            "producer 必须独立于审阅/验证角色"
+        )
+    return None
+
+
 def resolve_verifier_stage(stage_sync: dict[str, Any] | None, session_id: str) -> dict[str, Any] | None:
-    """Pick the stage this session is bound to verify (reviewer + awaiting_review)."""
+    """Pick the stage this session is bound to verify.
+
+    Runtime authority is ``stage_projection.reviewer_session_id``: verifier is a
+    specialized reviewer *mode*, not a separate session field. ``stage_roles`` in group
+    member policy is read-only role metadata and never grants verifier mode by itself.
+    """
     if not stage_sync:
         return None
     awaiting = [

@@ -377,6 +377,11 @@ class GroupOpsMixin(GroupReadMixin):
             raise KeyError("群组不存在")
         if session_id not in self.repo.groups.member_session_ids(group_id):
             raise ValueError("成员不属于该群组")
+        from agent_workbench.runtime.verification import validate_stage_roles_policy
+
+        role_error = validate_stage_roles_policy(stage_roles)
+        if role_error:
+            raise ValueError(role_error)
         self.repo.groups.set_member_policy(
             group_id, session_id,
             permissions=permissions, allow=allow, deny=deny,

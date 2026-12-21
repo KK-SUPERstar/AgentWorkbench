@@ -319,3 +319,42 @@ async def test_revert_requires_pushed_commit_and_reason(tmp_path: Path):
         from agent_workbench.runtime.push_gate import run_git
 
         run_git(["-c", "x=y", "push", "--force", "origin", "main"], repo_dir)
+
+
+@pytest.mark.asyncio
+async def test_gate_legacy_producer_verifier_config_blocks_with_reason_code(tmp_path: Path):
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path)
+    await svc.plan_stages("t1", _stages())
+    await _pass_stage(svc, "st1", c1)
+    # 模拟历史遗留：stage_projection 被写成 producer=reviewer/verifier。
+    repo.db.execute("UPDATE stage_projection SET reviewer_session_id='s1' WHERE stage_id='st1'")
+    await _pass_stage(svc, "st2", c2)
+    blocked = gate.check_gate("t1")
+    assert blocked["ok"] is False and blocked["blocked"] is True
+    assert "producer_equals_reviewer_or_verifier_config" in blocked["reason_codes"]
+    assert any("配置冲突" in r for r in blocked["reasons"])
+    failed_events = [e for e in svc.list_stage_events("t1") if e["kind"] == "artifact.push_failed"]
+    assert failed_events
+    assert "producer_equals_reviewer_or_verifier_config" in failed_events[-1]["payload"]["reason_codes"]
+
+
+@pytest.mark.asyncio
+async def test_gate_blocks_legacy_verification_report_by_producer(tmp_path: Path):
+    repo, svc, gate, repo_dir, c1, c2, *_ = _setup(tmp_path)
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async(
+        "t1", "st1", ref=f"commit:{c1}", commit_sha=c1, summary="done",
+        actor_session_id="s1", request_review=True,
+    )
+    await svc.decide_review_async("t1", "st1", 1, "pass", actor_session_id="s2")
+    repo.db.execute(
+        "INSERT INTO verification_reports (id, task_id, stage_id, revision, decision, "
+        "requested_decision, objective_passed, summary, checks_json, suggestions_json, "
+        "replay_json, report_json, actor_session_id, created_at) "
+        "VALUES ('vr_self', 't1', 'st1', 1, 'pass', 'pass', 1, 'self', '[]', '[]', '{}', '{}', 's1', ?)",
+        ("2026-12-22T00:00:00Z",),
+    )
+    blocked = gate.check_gate("t1")
+    assert blocked["ok"] is False and blocked["blocked"] is True
+    assert "producer_equals_verifier_legacy" in blocked["reason_codes"]
+    assert any("producer_equals_verifier_legacy" in r for r in blocked["reasons"])

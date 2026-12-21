@@ -154,15 +154,18 @@ function seed() {
   }
 }
 
-function renderPanel() {
+function renderPanel(
+  sessionIds: string[] = ['s1', 's2'],
+  sessionNameById = new Map([['s1', 'Producer One'], ['s2', 'Reviewer Two']]),
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={client}>
       <TaskPlanningPanel
         taskId="t1"
-        sessionIds={['s1', 's2']}
+        sessionIds={sessionIds}
         ownerSessionId="s1"
-        sessionNameById={new Map([['s1', 'Producer One'], ['s2', 'Reviewer Two']])}
+        sessionNameById={sessionNameById}
       />
     </QueryClientProvider>,
   )
@@ -257,6 +260,8 @@ describe('TaskPlanningPanel', () => {
       push_gate: {
         enabled: true, eligible: false, ok: false, all_passed: true,
         reasons: ['st1: 缺少独立 verifier 报告'],
+        reason_codes: ['verifier_actor_missing'],
+        blocked: true,
         commit: 'abcdef1234567890', remote: 'origin', branch: 'main',
         repo_root: '/repo', workspace_path: '/repo', workspace_scope: '.',
         latest_event: {
@@ -272,6 +277,7 @@ describe('TaskPlanningPanel', () => {
     renderPanel()
     expect(screen.getByText('Push 门禁（系统控 push）')).toBeInTheDocument()
     expect(screen.getAllByText(/缺少独立 verifier 报告/).length).toBeGreaterThan(0)
+    expect(screen.getByTestId('push-gate-reason-codes')).toHaveTextContent('verifier_actor_missing')
 
     fireEvent.click(screen.getByRole('button', { name: '保存仓库映射' }))
     await waitFor(() => {
@@ -308,5 +314,30 @@ describe('TaskPlanningPanel', () => {
         ],
       })
     })
+  })
+
+  it('disables stage planning when no independent reviewer session exists', () => {
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      has_stage_plan: false,
+      stages: [],
+      events: [],
+    }
+    renderPanel(['s1'], new Map([['s1', 'Producer One']]))
+    expect(screen.getByRole('button', { name: /按当前基线生成阶段计划/ })).toBeDisabled()
+    expect(screen.getByTestId('stage-role-required-hint')).toHaveTextContent('需要至少两个不同会话')
+  })
+
+  it('shows a role-conflict badge when producer equals reviewer/verifier', () => {
+    mocks.stages.current = {
+      ...mocks.stages.current!,
+      stages: [{
+        ...mocks.stages.current!.stages[0],
+        producer_session_id: 's1',
+        reviewer_session_id: 's1',
+      }],
+    }
+    renderPanel()
+    expect(screen.getByTestId('stage-role-conflict-st1')).toHaveTextContent('身份冲突')
   })
 })

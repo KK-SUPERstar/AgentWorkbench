@@ -502,6 +502,8 @@ export interface PushGateInfo {
   ok?: boolean
   all_passed?: boolean
   reasons?: string[]
+  reason_codes?: string[]
+  blocked?: boolean
   commit?: string | null
   remote?: string | null
   branch?: string | null
