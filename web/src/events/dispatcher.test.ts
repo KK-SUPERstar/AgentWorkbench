@@ -130,6 +130,20 @@ describe('event dispatcher', () => {
     expect(useEventsStore.getState().notices.g1 ?? []).toHaveLength(0)
   })
 
+  it('surfaces context_limit_blocked with recovery guidance', () => {
+    dispatcher.dispatch(
+      event('context_manager', 's1', {
+        status: 'context_limit_blocked',
+        warnings: ['force_failed'],
+      }),
+    )
+    const toast = useAppStore.getState().toasts.find((item) => item.title === '上下文保护已阻断本轮')
+    expect(toast?.kind).toBe('error')
+    expect(toast?.detail).toContain('本轮未调用模型')
+    expect(toast?.detail).toContain('keep_messages')
+    expect(toast?.detail).toContain('force_failed')
+  })
+
   it('invalidates task plan/stage queries and warns on stage escalation', () => {
     vi.useFakeTimers()
     try {

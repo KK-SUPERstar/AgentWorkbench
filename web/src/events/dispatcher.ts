@@ -317,6 +317,15 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
           })
         } else if (status === 'compaction_snapshot_ready') {
           invalidate(qk.contextManagerSettings, 150)
+        } else if (status === 'context_limit_blocked') {
+          invalidate(qk.contextManagerSettings, 150)
+          if (sessionId) invalidate(qk.session(sessionId), 100)
+          const reason = Array.isArray(data.warnings) ? data.warnings.join(', ') : asString(data.error)
+          store().pushToast({
+            kind: 'error',
+            title: '上下文保护已阻断本轮',
+            detail: `本轮未调用模型以防上下文溢出。下一轮会自动重试强制压缩；若反复阻断，请在 设置 → 上下文管理 降低保留消息数（keep_messages）、调整阈值或暂时关闭 ContextManager 后重试。${reason ? `（${reason}）` : ''}`,
+          })
         }
         return
       }

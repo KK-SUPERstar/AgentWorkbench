@@ -681,3 +681,86 @@ def test_execution_pipeline_force_blocked_skips_adapter_creation(tmp_path, monke
     with pytest.raises(ContextForceBlockedError, match="强制保护阈值"):
         asyncio_run(pipeline.run_agent(session, model, "k", turn, request))
     assert called["adapter"] is False
+
+
+def test_pinned_tool_states_preserve_uncertain_and_denied_when_external_strips_results(tmp_path, monkeypatch):
+    """剥离工具结果原文 != 剥离工具状态；uncertain/denied 必须进入 pinned facts。"""
+    repo = _repo(tmp_path)
+    _seed(repo)
+    repo.tool_calls.start(
+        tool_call_id="tc_u", session_id="s1", turn_id="t_old",
+        call_id="cu", tool_name="send_email", args={"path": "invoice.pdf"},
+    )
+    repo.tool_calls.finish(
+        session_id="s1", call_id="cu", status="uncertain", error="connection reset after send",
+        result_text="RAW_UNCERTAIN_TOOL_OUTPUT",
+    )
+    repo.tool_calls.start(
+        tool_call_id="tc_d", session_id="s1", turn_id="t_old",
+        call_id="cd", tool_name="delete_file", args={"path": "prod.db"},
+    )
+    repo.tool_calls.finish(
+        session_id="s1", call_id="cd", status="denied", error="permission denied",
+        result_text="RAW_DENIED_TOOL_OUTPUT",
+    )
+    facts = ContextManager(repo).pin_extractor.extract("s1", turn_id="t_new")
+    states = {(item["tool"], item["status"]) for item in facts["tool_states"]}
+    assert ("send_email", "uncertain") in states
+    assert ("delete_file", "denied") in states
+    block = ContextManager(repo).build_pinned_block("s1", turn_id="t_new")
+    assert "未决/拒绝/失败工具状态" in block
+    assert "send_email status=uncertain" in block
+    assert "delete_file status=denied" in block
+
+    repo.messages.add(
+        message_id="m_user", session_id="s1", turn_id="t_old", role="user", kind="text",
+        content="继续处理",
+    )
+    manager = ContextManager(repo)
+    manager.update_settings({
+        "executor": "external", "external_base_url": "https://summary.example/v1",
+        "external_model": "cheap", "external_ack_full_history": True,
+    })
+    prompts: list[str] = []
+
+    def capture(self, prompt: str) -> str:
+        prompts.append(prompt)
+        return "## Intent\nok\n## Open signals and blockers\nnone"
+
+    monkeypatch.setattr(ExternalCompactionExecutor, "_request", capture)
+    _, meta = asyncio_run(manager.summarize(manager.build_strategy(active_message=""), [], _ctx(turn_id="t_new")))
+    assert meta["external_tool_results_included"] is False
+    assert "RAW_UNCERTAIN_TOOL_OUTPUT" not in prompts[-1]
+    assert "RAW_DENIED_TOOL_OUTPUT" not in prompts[-1]
+    assert "send_email status=uncertain" in prompts[-1]
+    assert "delete_file status=denied" in prompts[-1]
+
+
+def test_force_blocked_maps_to_actionable_error():
+    """force 阻断必须有结构化中文原因与恢复建议，避免前端只看到未知错误。"""
+    from agent_workbench.runtime.context_manager import ContextForceBlockedError
+    from agent_workbench.runtime.turn_lifecycle import _classify_runtime_error
+
+    err = _classify_runtime_error(
+        ContextForceBlockedError("force blocked"), SimpleNamespace(provider="deepseek", model_id="deepseek-chat"),
+        session_id="s1", turn_id="t1",
+    )
+    assert err.category == "ContextLength"
+    assert err.code == "context_force_blocked"
+    assert "90%" in err.explanation_zh
+    assert any("keep_messages" in s for s in err.suggestions_zh)
+    assert any("直接重试" in s for s in err.suggestions_zh)
+
+
+def test_static_budget_375_percent_boundary_and_documented_small_window_floor():
+    """2000 窗口 25%+12.5% = 37.5% 精确成立；<2000 时 R-03 下限 500 先于比例。"""
+    from agent_workbench.runtime.context_budget import memory_budget_tokens, pinned_budget_tokens
+
+    assert memory_budget_tokens(2000) == 500
+    assert pinned_budget_tokens(1000, 2000) == 250
+    assert memory_budget_tokens(2000) + pinned_budget_tokens(1000, 2000) == 750  # 37.5%
+    assert memory_budget_tokens(8000) + pinned_budget_tokens(1000, 8000) == 3000
+    # R-03 固定下限 500 在 <2000 窗口必然超过 37.5%，这是既定口径而非漏 clamp；
+    # ContextManager 自身窗口下限 8000，不受该边界影响。
+    assert memory_budget_tokens(1000) == 500
+    assert pinned_budget_tokens(1000, 1000) == 125

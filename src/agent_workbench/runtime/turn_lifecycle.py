@@ -24,7 +24,7 @@ from typing import Any
 from agent_workbench.domain.entities import Session, Turn
 from agent_workbench.domain.enums import MessageKind, MessageRole, SessionStatus, TurnStatus
 from agent_workbench.messaging.conversations import ConversationStore
-from agent_workbench.providers.errors import classify, is_cancellation
+from agent_workbench.providers.errors import build_catalog_error, classify, is_cancellation
 from agent_workbench.providers.retry import RequestInterrupted, RetryExhausted
 from agent_workbench.runtime.side_effects import SideEffectManager
 from agent_workbench.runtime.turn_errors import GuardBlockedError
@@ -294,12 +294,8 @@ class TurnLifecycle:
             error = exc.error
         else:
             model_config = host._current_model_config
-            error = classify(
-                exc,
-                provider=getattr(model_config, "provider", None),
-                model=getattr(model_config, "model_id", None),
-                session_id=self.session_id,
-                turn_id=turn.id,
+            error = _classify_runtime_error(
+                exc, model_config, session_id=self.session_id, turn_id=turn.id,
             )
             interrupted = False
             status = ""
@@ -394,3 +390,36 @@ class TurnLifecycle:
         payload = self.message_payload(turn, "failed", error=summary)
         if payload is not None:
             self.event_bus.emit("message.failed", self.session_id, **payload)
+
+def _classify_runtime_error(
+    exc: BaseException, model_config: Any, *, session_id: str, turn_id: str,
+):
+    """Map runtime control-flow errors to user-facing structured errors."""
+    from agent_workbench.runtime.context_manager import ContextForceBlockedError
+
+    if isinstance(exc, ContextForceBlockedError):
+        return build_catalog_error(
+            "ContextLength",
+            code="context_force_blocked",
+            message_raw=f"{type(exc).__name__}: {exc}",
+            provider=getattr(model_config, "provider", None),
+            model=getattr(model_config, "model_id", None),
+            session_id=session_id,
+            turn_id=turn_id,
+            explanation_zh=(
+                "上下文达到 90% 强制保护阈值，本轮强制压缩失败或压缩后仍超阈值；"
+                "系统已阻止本轮模型调用以防溢出，未产生模型输出。"
+            ),
+            suggestions_zh=[
+                "直接重试：下一轮会在 turn 边界自动重新尝试强制压缩",
+                "在 设置 → 上下文管理 降低保留消息数（keep_messages）、提高 force_fraction 或暂时关闭 ContextManager 后重试",
+                "若压缩持续失败，先检查模型可用性/切换 builtin 执行器，或新建会话继续",
+            ],
+        )
+    return classify(
+        exc,
+        provider=getattr(model_config, "provider", None),
+        model=getattr(model_config, "model_id", None),
+        session_id=session_id,
+        turn_id=turn_id,
+    )

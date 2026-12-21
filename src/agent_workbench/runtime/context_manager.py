@@ -199,7 +199,7 @@ class PinExtractor:
             "session_id": session_id, "turn_id": turn_id, "group_id": group_id,
             "tasks": [], "group": None, "open_signals": [], "done_criteria": [],
             "modified_paths": [], "verifications": [], "recent_events": [],
-            "external_effects": [], "recent_assistant": [], "watermark": 0,
+            "external_effects": [], "tool_states": [], "recent_assistant": [], "watermark": 0,
         }
         safe = self._safe
         try:
@@ -256,6 +256,18 @@ class PinExtractor:
         for call in tool_calls:
             name = str(getattr(call, "tool_name", "") or "")
             args = self._args(getattr(call, "args", None))
+            call_status = str(getattr(call, "status", "") or "").lower()
+            if call_status in ("uncertain", "denied", "error"):
+                facts["tool_states"].append({
+                    "tool": name, "status": call_status,
+                    "call_id": getattr(call, "call_id", ""),
+                    "turn_id": getattr(call, "turn_id", None),
+                    "target": self._truncate(
+                        args.get("command") or args.get("path") or args.get("file_path")
+                        or args.get("target") or "", 160,
+                    ),
+                    "error": self._truncate(getattr(call, "error", "") or "", 160),
+                })
             if any(hint in name.lower() for hint in _WRITE_TOOL_HINTS):
                 for key in _PATH_KEYS:
                     value = args.get(key)
@@ -270,6 +282,9 @@ class PinExtractor:
                 })
         facts["modified_paths"] = list(dict.fromkeys(paths))[-12:]
         facts["verifications"] = facts["verifications"][-6:]
+        # 工具状态是「不自动重放 uncertain / 不绕过 denied」的依据；即使 external
+        # 剥离了工具结果原文，也必须通过 pinned facts 保留状态本身。
+        facts["tool_states"] = facts["tool_states"][-12:]
         events = safe(lambda: list(self.repo.execution_events.list(session_id=session_id, limit=30))) or []
         for event in events:
             kind = str(getattr(event, "kind", "") or "")
@@ -322,6 +337,13 @@ class PinExtractor:
             lines.append("## 本轮完成判据自报")
             for r in facts["done_criteria"]:
                 lines.append(f"- {r.get('session_id')}: satisfied={r.get('satisfied')} evidence={r.get('evidence')}")
+        if facts.get("tool_states"):
+            lines.append("## 未决/拒绝/失败工具状态（不得自动重放 uncertain，不得绕过 denied）")
+            for t in facts["tool_states"]:
+                lines.append(
+                    f"- {t.get('tool')} status={t.get('status')} call={t.get('call_id')} "
+                    f"turn={t.get('turn_id')} target={t.get('target')} error={t.get('error')}"
+                )
         group = facts.get("group")
         if group:
             lines.append("## 群组目标与验收")
