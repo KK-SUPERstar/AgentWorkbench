@@ -557,18 +557,31 @@ def test_force_threshold_blocks_and_emits_event_when_compaction_fails(tmp_path, 
     assert blocked_events and blocked_events[-1].data["warnings"] == ["force_failed"]
     assert blocked_events[-1].data["block_cooldown_seconds"] == 60
     assert result["retry_after_s"] == 60
-    # 冷却期止损：第二条新消息不再重试压缩、不重复阻断/弹 toast。
+    # 冷却期止损：第二条新消息不再重试压缩、不重复阻断/弹 toast；但仍超过 force 阈值
+    # 时必须继续硬阻断以保护窗口，只是不再重复 emit 事件。
     second = asyncio_run(manager.before_turn(
         session_id="s1", turn_id="t_new2", conversation=conversation,
         model_config=model_config, api_key="k", deps=deps,
     ))
-    assert second["action"] == "cooldown_skipped"
+    assert second["action"] == "blocked"
+    assert second["reason"] == "cooldown_still_over_limit"
     assert second["retry_after_s"] > 0
     assert metrics.counters.get("compaction.force_blocked_total") == 1
-    assert metrics.counters.get("compaction.force_cooldown_skipped_total") == 1
+    assert metrics.counters.get("compaction.force_cooldown_blocked_total") == 1
+    assert metrics.counters.get("compaction.force_cooldown_skipped_total") is None
     assert len(blocked_events) == 1
+    # 冷却期内上下文低于 force 阈值时放行，不再尝试注定失败的压缩。
+    monkeypatch.setattr(cm, "estimate_token_count", lambda messages: 7000)
+    skipped = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t_new2b", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert skipped["action"] == "cooldown_skipped"
+    assert metrics.counters.get("compaction.force_cooldown_skipped_total") == 1
+    monkeypatch.setattr(cm, "estimate_token_count", lambda messages: 9000)
     # 手动保存设置立即重置冷却，可重新尝试。
     manager.update_settings({})
+    assert metrics.counters.get("compaction.force_cooldown_reset_total") == 1
     third = asyncio_run(manager.before_turn(
         session_id="s1", turn_id="t_new3", conversation=conversation,
         model_config=model_config, api_key="k", deps=deps,
@@ -576,6 +589,61 @@ def test_force_threshold_blocks_and_emits_event_when_compaction_fails(tmp_path, 
     assert third["action"] == "blocked"
     assert metrics.counters.get("compaction.force_blocked_total") == 2
     assert cm.ContextForceBlockedError.__name__ == "ContextForceBlockedError"
+
+
+def test_zero_block_cooldown_disables_cooldown_and_metrics_exposed(tmp_path, monkeypatch):
+    """block_cooldown_seconds=0 表示禁用冷却；冷却/暂停计数进入 metrics_snapshot。"""
+    import agent_workbench.runtime.context_manager as cm
+    import agent_workbench.providers.factory as factory
+    from agent_workbench.runtime.observability import ObservabilityMixin
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    from types import SimpleNamespace
+
+    repo = _repo(tmp_path)
+    _seed(repo)
+    metrics = RuntimeMetrics()
+    manager = ContextManager(repo, metrics=metrics)
+    manager.update_settings({"block_cooldown_seconds": 0})
+    conversation = SimpleNamespace(
+        messages=[ModelRequest(parts=[UserPromptPart(content="huge context")])],
+        new_message_index=1,
+    )
+    monkeypatch.setattr(cm, "estimate_token_count", lambda messages: 9000)
+    monkeypatch.setattr(factory, "build_model", lambda *a, **k: SimpleNamespace())
+
+    async def fail_compact(*args, **kwargs):
+        raise RuntimeError("compaction model down")
+
+    monkeypatch.setattr(cm, "compact_now", fail_compact)
+    model_config = SimpleNamespace(context_limit=8000)
+    deps = SimpleNamespace(active_user_message="")
+    first = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t1", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert first["action"] == "blocked"
+    assert first["retry_after_s"] == 0
+    assert manager._force_cooldown_remaining("s1") == 0
+    second = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t2", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert second["action"] == "blocked"
+    assert metrics.counters.get("compaction.force_blocked_total") == 2
+
+    dummy = SimpleNamespace(
+        workers={},
+        repo=SimpleNamespace(deliveries=SimpleNamespace(status_counts=lambda: {"queued": 0})),
+        metrics=metrics,
+        idle_scan_interval=1.0,
+        context_manager=manager,
+    )
+    snapshot = ObservabilityMixin.metrics_snapshot(dummy)
+    compaction = snapshot["compaction"]
+    assert compaction["force_blocked_total"] == 2
+    assert compaction["force_cooldown_skipped_total"] == 0
+    assert compaction["force_cooldown_blocked_total"] == 0
+    assert compaction["auto_compaction_paused_total"] == 0
 
 
 def test_external_strips_tool_results_by_default_and_requires_ack(tmp_path, monkeypatch):
@@ -792,8 +860,12 @@ def test_static_budget_375_percent_boundary_and_documented_small_window_floor():
 
 
 def test_tool_states_cap_priority_and_survive_budget_truncation():
-    """tool_states 上限 12 条；uncertain > denied > error；低预算截断仍先保 uncertain。"""
-    from agent_workbench.runtime.context_manager import MAX_PINNED_TOOL_STATES, PinExtractor
+    """uncertain 单独上限 24，denied/error 共享 12；截断仍优先保 uncertain。"""
+    from agent_workbench.runtime.context_manager import (
+        MAX_PINNED_TOOL_STATES,
+        MAX_PINNED_UNCERTAIN_STATES,
+        PinExtractor,
+    )
 
     entries = [
         {
@@ -811,7 +883,7 @@ def test_tool_states_cap_priority_and_survive_budget_truncation():
         "turn_id": "t1", "target": "invoice.pdf", "error": "connection reset",
     })
     selected = PinExtractor.select_tool_states(entries)
-    assert len(selected) == MAX_PINNED_TOOL_STATES == 12
+    assert len(selected) == 1 + MAX_PINNED_TOOL_STATES
     assert [item["status"] for item in selected[:2]] == ["uncertain", "denied"]
     assert all(item["status"] == "error" for item in selected[2:])
     # 同状态内新的优先（列表末尾是更新的调用）。
@@ -822,13 +894,39 @@ def test_tool_states_cap_priority_and_survive_budget_truncation():
     chosen = PinExtractor.select_tool_states(newer)
     assert [item["tool"] for item in chosen] == ["new", "old"]
 
+    # uncertain 单独放宽到 24 条，较老的 uncertain 才会被省略并明确提示人工核查。
+    many_uncertain = [
+        {"tool": f"send_{i}", "status": "uncertain", "call_id": f"u{i}", "turn_id": "t1",
+         "target": "invoice.pdf", "error": "timeout"}
+        for i in range(MAX_PINNED_UNCERTAIN_STATES + 3)
+    ]
+    capped = PinExtractor.select_tool_states(many_uncertain)
+    assert len(capped) == MAX_PINNED_UNCERTAIN_STATES
+    assert capped[0]["call_id"] == f"u{MAX_PINNED_UNCERTAIN_STATES + 2}"
+    assert all(item["call_id"] != "u0" for item in capped)
+
     # 极小预算下必须从尾部截断，但 uncertain 已排最前，不能丢。
     rendered = PinExtractor.render(
-        {"tool_states": selected, "tool_states_omitted": 11}, max_tokens=120,
+        {
+            "tool_states": selected,
+            "tool_states_omitted": 11,
+            "tool_states_uncertain_omitted": 2,
+        },
+        max_tokens=120,
     )
     assert "status=uncertain" in rendered
     assert "pinned-facts 已按 token 预算截断" in rendered
     assert "status=denied" not in rendered or "status=uncertain" in rendered
+    # 正常预算下省略提示包含 uncertain 被省略时的口径。
+    rendered_full = PinExtractor.render(
+        {
+            "tool_states": selected[:1],
+            "tool_states_omitted": 11,
+            "tool_states_uncertain_omitted": 2,
+        },
+        max_tokens=1000,
+    )
+    assert "2 条较早 uncertain 被省略" in rendered_full
 
 
 def test_tool_states_only_collect_uncertain_denied_error(tmp_path):
@@ -887,6 +985,7 @@ def test_auto_compaction_pause_skips_force_and_background(tmp_path, monkeypatch)
     ))
     assert after["action"] == "paused"
     assert metrics.counters.get("compaction.force_blocked_total") is None
+    assert metrics.counters.get("compaction.auto_compaction_paused_total") == 2
 
     manager.update_settings({"auto_compaction_paused": False})
     assert manager.auto_compaction_suppressed("s1") is False

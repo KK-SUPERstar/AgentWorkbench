@@ -23,6 +23,9 @@
   实际运行时不会触发 1000 窗口分支。测试
   ``test_static_budget_375_percent_boundary_and_documented_small_window_floor``
   同时断言该边界与本说明存在。
+* pinned tool_states 容量 trade-off：uncertain 独立上限 24 条，denied/error 共享 12 条；
+  超过上限时同组较老的 uncertain 会被省略（``tool_states_uncertain_omitted`` 记录数量，
+  渲染标题也会提示人工核查），避免大量 denied/error 挤占 uncertain。
 """
 
 from __future__ import annotations

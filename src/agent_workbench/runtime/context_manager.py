@@ -88,6 +88,10 @@ _PATH_KEYS = ("path", "file_path", "target", "filename", "dir")
 # 按既定口径不进入 pinned（有意选择，不是漏抽）。
 PINNED_TOOL_STATE_STATUSES = ("uncertain", "denied", "error")
 TOOL_STATE_PRIORITY = {"uncertain": 0, "denied": 1, "error": 2}
+# uncertain 是唯一「不得自动重放」硬约束，单独放宽到 24 条；denied/error 共享 12 条上限。
+# 超过上限时同组内较老条目会被省略（tool_states_omitted / tool_states_uncertain_omitted
+# 会记录数量），此时应由人工核查不确定副作用，而不是指望 pinned 完整保留。
+MAX_PINNED_UNCERTAIN_STATES = 24
 MAX_PINNED_TOOL_STATES = 12
 _SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
@@ -196,14 +200,24 @@ class PinExtractor:
         return value[:limit] + f"…[+{len(value) - limit} chars]"
 
     @staticmethod
-    def select_tool_states(entries: list[dict[str, Any]], *, limit: int = MAX_PINNED_TOOL_STATES) -> list[dict[str, Any]]:
-        """按 uncertain > denied > error 保留最近 N 条；同状态内新的优先。"""
+    def select_tool_states(
+        entries: list[dict[str, Any]], *,
+        uncertain_limit: int = MAX_PINNED_UNCERTAIN_STATES,
+        other_limit: int = MAX_PINNED_TOOL_STATES,
+    ) -> list[dict[str, Any]]:
+        """按 uncertain > denied > error 保留：uncertain 单独上限，denied/error 共享上限。
+
+        各组内新的优先；输出仍按 uncertain > denied > error 排序，配合 render() 的
+        尾部截断优先级，预算不足时先丢 error/denied，尽量保住 uncertain。
+        """
         indexed = list(enumerate(entries))
-        ranked = sorted(
-            indexed,
+        uncertain = [pair for pair in indexed if str(pair[1].get("status") or "") == "uncertain"]
+        others = [pair for pair in indexed if str(pair[1].get("status") or "") != "uncertain"]
+        uncertain.sort(key=lambda pair: -pair[0])
+        others.sort(
             key=lambda pair: (TOOL_STATE_PRIORITY.get(str(pair[1].get("status") or ""), 99), -pair[0]),
         )
-        selected = ranked[: max(0, int(limit))]
+        selected = [*uncertain[: max(0, int(uncertain_limit))], *others[: max(0, int(other_limit))]]
         selected.sort(
             key=lambda pair: (TOOL_STATE_PRIORITY.get(str(pair[1].get("status") or ""), 99), -pair[0])
         )
@@ -315,8 +329,15 @@ class PinExtractor:
         # 把更关键的 uncertain 挤出 pinned；渲染时 tool_states 也排在最高优先级，
         # 预算截断从尾部裁掉低优字段，先丢 error、再丢 denied，最后才轮到 uncertain。
         total_states = len(facts["tool_states"])
+        total_uncertain = sum(
+            1 for item in facts["tool_states"] if str(item.get("status") or "") == "uncertain"
+        )
         facts["tool_states"] = self.select_tool_states(facts["tool_states"])
+        kept_uncertain = sum(
+            1 for item in facts["tool_states"] if str(item.get("status") or "") == "uncertain"
+        )
         facts["tool_states_omitted"] = max(0, total_states - len(facts["tool_states"]))
+        facts["tool_states_uncertain_omitted"] = max(0, total_uncertain - kept_uncertain)
         events = safe(lambda: list(self.repo.execution_events.list(session_id=session_id, limit=30))) or []
         for event in events:
             kind = str(getattr(event, "kind", "") or "")
@@ -364,10 +385,19 @@ class PinExtractor:
         # 预算不足时先裁尾部（error/denied/低优字段），确保 uncertain 保留。
         if facts.get("tool_states"):
             omitted = int(facts.get("tool_states_omitted") or 0)
-            suffix = f"；另有 {omitted} 条低优先级状态已省略" if omitted > 0 else ""
+            uncertain_omitted = int(facts.get("tool_states_uncertain_omitted") or 0)
+            suffix = ""
+            if omitted > 0:
+                suffix = f"；另有 {omitted} 条状态已省略"
+                if uncertain_omitted > 0:
+                    suffix += (
+                        f"（其中 {uncertain_omitted} 条较早 uncertain 被省略，"
+                        "请人工核查相关外部副作用）"
+                    )
             lines.append(
                 "## 未决/拒绝/失败工具状态"
                 f"（不得自动重放 uncertain，不得绕过 denied；按 uncertain > denied > error 保留最近 "
+                f"uncertain {MAX_PINNED_UNCERTAIN_STATES} 条、denied/error 共享 "
                 f"{MAX_PINNED_TOOL_STATES} 条{suffix}）"
             )
             for t in facts["tool_states"]:
@@ -516,8 +546,12 @@ class ContextManager:
         except (TypeError, ValueError) as exc:
             raise ValueError(str(exc)) from exc
         self.repo.settings.set_json(CONTEXT_MANAGER_SETTINGS_KEY, validated.to_dict())
-        # 用户手动改设置 = 明确恢复动作：重置所有 force 阻断冷却，下一轮立即按新配置再试。
+        # 用户手动改设置 = 明确恢复动作：重置所有 force 阻断冷却，
+        # 下一轮立即按新配置再试。
+        had_cooldown = bool(self._force_cooldown_until)
         self._force_cooldown_until.clear()
+        if had_cooldown:
+            self._inc("compaction.force_cooldown_reset_total")
         return validated.public_dict()
 
     # ---- pinned facts -----------------------------------------------------
@@ -949,6 +983,7 @@ class ContextManager:
         )
         paused = bool(settings.auto_compaction_paused)
         if paused:
+            self._inc("compaction.auto_compaction_paused_total")
             return {
                 "action": "paused", "reason": "auto_compaction_paused",
                 "tokens": tokens, "pressure": audit,
@@ -966,7 +1001,15 @@ class ContextManager:
                 "tokens": tokens, "appended_messages": appended, "pressure": audit,
             }
         if cooldown_s > 0:
-            # 阻断后的止损冷却：不再重试注定失败的压缩，也不重复阻断/弹 toast。
+            # 冷却只保护「不重复跑注定失败的压缩」，不放弃溢出保护：
+            # 仍达 force 阈值（>=90%）或超过窗口时继续阻断，但不再 emit 事件/toast。
+            if threshold == "force" or tokens >= window:
+                self._inc("compaction.force_cooldown_blocked_total")
+                return {
+                    "action": "blocked", "reason": "cooldown_still_over_limit",
+                    "retry_after_s": round(cooldown_s, 1), "tokens": tokens,
+                    "pressure": audit,
+                }
             self._inc("compaction.force_cooldown_skipped_total")
             return {
                 "action": "cooldown_skipped", "reason": "force_blocked_cooldown",
@@ -1064,6 +1107,7 @@ class ContextManager:
             phase="turn_end", threshold=threshold, tokens=tokens, fraction=fraction,
         )
         if settings.auto_compaction_paused:
+            self._inc("compaction.auto_compaction_paused_total")
             return {
                 "action": "paused", "reason": "auto_compaction_paused",
                 "tokens": tokens, "pressure": audit,

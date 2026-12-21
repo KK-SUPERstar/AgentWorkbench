@@ -194,6 +194,11 @@ export function ContextManagerTab() {
             </Select>
           </div>
         </div>
+        {autoPaused ? (
+          <p className="text-[11px] text-warning" data-testid="context-paused-warning">
+            {t('settings.context.pauseOverflowWarning')}
+          </p>
+        ) : null}
         <p className="text-[11px] text-fg-subtle">{t('settings.context.autoPauseHint')}</p>
         <p className="text-[11px] text-fg-subtle">{t('settings.context.safeNote')}</p>
       </section>
@@ -316,6 +321,9 @@ export function ContextManagerTab() {
             <div className="flex justify-between gap-2"><span className="text-fg-subtle">external_failures_total</span><span>{metrics.external_failures_total ?? 0}</span></div>
             <div className="flex justify-between gap-2"><span className="text-fg-subtle">background completed / applied</span><span>{metrics.background_completed_total ?? 0} / {metrics.background_applied_total ?? 0}</span></div>
             <div className="flex justify-between gap-2"><span className="text-fg-subtle">turn boundary forced</span><span>{metrics.turn_boundary_forced_total ?? 0}</span></div>
+            <div className="flex justify-between gap-2"><span className="text-fg-subtle">force blocked</span><span>{metrics.force_blocked_total ?? 0}</span></div>
+            <div className="flex justify-between gap-2"><span className="text-fg-subtle">cooldown skipped / blocked</span><span>{metrics.force_cooldown_skipped_total ?? 0} / {metrics.force_cooldown_blocked_total ?? 0}</span></div>
+            <div className="flex justify-between gap-2"><span className="text-fg-subtle">cooldown reset / paused</span><span>{metrics.force_cooldown_reset_total ?? 0} / {metrics.auto_compaction_paused_total ?? 0}</span></div>
             <div className="flex justify-between gap-2"><span className="text-fg-subtle">switch p50 / p95 (ms)</span><span>{metrics.switch_latency_ms?.p50 ?? 0} / {metrics.switch_latency_ms?.p95 ?? 0}</span></div>
             <div className="flex justify-between gap-2"><span className="text-fg-subtle">last_fraction</span><span>{((metrics.last_fraction_permille ?? 0) / 10).toFixed(1)}%</span></div>
           </div>

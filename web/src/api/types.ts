@@ -915,6 +915,11 @@ export interface CompactionMetrics {
   background_failures_total?: number
   background_applied_total?: number
   turn_boundary_forced_total?: number
+  force_blocked_total?: number
+  force_cooldown_skipped_total?: number
+  force_cooldown_blocked_total?: number
+  force_cooldown_reset_total?: number
+  auto_compaction_paused_total?: number
   switch_latency_ms?: { count: number; avg: number; p50: number; p95: number; p99: number; max: number }
   force_switch_ms?: { count: number; avg: number; p50: number; p95: number; p99: number; max: number }
   last_fraction_permille?: number
