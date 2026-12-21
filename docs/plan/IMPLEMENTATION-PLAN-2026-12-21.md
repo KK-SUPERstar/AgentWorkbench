@@ -407,3 +407,30 @@
 - 产品复核 R-04：确认后可移除 `AGENT_WORKBENCH_MODEL_CONFIG_STRICT` 回退开关或改为草稿态。
 - `INTENT_REQUIRE_STRUCTURED`：按 §10.3 第 5 条门槛达标后再单独提交改默认严格。
 - D-3 scope 文本重叠启发式冲突预测（最小口径外）。
+
+## 11. 评审回音（2026-12-21 第三轮 P0 四项）
+
+### 11.1 提交与最终快照
+
+| 项 | 内容 |
+|---|---|
+| 代码/测试/前端提交 | `d5779ae2acc646e54404b55e1f97986adc0c2169` — `fix(runtime+web): 闭环单聊 ask_user 提问横幅，补 D-1 混合意图/权限门/迁移30验证测试` |
+| 干净快照 | `%TEMP%\aw-v0.1.0-d5779ae`（`git archive` 自 `d5779ae`，1660 文件，独立 `AGENT_WORKBENCH_DATA_DIR`） |
+| 后端全量 | **755 passed, 3 skipped, 1 warning in 868.94s (0:14:28)**，0 failed / 0 errors；日志 `%TEMP%\aw-snap-d5779ae-pytest.log` |
+| 门禁 | `check_boundaries.py --strict-size` PASS（SQL 11 / fingerprints 9、event 56 unregistered 0、cycles 0、manager 459、session_worker 500、application/service 287）；`check_feature_parity.py` PASS（routes 186 / missing 0 / exemptions 14） |
+| 前端 | `npm run typecheck` 0 error；14 files / 87 tests passed；`npm run build` 成功（`assets/index-CezKV_rM.js` 1,530,725B、`assets/index-Bn6xujKF.css` 77,230B） |
+| 活服务 | 重启后 PID 35996、`db_version=30`、`/sessions/{id}/context` 含 `open_question`（当前 null）、`GET /sessions` total=9；首页引用 `assets/index-CezKV_rM.js` 且 200 |
+
+### 11.2 四个 P0 点回音
+
+1. **`run_verification` 权限模型**：当前注册 `permission="terminal"`、`side_effect=True`、`capability="terminal"`，与 `run_command` 同门；`for_session` 在无 workspace 或 `terminal=False` 时都不注册，执行层 `run_verification` 入口也先检查 `deps.permissions["terminal"]` 并返回 `denied`（不会出现「只读会话能看到并跑验证命令」）。自动探测仅生成固定命令（pytest / ruff / mypy / npm test|lint|typecheck / tsc / eslint），显式 `command` 复用 `run_command` 的 terminal 门与危险命令/副作用/截断链路。新增测试 `test_run_verification_requires_terminal_permission_and_registration` 固定注册与执行双层门。
+2. **`ask_user` 单聊 UI 闭环**：后端 `SessionService.open_question(session_id)` 暴露 `scope=session` 的 open `need_info` 信号，`GET /sessions/{id}/context` 返回 `open_question`；`SessionService.send_message` 在用户发送新消息时先将该会话的 `scope=session` open 信号置 resolved 并 emit `session_status(status=queued, resolved_question=true)`。前端 `SessionContext` 增加 `open_question`；`WorkbenchPage` 在提问未解决时显示告警横幅（问题 + details + 回复提示）；`dispatcher` 收到 `session_status` 时失效 `qk.context`。新增测试 `test_session_question_signal_is_exposed_and_resolved_by_reply`。
+3. **`record_group_verdict`「强制 rejected」语义**：触发条件明确为「**本轮**（当前 `group.round_no`）只要有任意成员提交过 done_criteria 自报，则聚合要求全部非 user 发言成员均已自报且 satisfied；否则 `record_group_verdict` 无论末位是否 accepted 都写 `verdict="rejected"`，reason 前置「未自报成员 / 未达成成员」，并 emit `group status="verdict"` 带 `reason`、`requested_accepted`、`aggregate`，`GroupDetail` 展示 `verdict_reason`。本轮无任何自报时保持 `verdict_only` 兼容（末位 accepted/rejected 原样生效）。自报要求对所有 task 群成员统一注入，与成员意图是 legacy 字符串还是结构化对象无关：legacy 成员同样可以调用 `report_done_criteria`，不会因为 schema 形态被跳过；新增 `test_done_criteria_mixed_legacy_and_structured_members` 验证混合群「未自报被驳回且事件带原因 → 补报后 accepted」。
+4. **迁移 30 副本验证**：在真实备份 `workbench_pre_m30_20261221_221849.db`（v29）副本 `%TEMP%\aw-m30-copy-verify.db` 上执行 `apply_migrations`：`29 → 30`，`applied=[30]`；旧数据计数不变：`sessions 9 / messages 77 / turns 21 / collaborations 2 / group_intent_signals 0`，新表 `group_done_criteria_reports`、`group_file_writes` 由 absent → 0；`Repository.sessions.list(include_archived=True)=9`、`groups.list()=2`；`group_intent_signals` 索引为 `idx_gis_target + idx_gis_turn`（`idx_gis_group` 已删），`EXPLAIN QUERY PLAN ... WHERE scope=? AND group_id=? ORDER BY created_at DESC LIMIT 50` 显示 `SEARCH group_intent_signals USING INDEX idx_gis_target (scope=? AND group_id=?)`；新表可插入 `gdcr_*` 与 `gfw_*`。自动化测试新增 `test_migration_30_from_29_preserves_rows_and_uses_new_tables`。
+
+### 11.3 后续（v0.1.0 之后）
+
+- 修复 `FileIndex.status()` 锁外 `_meta_get` 与 `close()` 的并发竞争。
+- D-3 扩展到同群跨轮写冲突 + scope 文本重叠启发式（待拍板）。
+- 清理 `test_v37_acceptance.py::test_acceptance_isolation_matrix` 既有 `RuntimeWarning`（未 await `shutdown()`）。
+- ContextManager（P1 语义保留 + P2 阈值/可插拔执行器）与混合路线协作取证（P4）仍为后续迭代。
