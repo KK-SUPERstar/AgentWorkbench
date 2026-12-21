@@ -13,6 +13,10 @@ from typing import Any, Literal
 
 from pydantic_ai import RunContext
 
+from agent_workbench.runtime.verification import (
+    baseline_integrity_check,
+    validate_verifier_command,
+)
 from agent_workbench.tools.context import SessionDeps
 from agent_workbench.tools.workspace_tools import run_command
 
@@ -173,7 +177,8 @@ async def run_verification(
             "exit_code": None, "error": "NO_WORKSPACE: 尚未选择项目工作区",
             "stdout": "", "stderr": "", "duration_ms": 0,
         })
-    if not deps.permissions.get("terminal", False):
+    verifier_mode = bool(getattr(deps, "verifier_mode", False))
+    if not deps.permissions.get("terminal", False) and not verifier_mode:
         return _json({
             "status": "denied", "tool": "run_verification",
             "exit_code": None, "error": "当前会话未开启终端权限",
@@ -198,10 +203,33 @@ async def run_verification(
         detected_by = "explicit"
     else:
         resolved_command, detected_by = detect_verification_command(detect_root, kind)
+        if verifier_mode and resolved_command and validate_verifier_command(resolved_command):
+            # auto-detected npm scripts are not on the verifier whitelist; map to explicit safe binaries.
+            if kind == "typecheck" and (detect_root / "tsconfig.json").exists():
+                resolved_command, detected_by = "npx tsc --noEmit", "verifier 安全映射: tsconfig.json"
+            elif kind == "lint" and (detect_root / "package.json").exists():
+                resolved_command, detected_by = "npx eslint .", "verifier 安全映射: package.json"
+            elif kind == "test" and (detect_root / "tests" / "baseline").is_dir() and (detect_root / "pyproject.toml").exists():
+                resolved_command, detected_by = "python -m pytest -q tests/baseline", "verifier 基线测试"
+            elif kind == "test" and (detect_root / "pyproject.toml").exists():
+                resolved_command, detected_by = "python -m pytest -q", "verifier 安全映射: pytest"
+            elif kind == "lint" and ((detect_root / "ruff.toml").exists() or (detect_root / ".ruff.toml").exists()):
+                resolved_command, detected_by = "python -m ruff check .", "verifier 安全映射: ruff"
+            elif kind == "typecheck" and (detect_root / "pyproject.toml").exists():
+                resolved_command, detected_by = "python -m mypy .", "verifier 安全映射: mypy"
         if not resolved_command:
             return _json({
                 "status": "error", "tool": "run_verification", "kind": kind,
                 "exit_code": None, "error": detected_by,
+                "stdout": "", "stderr": "", "duration_ms": 0,
+            })
+    if verifier_mode:
+        denied_reason = validate_verifier_command(resolved_command)
+        if denied_reason:
+            return _json({
+                "status": "denied", "tool": "run_verification", "kind": kind,
+                "exit_code": None, "error": f"VERIFIER_COMMAND_DENIED: {denied_reason}",
+                "command": resolved_command,
                 "stdout": "", "stderr": "", "duration_ms": 0,
             })
     raw = await run_command(ctx, resolved_command, cwd=cwd, timeout=timeout)
@@ -216,4 +244,91 @@ async def run_verification(
     result["cwd"] = cwd
     result["detected_by"] = detected_by
     result["passed"] = result.get("exit_code") == 0
+    if verifier_mode:
+        checks = getattr(deps, "verifier_checks", None)
+        if checks is not None:
+            exit_code = result.get("exit_code")
+            tail = ((result.get("stderr") or result.get("stdout") or "").strip().splitlines() or [""])[-1]
+            checks.append({
+                "name": f"{kind}:{resolved_command}"[:120],
+                "cmd": resolved_command,
+                "exit_code": int(exit_code) if isinstance(exit_code, int) else (0 if result.get("passed") else 1),
+                "summary": ("passed" if result.get("passed") else f"exit={exit_code}") + (f" | {tail[:200]}" if tail else ""),
+                "evidence": str(result.get("attachment_path") or ""),
+            })
     return _json(result)
+
+
+async def report_verification(
+    ctx: RunContext[SessionDeps],
+    decision: Literal["pass", "rework", "reject"],
+    summary: str = "",
+    suggestions: list[dict[str, str]] | None = None,
+    rollback_to_stage_id: str | None = None,
+    replan: bool = False,
+) -> str:
+    """提交 verifier 结构化验证报告并驱动 Stage-Gate review.decided。
+
+    只读 verifier 专用：先调用 run_verification 跑基线/白名单检查，再调用本工具。
+    exit code 权威：任一 check 失败时 pass 会被强制降级为 rework。rework 必须给
+    suggestions（每条含 failed_criteria/reason/expected_change/scope_limit），
+    reject 必须提供 rollback_to_stage_id 或 replan=true。
+    """
+    deps = ctx.deps
+    if not getattr(deps, "verifier_mode", False):
+        return _json({"status": "denied", "tool": "report_verification", "error": "仅 verifier 角色可提交验证报告"})
+    if deps.planning is None or not deps.planning_task_id:
+        return _json({"status": "denied", "tool": "report_verification", "error": "当前会话未绑定任务规划"})
+    stage_id = getattr(deps, "verifier_stage_id", None)
+    revision = getattr(deps, "verifier_revision", None)
+    if not stage_id or revision is None:
+        return _json({"status": "denied", "tool": "report_verification", "error": "当前会话没有可评审的 verifier 阶段"})
+    checks = list(getattr(deps, "verifier_checks", None) or [])
+    # 基线防篡改：每次报告前校验锁定哈希，并把基线 check 作为硬性检查加入。
+    baseline_row = None
+    try:
+        baseline_row = deps.planning.repo.planning.get_stage_baseline(str(stage_id))
+    except Exception:  # noqa: BLE001
+        baseline_row = None
+    baseline_check = baseline_integrity_check(baseline_row, deps.workspace_root)
+    if baseline_check is not None:
+        checks = [c for c in checks if c.get("name") != "baseline_tests"] + [baseline_check]
+    if not checks:
+        return _json({
+            "status": "error", "tool": "report_verification",
+            "error": "尚未运行任何验证：请先调用 run_verification（至少基线/测试命令）",
+        })
+    from agent_workbench.domain.entities import utc_now
+
+    replay = {
+        "commit": (baseline_row or {}).get("commit_sha"),
+        "env": {
+            "workspace_root": str(deps.workspace_root) if deps.workspace_root else None,
+            "session_id": deps.session_id,
+            "verified_at": utc_now(),
+        },
+        "commands": [c.get("cmd") for c in checks if c.get("cmd")],
+        "baseline_commit": getattr(deps, "verifier_baseline_commit", None),
+    }
+    try:
+        result = await deps.planning.report_verification_async(
+            deps.planning_task_id, str(stage_id), int(revision),
+            requested_decision=decision, summary=summary or "",
+            checks=checks, suggestions=suggestions or [], replay=replay,
+            actor_session_id=deps.session_id,
+            rollback_to_stage_id=rollback_to_stage_id, replan=bool(replan),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _json({"status": "error", "tool": "report_verification", "error": str(exc)})
+    report = result.get("verification_report") or {}
+    events = result.get("events") or []
+    return _json({
+        "status": "success",
+        "tool": "report_verification",
+        "decision": report.get("decision"),
+        "requested_decision": report.get("requested_decision"),
+        "objective_passed": report.get("objective_passed"),
+        "report": report,
+        "events": [e.get("kind") for e in events],
+        "derived": [d.get("kind") for d in (result.get("derived") or [])],
+    })

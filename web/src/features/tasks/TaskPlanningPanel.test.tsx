@@ -92,6 +92,33 @@ function seed() {
         exit_criteria: ['单测通过'],
         artifacts: [{ revision: 2, ref: 'artifact://st1/v2', summary: '已补齐' }],
         reviews: [{ decision: 'rework', revision: 1, feedback: { reason: '缺少测试' } }],
+        baseline_paths: ['tests/baseline'],
+        baseline_commit: 'abc1234',
+        verification_reports: [{
+          revision: 2,
+          decision: 'rework',
+          requested_decision: 'pass',
+          objective_passed: false,
+          summary: 'unittest failed',
+          checks: [{
+            name: 'test',
+            cmd: 'python -m pytest -q tests/baseline',
+            exit_code: 1,
+            summary: '1 failed',
+            evidence: 'artifact://run/9',
+          }],
+          suggestions: [{
+            failed_criteria: '基线单测通过',
+            reason: 'test_calc failed',
+            expected_change: '修复 calc',
+            scope_limit: '仅 src/calc.py',
+          }],
+          replay: {
+            commit: 'abc1234',
+            env: { verified_at: '2026-12-22T10:00:00Z' },
+            commands: ['python -m pytest -q tests/baseline'],
+          },
+        }],
       },
       {
         stage_id: 'st2',
@@ -145,6 +172,13 @@ describe('TaskPlanningPanel', () => {
     expect(screen.getAllByText(/缺少测试/).length).toBeGreaterThan(0)
     expect(screen.getByText('review.decided')).toBeInTheDocument()
     expect(screen.getByText(/流版本 v5/)).toBeInTheDocument()
+    expect(screen.getByText('验证报告')).toBeInTheDocument()
+    expect(screen.getAllByText(/客观检查失败/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/test_calc failed/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/修复 calc/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/仅 src\/calc\.py/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/python -m pytest -q tests\/baseline/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/artifact:\/\/run\/9/).length).toBeGreaterThan(0)
   })
 
   it('approves a pending proposal and submits a review decision', async () => {

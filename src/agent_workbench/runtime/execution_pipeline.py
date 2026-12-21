@@ -410,6 +410,7 @@ class ExecutionPipeline:
             relay_collab = self.repo.collaborations.get(relay_collaboration_id)
             planning_task_id = relay_collab.task_id if relay_collab is not None else None
         stage_context = ""
+        stage_sync: dict[str, Any] | None = None
         if planning_service is not None and planning_task_id:
             try:
                 stage_sync = planning_service.get_stage_sync(planning_task_id)
@@ -423,6 +424,21 @@ class ExecutionPipeline:
                 self.event_bus.emit(
                     "error", self.session_id, message=f"阶段上下文注入失败：{redact(str(exc))}",
                 )
+        verifier_stage: dict[str, Any] | None = None
+        if stage_sync:
+            from agent_workbench.runtime.verification import resolve_verifier_stage
+
+            verifier_stage = resolve_verifier_stage(stage_sync, session.id)
+        verifier_mode = verifier_stage is not None
+        if verifier_mode:
+            # 只读隔离：verifier 不继承写/终端权限；run_verification 通过自身白名单放行。
+            effective_permissions = {"read": True, "write": False, "terminal": False}
+            group_tool_policy = {
+                **(group_tool_policy or {}),
+                "permissions": {"read": True, "write": False, "terminal": False},
+                "allow": [],
+                "deny": ["write_file", "apply_patch", "run_command"],
+            }
         ctx_manager = getattr(self.manager, "context_manager", None)
         pinned_facts = ""
         if ctx_manager is not None:
@@ -469,6 +485,10 @@ class ExecutionPipeline:
             planning=planning_service,
             planning_task_id=planning_task_id,
             stage_context=stage_context,
+            verifier_mode=verifier_mode,
+            verifier_stage_id=(verifier_stage or {}).get("stage_id"),
+            verifier_revision=(verifier_stage or {}).get("current_revision"),
+            verifier_baseline_commit=(verifier_stage or {}).get("baseline_commit"),
         )
         # 结构化意图审计：把本轮实际注入的总目标 / 成员意图 / 本轮 ask /
         # 完成判据写入 context_manifests.intent_audit_json；结构化意图缺

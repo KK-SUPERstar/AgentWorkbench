@@ -367,6 +367,46 @@ export interface StageReview {
   created_at?: string
 }
 
+export interface StageVerificationCheck {
+  name?: string
+  cmd?: string
+  exit_code?: number
+  summary?: string
+  evidence?: string
+  changed_files?: string[]
+}
+
+export interface StageVerificationSuggestion {
+  failed_criteria?: string
+  reason?: string
+  expected_change?: string
+  scope_limit?: string
+}
+
+export interface StageVerificationReplay {
+  commit?: string | null
+  env?: Record<string, unknown>
+  commands?: string[]
+  baseline_commit?: string | null
+  [key: string]: unknown
+}
+
+export interface StageVerificationReport {
+  id?: string
+  stage_id?: string
+  revision?: number
+  decision?: string
+  requested_decision?: string
+  objective_passed?: boolean
+  summary?: string
+  checks?: StageVerificationCheck[]
+  suggestions?: StageVerificationSuggestion[]
+  replay?: StageVerificationReplay
+  actor_session_id?: string | null
+  created_at?: string
+  report?: Json
+}
+
 export interface StageItem {
   stage_id: string
   task_id?: string
@@ -383,9 +423,12 @@ export interface StageItem {
   reviewer_session_id?: string | null
   exit_criteria?: string[]
   depends_on?: string[]
+  baseline_paths?: string[]
+  baseline_commit?: string | null
   rollback_to_stage_id?: string | null
   artifacts?: StageArtifact[]
   reviews?: StageReview[]
+  verification_reports?: StageVerificationReport[]
   updated_at?: string
 }
 

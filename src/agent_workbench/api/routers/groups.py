@@ -134,7 +134,8 @@ async def set_member_policy(
     result = service.set_member_policy(
         group_id, session_id,
         permissions=payload.permissions, allow=payload.allow,
-        deny=payload.deny, expires_at=payload.expires_at,
+        deny=payload.deny, stage_roles=payload.stage_roles,
+        expires_at=payload.expires_at,
     )
     log.write(
         "agent", "group_member_policy_updated", group_id=group_id,

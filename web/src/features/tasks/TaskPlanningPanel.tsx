@@ -37,6 +37,7 @@ import {
   eventTone,
   reviewReason,
   stageStatusTone,
+  verificationDecisionTone,
 } from './task-planning-utils'
 
 interface Props {
@@ -507,6 +508,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
               const activeProducer = stage.status === 'unlocked' || stage.status === 'in_progress' || stage.status === 'reworking'
               const canRecover = stage.status === 'escalated' || stage.status === 'rejected'
               const latestReview = (stage.reviews ?? []).slice(-1)[0]
+              const latestVerification = (stage.verification_reports ?? []).slice(-1)[0]
               return (
                 <li key={stage.stage_id} className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 px-3 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -545,6 +547,84 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                       {latestReview.decision} · rev {latestReview.revision}
                       {reviewReason(latestReview.feedback) ? ` · ${reviewReason(latestReview.feedback)}` : ''}
                     </p>
+                  ) : null}
+                  {(stage.baseline_paths ?? []).length > 0 ? (
+                    <p className="text-[10px] text-fg-subtle">
+                      {t('planning.baselinePaths')}: {(stage.baseline_paths ?? []).join(', ')}
+                      {stage.baseline_commit ? ` @ ${stage.baseline_commit}` : ''}
+                    </p>
+                  ) : null}
+                  {latestVerification ? (
+                    <div className="rounded-md border border-border bg-surface-1 px-2.5 py-2 text-[10px] text-fg-muted">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-fg">{t('planning.verificationReport')}</span>
+                        <Badge variant={verificationDecisionTone(latestVerification.decision)} className="text-[9px]">
+                          {latestVerification.decision ?? '—'}
+                        </Badge>
+                        <Badge variant={latestVerification.objective_passed ? 'success' : 'danger'} className="text-[9px]">
+                          {latestVerification.objective_passed ? t('planning.objectivePassed') : t('planning.objectiveFailed')}
+                        </Badge>
+                        <span>rev {latestVerification.revision ?? '?'}</span>
+                        {latestVerification.requested_decision && latestVerification.requested_decision !== latestVerification.decision ? (
+                          <span>{t('planning.requestedDecision')}: {latestVerification.requested_decision}</span>
+                        ) : null}
+                      </div>
+                      {latestVerification.summary ? (
+                        <p className="mt-1 text-fg-subtle">{latestVerification.summary}</p>
+                      ) : null}
+                      {(latestVerification.checks ?? []).length > 0 ? (
+                        <div className="mt-1.5">
+                          <div className="font-medium text-fg-muted">{t('planning.checks')}</div>
+                          <ul className="mt-0.5 flex flex-col gap-1">
+                            {(latestVerification.checks ?? []).map((check, idx) => (
+                              <li key={`${check.name ?? check.cmd ?? idx}`} className="rounded border border-border px-1.5 py-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-fg">{check.name ?? 'check'}</span>
+                                  <Badge variant={check.exit_code === 0 ? 'success' : 'danger'} className="text-[9px]">
+                                    exit {check.exit_code ?? '?'}
+                                  </Badge>
+                                </div>
+                                {check.cmd ? <div className="font-mono text-fg-subtle">{check.cmd}</div> : null}
+                                {check.summary ? <div className="break-words">{check.summary}</div> : null}
+                                {check.evidence ? <div className="break-all text-fg-subtle">{t('planning.evidence')}: {check.evidence}</div> : null}
+                                {(check.changed_files ?? []).length > 0 ? (
+                                  <div className="break-all text-danger">{check.changed_files?.join(', ')}</div>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                      {(latestVerification.suggestions ?? []).length > 0 ? (
+                        <div className="mt-1.5">
+                          <div className="font-medium text-fg-muted">{t('planning.suggestions')}</div>
+                          <ul className="mt-0.5 list-disc pl-4">
+                            {(latestVerification.suggestions ?? []).map((suggestion, idx) => (
+                              <li key={idx} className="break-words">
+                                <span className="text-fg">{suggestion.failed_criteria}</span>
+                                {suggestion.reason ? ` · ${suggestion.reason}` : ''}
+                                {suggestion.expected_change ? ` → ${suggestion.expected_change}` : ''}
+                                {suggestion.scope_limit ? ` (${t('planning.scopeLimit')}: ${suggestion.scope_limit})` : ''}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                      {latestVerification.replay ? (
+                        <div className="mt-1.5 text-fg-subtle">
+                          <span className="font-medium text-fg-muted">{t('planning.replay')}: </span>
+                          {latestVerification.replay.commit ? (
+                            <span>{t('planning.replayCommit')}: <span className="font-mono">{latestVerification.replay.commit}</span> · </span>
+                          ) : null}
+                          {typeof latestVerification.replay.env?.verified_at === 'string' ? (
+                            <span>{t('planning.verifiedAt')}: {String(latestVerification.replay.env.verified_at)} · </span>
+                          ) : null}
+                          {(latestVerification.replay.commands ?? []).length > 0 ? (
+                            <span>{t('planning.replayCommands')}: <span className="font-mono">{(latestVerification.replay.commands ?? []).join(' ; ')}</span></span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
                   <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
                     {activeProducer ? (

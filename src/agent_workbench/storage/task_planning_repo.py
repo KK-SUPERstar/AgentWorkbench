@@ -115,8 +115,29 @@ def _projection(row: sqlite3.Row) -> dict[str, Any]:
         "reviewer_session_id": row["reviewer_session_id"],
         "exit_criteria": _loads(row["exit_criteria_json"], []),
         "depends_on": _loads(row["depends_on_json"], []),
+        "baseline_paths": _loads(row["baseline_paths_json"], []),
+        "baseline_commit": row["baseline_commit"],
         "rollback_to_stage_id": row["rollback_to_stage_id"],
         "updated_at": row["updated_at"],
+    }
+
+
+def _verification_report(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "task_id": row["task_id"],
+        "stage_id": row["stage_id"],
+        "revision": int(row["revision"]),
+        "decision": row["decision"],
+        "requested_decision": row["requested_decision"],
+        "objective_passed": bool(row["objective_passed"]),
+        "summary": row["summary"],
+        "checks": _loads(row["checks_json"], []),
+        "suggestions": _loads(row["suggestions_json"], []),
+        "replay": _loads(row["replay_json"], {}),
+        "report": _loads(row["report_json"], {}),
+        "actor_session_id": row["actor_session_id"],
+        "created_at": row["created_at"],
     }
 
 
@@ -444,8 +465,9 @@ class TaskPlanningRepository:
                 stage_id, task_id, plan_item_id, seq, title, status, attempt, reject_count,
                 max_rework, max_reject, current_revision, producer_session_id,
                 reviewer_session_id, exit_criteria_json, depends_on_json,
+                baseline_paths_json, baseline_commit,
                 rollback_to_stage_id, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(stage_id) DO UPDATE SET
                 task_id=excluded.task_id, plan_item_id=excluded.plan_item_id,
                 seq=excluded.seq, title=excluded.title, status=excluded.status,
@@ -456,6 +478,8 @@ class TaskPlanningRepository:
                 reviewer_session_id=excluded.reviewer_session_id,
                 exit_criteria_json=excluded.exit_criteria_json,
                 depends_on_json=excluded.depends_on_json,
+                baseline_paths_json=excluded.baseline_paths_json,
+                baseline_commit=excluded.baseline_commit,
                 rollback_to_stage_id=excluded.rollback_to_stage_id,
                 updated_at=excluded.updated_at
             """,
@@ -466,6 +490,7 @@ class TaskPlanningRepository:
                 int(proj.get("max_reject", 1)), int(proj.get("current_revision", 0)),
                 proj.get("producer_session_id"), proj.get("reviewer_session_id"),
                 _dumps(proj.get("exit_criteria") or []), _dumps(proj.get("depends_on") or []),
+                _dumps(proj.get("baseline_paths") or []), proj.get("baseline_commit"),
                 proj.get("rollback_to_stage_id"), now,
             ),
         )
@@ -551,6 +576,114 @@ class TaskPlanningRepository:
             item["feedback"] = _loads(item.pop("feedback_json", "{}"), {})
             out.append(item)
         return out
+
+    # -- verifier baselines + reports (migration 32) ----------------------
+    def get_stage_baseline(self, stage_id: str) -> dict[str, Any] | None:
+        row = self.db.query_one("SELECT * FROM stage_baselines WHERE stage_id=?", (stage_id,))
+        if row is None:
+            return None
+        return {
+            "stage_id": row["stage_id"],
+            "task_id": row["task_id"],
+            "paths": _loads(row["paths_json"], []),
+            "hashes": _loads(row["hashes_json"], {}),
+            "commit_sha": row["commit_sha"],
+            "locked_by": row["locked_by"],
+            "locked_at": row["locked_at"],
+        }
+
+    def lock_stage_baseline(
+        self,
+        *,
+        stage_id: str,
+        task_id: str,
+        paths: list[str],
+        hashes: dict[str, str],
+        commit_sha: str | None = None,
+        locked_by: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_stage_baseline(stage_id)
+        if existing is not None:
+            return existing
+        record = {
+            "stage_id": stage_id,
+            "task_id": task_id,
+            "paths": [str(p) for p in paths],
+            "hashes": {str(k): str(v) for k, v in hashes.items()},
+            "commit_sha": commit_sha,
+            "locked_by": locked_by,
+            "locked_at": utc_now(),
+        }
+        self.db.execute(
+            """
+            INSERT OR IGNORE INTO stage_baselines(
+                stage_id, task_id, paths_json, hashes_json, commit_sha, locked_by, locked_at
+            ) VALUES (?,?,?,?,?,?,?)
+            """,
+            (
+                stage_id, task_id, _dumps(record["paths"]), _dumps(record["hashes"]),
+                commit_sha, locked_by, record["locked_at"],
+            ),
+        )
+        return self.get_stage_baseline(stage_id) or record
+
+    def insert_verification_report(
+        self, conn: sqlite3.Connection, report: dict[str, Any],
+    ) -> dict[str, Any]:
+        record = {
+            "id": report.get("id") or new_id("vrep"),
+            "task_id": report["task_id"],
+            "stage_id": report["stage_id"],
+            "revision": int(report["revision"]),
+            "decision": report["decision"],
+            "requested_decision": str(report.get("requested_decision") or report["decision"]),
+            "objective_passed": bool(report.get("objective_passed")),
+            "summary": str(report.get("summary") or ""),
+            "checks": list(report.get("checks") or []),
+            "suggestions": list(report.get("suggestions") or []),
+            "replay": dict(report.get("replay") or {}),
+            "report": dict(report.get("report") or report),
+            "actor_session_id": report.get("actor_session_id"),
+            "created_at": report.get("created_at") or utc_now(),
+        }
+        conn.execute(
+            """
+            INSERT INTO verification_reports(
+                id, task_id, stage_id, revision, decision, requested_decision,
+                objective_passed, summary, checks_json, suggestions_json,
+                replay_json, report_json, actor_session_id, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(stage_id, revision) DO UPDATE SET
+                decision=excluded.decision, requested_decision=excluded.requested_decision,
+                objective_passed=excluded.objective_passed, summary=excluded.summary,
+                checks_json=excluded.checks_json, suggestions_json=excluded.suggestions_json,
+                replay_json=excluded.replay_json, report_json=excluded.report_json,
+                actor_session_id=excluded.actor_session_id, created_at=excluded.created_at
+            """,
+            (
+                record["id"], record["task_id"], record["stage_id"], record["revision"],
+                record["decision"], record["requested_decision"],
+                1 if record["objective_passed"] else 0, record["summary"],
+                _dumps(record["checks"]), _dumps(record["suggestions"]),
+                _dumps(record["replay"]), _dumps(record["report"]),
+                record["actor_session_id"], record["created_at"],
+            ),
+        )
+        return record
+
+    def list_verification_reports(self, stage_id: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM verification_reports WHERE stage_id=? ORDER BY revision ASC, created_at ASC",
+            (stage_id,),
+        )
+        return [_verification_report(row) for row in rows]
+
+    def list_verification_reports_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM verification_reports WHERE task_id=? ORDER BY created_at ASC",
+            (task_id,),
+        )
+        return [_verification_report(row) for row in rows]
 
     def stage_metrics(self) -> dict[str, Any]:
         decisions = {

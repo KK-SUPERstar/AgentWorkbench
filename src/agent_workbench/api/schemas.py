@@ -166,6 +166,7 @@ class GroupMemberPolicyPayload(BaseModel):
     permissions: dict[str, bool] = Field(default_factory=dict)
     allow: list[str] = Field(default_factory=list)
     deny: list[str] = Field(default_factory=list)
+    stage_roles: dict[str, Any] = Field(default_factory=dict)
     expires_at: str | None = None
 
 

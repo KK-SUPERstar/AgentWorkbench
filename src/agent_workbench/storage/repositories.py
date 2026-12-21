@@ -3237,8 +3237,8 @@ class AgentGroupRepository:
     def get_member_policy(self, group_id: str, session_id: str) -> dict[str, Any] | None:
         """群组范围内人工定义的成员工具执行能力（26）。"""
         row = self.db.query_one(
-            "SELECT permissions_json, allow_json, deny_json, expires_at FROM group_member_policy "
-            "WHERE group_id=? AND session_id=?",
+            "SELECT permissions_json, allow_json, deny_json, stage_roles_json, expires_at "
+            "FROM group_member_policy WHERE group_id=? AND session_id=?",
             (group_id, session_id),
         )
         if row is None:
@@ -3247,6 +3247,7 @@ class AgentGroupRepository:
             "permissions": _loads(row["permissions_json"], {}),
             "allow": _loads(row["allow_json"], []),
             "deny": _loads(row["deny_json"], []),
+            "stage_roles": _loads(row["stage_roles_json"], {}),
             "expires_at": row["expires_at"],
         }
 
@@ -3258,6 +3259,7 @@ class AgentGroupRepository:
         permissions: dict[str, Any] | None = None,
         allow: list[str] | None = None,
         deny: list[str] | None = None,
+        stage_roles: dict[str, Any] | None = None,
         expires_at: str | None = None,
     ) -> None:
         current = self.get_member_policy(group_id, session_id) or {}
@@ -3276,22 +3278,27 @@ class AgentGroupRepository:
             if value not in base_deny:
                 base_deny.append(value)
         merged_allow, merged_deny = base_allow, base_deny
+        merged_roles = dict(current.get("stage_roles") or {})
+        if stage_roles is not None:
+            merged_roles.update({str(k): v for k, v in stage_roles.items()})
         now = utc_now()
         self.db.run_transaction(
             lambda conn: conn.execute(
                 """
                 INSERT INTO group_member_policy(
-                    group_id, session_id, permissions_json, allow_json, deny_json, expires_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?)
+                    group_id, session_id, permissions_json, allow_json, deny_json,
+                    stage_roles_json, expires_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(group_id, session_id) DO UPDATE SET
                     permissions_json=excluded.permissions_json,
                     allow_json=excluded.allow_json, deny_json=excluded.deny_json,
+                    stage_roles_json=excluded.stage_roles_json,
                     expires_at=excluded.expires_at, updated_at=excluded.updated_at
                 """,
                 (
                     group_id, session_id,
                     _dumps(merged_perms), _dumps(merged_allow), _dumps(merged_deny),
-                    expires_at, now,
+                    _dumps(merged_roles), expires_at, now,
                 ),
             )
         )

@@ -364,6 +364,7 @@ class GroupOpsMixin(GroupReadMixin):
         permissions: dict[str, bool] | None = None,
         allow: list[str] | None = None,
         deny: list[str] | None = None,
+        stage_roles: dict[str, Any] | None = None,
         expires_at: str | None = None,
     ) -> dict[str, Any]:
         """26：群组范围内人工定义某成员的工具执行能力。
@@ -378,7 +379,8 @@ class GroupOpsMixin(GroupReadMixin):
             raise ValueError("成员不属于该群组")
         self.repo.groups.set_member_policy(
             group_id, session_id,
-            permissions=permissions, allow=allow, deny=deny, expires_at=expires_at,
+            permissions=permissions, allow=allow, deny=deny,
+            stage_roles=stage_roles, expires_at=expires_at,
         )
         self.event_bus.emit(
             "group", None, status="member_policy_updated", group_id=group_id,

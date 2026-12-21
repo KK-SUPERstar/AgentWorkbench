@@ -8,6 +8,13 @@ export function stageStatusTone(status: string): 'success' | 'warning' | 'danger
   return 'neutral'
 }
 
+export function verificationDecisionTone(decision: string | undefined): 'success' | 'warning' | 'danger' | 'neutral' {
+  if (decision === 'pass') return 'success'
+  if (decision === 'rework') return 'warning'
+  if (decision === 'reject') return 'danger'
+  return 'neutral'
+}
+
 export function reviewReason(feedback: unknown): string {
   if (!feedback) return ''
   if (typeof feedback === 'string') return feedback

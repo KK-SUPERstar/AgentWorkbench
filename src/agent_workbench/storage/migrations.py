@@ -1363,6 +1363,43 @@ MIGRATIONS: list[tuple[int, str]] = [
             UNIQUE(stage_id, revision)
         );
     """),
+    (32, """
+        -- verifier 角色与可信验证门禁：复用 stage_projection/stage_reviews；
+        -- 只新增报告与基线锁定两类审计数据，不改既有任务/群组表语义。
+        ALTER TABLE stage_projection ADD COLUMN baseline_paths_json TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE stage_projection ADD COLUMN baseline_commit TEXT;
+        ALTER TABLE group_member_policy ADD COLUMN stage_roles_json TEXT NOT NULL DEFAULT '{}';
+
+        CREATE TABLE IF NOT EXISTS stage_baselines (
+            stage_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            paths_json TEXT NOT NULL DEFAULT '[]',
+            hashes_json TEXT NOT NULL DEFAULT '{}',
+            commit_sha TEXT,
+            locked_by TEXT,
+            locked_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS verification_reports (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            stage_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            decision TEXT NOT NULL CHECK(decision IN ('pass','rework','reject')),
+            requested_decision TEXT NOT NULL DEFAULT '',
+            objective_passed INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '',
+            checks_json TEXT NOT NULL DEFAULT '[]',
+            suggestions_json TEXT NOT NULL DEFAULT '[]',
+            replay_json TEXT NOT NULL DEFAULT '{}',
+            report_json TEXT NOT NULL DEFAULT '{}',
+            actor_session_id TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(stage_id, revision)
+        );
+        CREATE INDEX IF NOT EXISTS idx_verification_reports_stage
+            ON verification_reports(stage_id, revision);
+    """),
 ]
 
 

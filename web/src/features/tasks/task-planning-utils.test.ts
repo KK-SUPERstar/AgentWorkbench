@@ -9,6 +9,7 @@ import {
   reviewReason,
   splitMergedPlan,
   stageStatusTone,
+  verificationDecisionTone,
 } from './task-planning-utils'
 
 const stage = (overrides: Partial<StageItem> = {}): StageItem => ({
@@ -67,6 +68,10 @@ describe('task planning utils', () => {
     expect(stageStatusTone('awaiting_review')).toBe('warning')
     expect(stageStatusTone('unlocked')).toBe('accent')
     expect(stageStatusTone('pending')).toBe('neutral')
+    expect(verificationDecisionTone('pass')).toBe('success')
+    expect(verificationDecisionTone('rework')).toBe('warning')
+    expect(verificationDecisionTone('reject')).toBe('danger')
+    expect(verificationDecisionTone(undefined)).toBe('neutral')
     expect(eventTone('task.completed')).toBe('success')
     expect(eventTone('rework.requested')).toBe('warning')
     expect(eventTone('review.decided')).toBe('accent')

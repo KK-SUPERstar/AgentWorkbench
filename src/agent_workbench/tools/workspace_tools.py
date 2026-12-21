@@ -10,6 +10,7 @@ from typing import Any
 
 from pydantic_ai import RunContext
 
+from agent_workbench.runtime.verification import validate_verifier_command
 from agent_workbench.tools.context import SessionDeps
 from agent_workbench.tools.patch import PatchError, apply_unified_diff
 from agent_workbench.utils.ids import new_id
@@ -281,7 +282,12 @@ async def run_command(
     if deps.workspace_root is None:
         return _no_workspace("run_command")
     if not deps.permissions.get("terminal", False):
-        return _denied("run_command", "当前会话未开启终端权限")
+        verifier_allowed = (
+            bool(getattr(deps, "verifier_mode", False))
+            and validate_verifier_command(command) is None
+        )
+        if not verifier_allowed:
+            return _denied("run_command", "当前会话未开启终端权限")
     dangerous = _check_dangerous(command, deps)
     if dangerous:
         return _denied("run_command", dangerous)

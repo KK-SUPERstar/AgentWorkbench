@@ -68,3 +68,9 @@ class SessionDeps:
     planning: Any | None = None
     planning_task_id: str | None = None
     stage_context: str = ""
+    # Verifier 角色（reviewer 专门化）：只读工具集 + 白名单验证 + 结构化报告。
+    verifier_mode: bool = False
+    verifier_stage_id: str | None = None
+    verifier_revision: int | None = None
+    verifier_checks: list[dict[str, Any]] = field(default_factory=list)
+    verifier_baseline_commit: str | None = None

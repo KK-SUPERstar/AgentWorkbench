@@ -60,6 +60,7 @@ class ToolSpec:
     requires_collaboration: bool = False
     requires_group: bool = False
     requires_planning: bool = False
+    verifier_only: bool = False
     capability: str = "workspace"
     summary: str = ""
     source: str = "local"
@@ -170,11 +171,18 @@ class ToolRegistry:
         collaboration_mode: str | None,
         group_mode: bool = False,
         planning_mode: bool = False,
+        verifier_mode: bool = False,
     ) -> list[ToolSpec]:
         """Resolve the specs a session may use, mirroring the old inline gates."""
+        from agent_workbench.runtime.verification import VERIFIER_TOOLS
+
         selected: list[ToolSpec] = []
         for spec in self._specs.values():
             if not spec.executable:
+                continue
+            if spec.verifier_only and not verifier_mode:
+                continue
+            if verifier_mode and spec.name not in VERIFIER_TOOLS:
                 continue
             if spec.requires_group and not group_mode:
                 continue
@@ -185,7 +193,8 @@ class ToolRegistry:
             if spec.permission is not None:
                 if workspace is None:
                     continue
-                if not session.permissions.get(spec.permission, False):
+                verifier_whitelisted = verifier_mode and spec.name == "run_verification"
+                if not verifier_whitelisted and not session.permissions.get(spec.permission, False):
                     continue
             if not tool_allowed(session, spec.name):
                 continue
@@ -253,6 +262,7 @@ def build_default_registry() -> ToolRegistry:
     from agent_workbench.tools.meta_tools import (
         ask_user,
         budget_self_check,
+        report_verification,
         run_verification,
     )
     from agent_workbench.tools.task_planning_tools import (
@@ -374,6 +384,12 @@ def build_default_registry() -> ToolRegistry:
             name="run_verification", func=run_verification, permission="terminal",
             side_effect=True, timeout_s=None, capability="terminal",
             summary="Run a unified test/lint/typecheck verification with auto-detected command.",
+        ),
+        ToolSpec(
+            name="report_verification", func=report_verification, permission=None,
+            requires_planning=True, verifier_only=True, side_effect=True,
+            timeout_s=None, capability="task_planning",
+            summary="Submit a verifier verification_report (objective exit-code verdict) to review.decided.",
         ),
         # ---- 双层任务规划 + 事件级阶段同步（仅规划任务上下文暴露）----------
         ToolSpec(
