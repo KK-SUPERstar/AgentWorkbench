@@ -450,7 +450,7 @@ describe('TaskPlanningPanel', () => {
     })
   })
 
-  it('shows rejected agent baseline notice and toggles auto_approve_agent_plan opt-in', async () => {
+  it('saves approval_policy, approver session and requires_human_approval whitelist', async () => {
     const basePlan = mocks.plan.current!
     mocks.plan.current = {
       ...basePlan,
@@ -461,16 +461,63 @@ describe('TaskPlanningPanel', () => {
       },
       items: [],
       proposals: [],
+      approval_policy: 'human_only',
+      configured_approval_policy: 'human_only',
+      approver_session_id: '',
+      requires_human_approval: [],
     }
     const { unmount } = renderPanel()
     expect(screen.getByTestId('baseline-rejected-panel')).toHaveTextContent('已被驳回')
-    const checkbox = screen.getByTestId('auto-approve-agent-plan') as HTMLInputElement
-    expect(checkbox.checked).toBe(false)
-    fireEvent.click(checkbox)
+    const policySelect = screen.getByTestId('approval-policy-select') as HTMLSelectElement
+    expect(policySelect.value).toBe('human_only')
+    fireEvent.change(policySelect, { target: { value: 'agent_reviewer' } })
     await waitFor(() => {
-      expect(mocks.api.setTaskPlanSettings).toHaveBeenCalledWith('t1', { auto_approve_agent_plan: true })
+      expect(mocks.api.setTaskPlanSettings).toHaveBeenCalledWith('t1', {
+        approval_policy: 'agent_reviewer', approver_session_id: 's2',
+      })
+    })
+    const veto = screen.getByTestId('requires-human-baseline') as HTMLInputElement
+    expect(veto.checked).toBe(false)
+    fireEvent.click(veto)
+    await waitFor(() => {
+      expect(mocks.api.setTaskPlanSettings).toHaveBeenCalledWith('t1', {
+        requires_human_approval: ['baseline'],
+      })
     })
     unmount()
+  })
+
+  it('shows designated approver and escalated-to-human hints for pending agent baselines', () => {
+    const basePlan = mocks.plan.current!
+    mocks.plan.current = {
+      ...basePlan,
+      locked: false,
+      approval_policy: 'agent_reviewer',
+      configured_approval_policy: 'agent_reviewer',
+      approver_session_id: 's2',
+      requires_human_approval: [],
+      baseline: {
+        ...basePlan.baseline!,
+        version: 1, created_by: 's1', source: 'agent', approval_status: 'pending_approval', locked: false,
+        items: [{ id: 'a1', title: 'Agent 提案条目', criteria: '审批标准' }],
+      },
+      items: [],
+      proposals: [],
+      plan_events: [],
+    }
+    const { unmount } = renderPanel()
+    expect(screen.getByTestId('baseline-pending-title')).toHaveTextContent('只读审批者 Reviewer Two')
+    unmount()
+
+    mocks.plan.current = {
+      ...mocks.plan.current!,
+      plan_events: [{
+        kind: 'plan.baseline_escalated',
+        payload: { baseline_id: basePlan.baseline!.id },
+      }],
+    }
+    renderPanel()
+    expect(screen.getByTestId('baseline-pending-title')).toHaveTextContent('升级人工裁决')
   })
 
   it('saves repo mapping with auto_push_on_pass toggle (off by default)', async () => {

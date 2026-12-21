@@ -160,7 +160,20 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const baselinePending = baselineStatus === 'pending_approval'
   const baselineRejected = baselineStatus === 'rejected'
   const baselineUsable = Boolean(baseline && !baselinePending && !baselineRejected)
+  const configuredApprovalPolicy = String(
+    planData?.configured_approval_policy ?? planData?.approval_policy ?? 'human_only',
+  )
+  const effectiveApprovalPolicy = String(planData?.approval_policy ?? configuredApprovalPolicy)
+  const approverSessionId = String(planData?.approver_session_id ?? '')
+  const requiresHumanApproval = planData?.requires_human_approval ?? []
+  const requiresHumanBaseline = requiresHumanApproval.includes('baseline')
   const autoApproveAgentPlan = Boolean(planData?.auto_approve_agent_plan)
+  const defaultApprover = sessionIds.find((sid) => sid !== ownerSessionId) || sessionIds[0] || ''
+  const latestBaselineEvent = [...(planData?.plan_events ?? [])].reverse().find((event) => {
+    const payload = (event.payload ?? {}) as Record<string, unknown>
+    return String(payload.baseline_id ?? '') === String(baseline?.id ?? '')
+  })
+  const baselineEscalated = baselinePending && latestBaselineEvent?.kind === 'plan.baseline_escalated'
   const approvalLabel = (status?: string) => (
     status ? t(`planning.approvalStatus.${status}`) : t('planning.approvalStatus.approved')
   )
@@ -322,23 +335,76 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             <Button size="sm" variant="default" disabled={busy || locked} onClick={beginEdit}>
               <Pencil size={13} /> {t('planning.edit')}
             </Button>
-            <label className="flex items-center gap-1.5 text-[10px] text-fg-muted" title={t('planning.autoApproveAgentPlanHint')}>
-              <input
-                type="checkbox"
-                data-testid="auto-approve-agent-plan"
-                checked={autoApproveAgentPlan}
+            <label className="flex items-center gap-1.5 text-[10px] text-fg-muted" title={t('planning.approvalPolicyHint')}>
+              <span>{t('planning.approvalPolicy')}</span>
+              <select
+                data-testid="approval-policy-select"
+                className="rounded-md border border-border bg-surface-2 px-1.5 py-1 text-[10px] text-fg"
+                value={effectiveApprovalPolicy}
                 disabled={busy}
                 onChange={(event) => void run(
-                  () => api.setTaskPlanSettings(taskId, { auto_approve_agent_plan: event.target.checked }),
+                  () => api.setTaskPlanSettings(taskId, {
+                    approval_policy: event.target.value,
+                    approver_session_id: event.target.value === 'agent_reviewer'
+                      ? (approverSessionId || defaultApprover)
+                      : '',
+                  }),
+                  t('planning.saved'),
+                )}
+              >
+                <option value="human_only">{t('planning.approvalPolicy.human_only')}</option>
+                <option value="agent_reviewer">{t('planning.approvalPolicy.agent_reviewer')}</option>
+                <option value="auto">{t('planning.approvalPolicy.auto')}</option>
+              </select>
+            </label>
+            {effectiveApprovalPolicy === 'agent_reviewer' ? (
+              <label className="flex items-center gap-1.5 text-[10px] text-fg-muted">
+                <span>{t('planning.approverSession')}</span>
+                <select
+                  data-testid="approver-session-select"
+                  className="rounded-md border border-border bg-surface-2 px-1.5 py-1 text-[10px] text-fg"
+                  value={approverSessionId}
+                  disabled={busy}
+                  onChange={(event) => void run(
+                    () => api.setTaskPlanSettings(taskId, {
+                      approval_policy: 'agent_reviewer',
+                      approver_session_id: event.target.value,
+                    }),
+                    t('planning.saved'),
+                  )}
+                >
+                  <option value="">{t('planning.approverSessionPlaceholder')}</option>
+                  {sessionIds.map((sid) => (
+                    <option key={sid} value={sid}>{sessionLabel(sid)}</option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <label className="flex items-center gap-1.5 text-[10px] text-fg-muted" title={t('planning.requiresHumanBaselineHint')}>
+              <input
+                type="checkbox"
+                data-testid="requires-human-baseline"
+                checked={requiresHumanBaseline}
+                disabled={busy}
+                onChange={(event) => void run(
+                  () => api.setTaskPlanSettings(taskId, {
+                    requires_human_approval: event.target.checked ? ['baseline'] : [],
+                  }),
                   t('planning.saved'),
                 )}
               />
-              {t('planning.autoApproveAgentPlan')}
+              {t('planning.requiresHumanBaseline')}
             </label>
           </div>
         </div>
 
-        <p className="text-[10px] leading-relaxed text-fg-subtle">{t('planning.autoApproveAgentPlanHint')}</p>
+        <p className="text-[10px] leading-relaxed text-fg-subtle">{t('planning.approvalPolicyHint')}</p>
+        {autoApproveAgentPlan ? (
+          <p className="text-[10px] leading-relaxed text-fg-subtle">{t('planning.autoApproveAgentPlanHint')}</p>
+        ) : null}
+        {requiresHumanBaseline ? (
+          <p className="text-[10px] leading-relaxed text-fg-subtle">{t('planning.requiresHumanBaselineHint')}</p>
+        ) : null}
 
         {error ? (
           <p className="rounded-md border border-danger/40 bg-danger-dim px-2.5 py-1.5 text-[11px] text-danger">{error}</p>
@@ -406,8 +472,15 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                 data-testid="baseline-pending-panel"
                 className="rounded-lg border border-warning/40 bg-warning-dim px-3 py-3"
               >
-                <p className="text-[12px] font-medium text-warning">
-                  {t('planning.agentBaselinePending', { version: baseline.version })}
+                <p className="text-[12px] font-medium text-warning" data-testid="baseline-pending-title">
+                  {baselineEscalated
+                    ? t('planning.agentBaselineEscalated', { version: baseline.version })
+                    : effectiveApprovalPolicy === 'agent_reviewer' && approverSessionId
+                      ? t('planning.agentBaselinePendingAgent', {
+                        version: baseline.version,
+                        approver: sessionLabel(approverSessionId),
+                      })
+                      : t('planning.agentBaselinePending', { version: baseline.version })}
                 </p>
                 <ul className="mt-2 flex flex-col gap-1.5">
                   {(baseline.items ?? []).map((item) => (

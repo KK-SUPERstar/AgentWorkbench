@@ -304,14 +304,33 @@ class TaskService(ServiceBase):
     def decide_task_plan_proposal(self, task_id: str, item_id: str, *, decision: str, reason: str = "", actor: str = "user") -> dict[str, Any]:
         return self._planning.decide_plan_proposal(task_id, item_id, decision=decision, actor=actor, reason=reason)
 
-    def decide_task_baseline(self, task_id: str, *, decision: str, reason: str = "", actor: str = "user") -> dict[str, Any]:
-        return self._planning.decide_agent_baseline(task_id, decision=decision, actor=actor, reason=reason)
+    def decide_task_baseline(
+        self, task_id: str, *, decision: str, reason: str = "", actor: str = "user",
+        actor_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._planning.decide_agent_baseline(
+            task_id, decision=decision, reason=reason, actor=actor, actor_session_id=actor_session_id,
+        )
 
     def set_task_plan_settings(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if "auto_approve_agent_plan" not in payload:
-            raise ValueError("缺少 auto_approve_agent_plan")
+        allowed = ("auto_approve_agent_plan", "approval_policy", "approver_session_id", "requires_human_approval")
+        if not any(key in payload for key in allowed):
+            raise ValueError("缺少审批策略设置（approval_policy / approver_session_id / requires_human_approval）")
         return self._planning.set_plan_settings(
-            task_id, auto_approve_agent_plan=bool(payload.get("auto_approve_agent_plan")),
+            task_id,
+            auto_approve_agent_plan=(
+                bool(payload.get("auto_approve_agent_plan"))
+                if "auto_approve_agent_plan" in payload else None
+            ),
+            approval_policy=payload.get("approval_policy") if "approval_policy" in payload else None,
+            approver_session_id=(
+                str(payload.get("approver_session_id") or "")
+                if "approver_session_id" in payload else None
+            ),
+            requires_human_approval=(
+                payload.get("requires_human_approval")
+                if "requires_human_approval" in payload else None
+            ),
         )
 
     def task_stage_sync(self, task_id: str) -> dict[str, Any]:

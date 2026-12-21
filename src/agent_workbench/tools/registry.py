@@ -271,6 +271,7 @@ def build_default_registry() -> ToolRegistry:
     from agent_workbench.tools.task_planning_tools import (
         create_task_plan,
         decide_stage_review,
+        decide_task_baseline,
         propose_plan_update,
         request_stage_review,
         submit_stage_artifact,
@@ -400,6 +401,11 @@ def build_default_registry() -> ToolRegistry:
             name="create_task_plan", func=create_task_plan, permission="read",
             requires_planning=True, side_effect=True, capability="task_planning",
             summary="Create an agent v1 baseline proposal when no baseline exists (pending approval unless opted in).",
+        ),
+        ToolSpec(
+            name="decide_task_baseline", func=decide_task_baseline, permission=None,
+            requires_planning=True, side_effect=True, capability="task_planning",
+            summary="Designated read-only approver decides a pending agent baseline (accept/reject/escalate).",
         ),
         ToolSpec(
             name="propose_plan_update", func=propose_plan_update, permission="read",

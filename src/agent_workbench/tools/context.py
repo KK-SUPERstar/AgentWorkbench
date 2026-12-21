@@ -78,3 +78,5 @@ class SessionDeps:
     causal_context: str = ""
     # 审计/评审角色（非 bound verifier 流程）同样强制只读：无 write/terminal/git push。
     audit_readonly: bool = False
+    # 指定的只读基线审批 agent：只读隔离 + 只能调用 decide_task_baseline。
+    plan_approver_mode: bool = False

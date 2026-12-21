@@ -429,6 +429,14 @@ class ExecutionPipeline:
 
             verifier_stage = resolve_verifier_stage(stage_sync, session.id)
         verifier_mode = verifier_stage is not None
+        plan_approver_mode = False
+        if not verifier_mode and planning_service is not None and planning_task_id:
+            try:
+                plan_approver_mode = bool(
+                    planning_service.is_plan_baseline_approver(planning_task_id, session.id)
+                )
+            except Exception:  # noqa: BLE001 - policy lookup must not crash the turn
+                plan_approver_mode = False
         causal_slice: dict[str, Any] | None = None
         causal_context = ""
         if verifier_mode and planning_service is not None and planning_task_id and verifier_stage:
@@ -451,6 +459,17 @@ class ExecutionPipeline:
             group_tool_policy = {
                 **(group_tool_policy or {}),
                 "permissions": {"read": True, "write": False, "terminal": False},
+                "allow": [],
+                "deny": ["write_file", "apply_patch", "run_command"],
+            }
+        elif plan_approver_mode:
+            # 基线审批 agent 与 verifier 同级只读隔离（不能改文件/跑终端），
+            # 只额外允许 decide_task_baseline 工具。
+            audit_readonly = True
+            effective_permissions = {"read": True, "write": False, "terminal": False, "dangerous": False}
+            group_tool_policy = {
+                **(group_tool_policy or {}),
+                "permissions": {"read": True, "write": False, "terminal": False, "dangerous": False},
                 "allow": [],
                 "deny": ["write_file", "apply_patch", "run_command"],
             }
@@ -514,6 +533,7 @@ class ExecutionPipeline:
             relay_collaboration_id=relay_collaboration_id,
             group_tool_policy=group_tool_policy,
             audit_readonly=audit_readonly,
+            plan_approver_mode=plan_approver_mode,
             canvas_service=getattr(self.manager, "canvas_service", None),
             context_manager=ctx_manager,
             pinned_facts=pinned_facts,

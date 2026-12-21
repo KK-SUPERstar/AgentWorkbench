@@ -261,6 +261,9 @@ async def set_task_plan_settings(
     log.write(
         "agent", "plan_settings_updated", task_id=task_id,
         auto_approve_agent_plan=bool(payload.get("auto_approve_agent_plan")),
+        approval_policy=result.get("approval_policy"),
+        approver_session_id=result.get("approver_session_id"),
+        requires_human_approval=result.get("requires_human_approval"),
     )
     return to_jsonable(result)
 

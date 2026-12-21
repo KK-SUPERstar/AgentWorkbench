@@ -319,6 +319,9 @@ class Task:
     push_branch: str | None = None
     auto_push_on_pass: bool = False
     auto_approve_agent_plan: bool = False
+    approval_policy: str = "human_only"  # human_only | agent_reviewer | auto
+    approver_session_id: str = ""
+    requires_human_approval: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
     started_at: str | None = None

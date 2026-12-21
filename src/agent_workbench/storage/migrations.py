@@ -1437,6 +1437,17 @@ MIGRATIONS: list[tuple[int, str]] = [
             SELECT RAISE(ABORT, 'plan baseline source is immutable');
         END;
     """),
+    (
+        36,
+        """
+        -- 基线审批策略：默认 human_only（保守）；agent_reviewer 需指定只读审批会话；
+        -- auto 为无人值守自动批准。保留 auto_approve_agent_plan 兼容并回填旧开关。
+        ALTER TABLE tasks ADD COLUMN approval_policy TEXT NOT NULL DEFAULT 'human_only'
+            CHECK(approval_policy IN ('human_only','agent_reviewer','auto'));
+        ALTER TABLE tasks ADD COLUMN approver_session_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE tasks ADD COLUMN requires_human_approval TEXT NOT NULL DEFAULT '[]';
+        UPDATE tasks SET approval_policy='auto' WHERE auto_approve_agent_plan=1;
+    """),
 ]
 
 

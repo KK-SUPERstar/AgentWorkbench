@@ -792,3 +792,190 @@ async def test_http_api_agent_baseline_approval_contract(tmp_path: Path):
         assert len(body["items"]) == 1
         r = await client.post("/tasks/t1/plan/baseline/decision", json={"decision": "accept"})
         assert r.status_code == 400
+
+
+def _enable_agent_reviewer(repo, svc, approver: str = "s2"):
+    return svc.set_plan_settings(
+        "t1", approval_policy="agent_reviewer", approver_session_id=approver,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_reviewer_approval_policy_dispatch_and_decision(tmp_path: Path):
+    repo, svc, deliveries, *_ = _setup(tmp_path)
+    view = _enable_agent_reviewer(repo, svc)
+    assert view["approval_policy"] == "agent_reviewer"
+    assert view["approver_session_id"] == "s2"
+
+    created = svc.create_agent_baseline(
+        "t1", [{"title": "Agent 自主计划", "criteria": "测试通过"}],
+        actor_session_id="s1", reason="需求已明确",
+    )
+    assert created["pending_approval"] is True
+    assert created["review_requested"] is True
+    assert created["approver_session_id"] == "s2"
+    assert created["delivery"]["recipient_session_id"] == "s2"
+    assert "decide_task_baseline" in created["delivery"]["body"]
+    baseline = repo.planning.current_baseline("t1")
+    assert baseline["approval_status"] == "pending_approval"
+    assert baseline["locked"] is False
+    kinds = [e["kind"] for e in repo.planning.list_plan_events("t1")]
+    assert "plan.created_by_agent" in kinds
+    assert "plan.baseline_review_requested" in kinds
+    assert svc.is_plan_baseline_approver("t1", "s2") is True
+    assert svc.is_plan_baseline_approver("t1", "s1") is False
+
+    # 只有指定审批者（且非提案者）能决定；提案者本人不能自批。
+    with pytest.raises(PlanningError, match="只有指定审批会话"):
+        svc.decide_agent_baseline("t1", decision="accept", actor_session_id="s1")
+    decided = svc.decide_agent_baseline(
+        "t1", decision="accept", reason="证据充分", actor_session_id="s2",
+    )
+    assert decided["decision"] == "accept"
+    assert decided["delivery"]["recipient_session_id"] == "s1"
+    assert decided["delivery"]["metadata"]["decision"] == "accept"
+    result = svc.get_task_plan("t1")
+    assert result["baseline"]["approval_status"] == "approved"
+    assert result["baseline"]["approved_by"] == "agent"
+    assert result["baseline"]["locked"] is True
+    assert len(result["items"]) == 1
+    last_event = next(
+        e for e in reversed(repo.planning.list_plan_events("t1"))
+        if e["kind"] == "plan.baseline_approved"
+    )
+    assert last_event["source"] == "agent"
+    assert last_event["actor"] == "s2"
+    payload = last_event["payload"]
+    assert payload["approved_by"] == "agent"
+    assert payload["approver_session_id"] == "s2"
+    assert payload["proposer_session_id"] == "s1"
+    assert payload["approval_policy"] == "agent_reviewer"
+    assert payload["reason"] == "证据充分"
+    # 批准后可生成 stage，引用 plan_item_id 稳定对应。
+    plan_item_id = result["items"][0]["id"]
+    await svc.plan_stages_from_baseline(
+        "t1", producer_session_id="s1", reviewer_session_id="s2",
+    )
+    assert svc.get_stage_sync("t1")["stages"][0]["plan_item_id"] == plan_item_id
+
+
+@pytest.mark.asyncio
+async def test_agent_reviewer_reject_escalate_and_human_veto(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    _enable_agent_reviewer(repo, svc)
+    for attempt in range(2):
+        svc.create_agent_baseline(
+            "t1", [{"title": f"提案 {attempt}", "criteria": "可验证"}],
+            actor_session_id="s1",
+        )
+        if attempt == 0:
+            rejected = svc.decide_agent_baseline(
+                "t1", decision="reject", reason="判据不可测", actor_session_id="s2",
+            )
+            assert rejected["decision"] == "reject"
+            assert repo.planning.current_baseline("t1")["approval_status"] == "rejected"
+            reject_event = next(
+                e for e in reversed(repo.planning.list_plan_events("t1"))
+                if e["kind"] == "plan.baseline_rejected"
+            )
+            assert reject_event["source"] == "agent"
+            assert reject_event["payload"]["approver_session_id"] == "s2"
+            assert reject_event["payload"]["approved_by"] == ""
+        if attempt == 1:
+            esc = svc.decide_agent_baseline(
+                "t1", decision="escalate", reason="需要人确认范围", actor_session_id="s2",
+            )
+            assert esc["escalated"] is True
+            assert repo.planning.current_baseline("t1")["approval_status"] == "pending_approval"
+            kinds = [e["kind"] for e in repo.planning.list_plan_events("t1")]
+            assert "plan.baseline_escalated" in kinds
+            assert svc.is_plan_baseline_approver("t1", "s2") is False
+            with pytest.raises(PlanningError, match="已升级人工"):
+                svc.decide_agent_baseline("t1", decision="accept", actor_session_id="s2")
+            # 人类保留最终裁决权。
+            human = svc.decide_agent_baseline("t1", decision="accept", reason="人工确认")
+            assert human["baseline"]["approved_by"] == "user"
+            assert human["baseline"]["locked"] is True
+            # 人 veto：解锁后可新建人类 v2 基线，agent 原提案仍留在历史中。
+            svc.lock_baseline("t1", False)
+            v2 = svc.set_baseline("t1", [{"id": "pi-human", "title": "人工新基线", "criteria": "重新界定"}])
+            assert v2["baseline"]["version"] == 3
+            assert v2["baseline"]["source"] == "human"
+            assert len(v2["baseline_history"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_agent_reviewer_requires_readonly_and_non_proposer_approver(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    # 审批者必须是只读权限；提案者本人不得自审。
+    s2 = repo.sessions.get("s2")
+    s1 = repo.sessions.get("s1")
+    s1.permissions = {"read": True, "write": False, "terminal": False, "dangerous": False}
+    repo.sessions.update(s1)
+    svc.set_plan_settings("t1", approval_policy="agent_reviewer", approver_session_id="s2")
+    with pytest.raises(PlanningError, match="审批者不能是提案者"):
+        svc.create_agent_baseline(
+            "t1", [{"title": "自审", "criteria": "x"}],
+            actor_session_id="s2",
+        )
+    s2.permissions = {"read": True, "write": True}
+    repo.sessions.update(s2)
+    with pytest.raises(PlanningError, match="只读"):
+        svc.set_plan_settings("t1", approval_policy="agent_reviewer", approver_session_id="s2")
+
+
+@pytest.mark.asyncio
+async def test_requires_human_approval_overrides_auto_and_agent_reviewer(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_plan_settings(
+        "t1", approval_policy="auto", requires_human_approval=["baseline"],
+    )
+    view = svc.get_task_plan("t1")
+    assert view["approval_policy"] == "human_only"
+    created = svc.create_agent_baseline(
+        "t1", [{"title": "即使 auto 也需人批", "criteria": "人工确认"}],
+        actor_session_id="s1",
+    )
+    assert created["pending_approval"] is True
+    assert created["auto_approved"] is False
+    baseline = repo.planning.current_baseline("t1")
+    assert baseline["approval_status"] == "pending_approval"
+    # 即使配置了 agent_reviewer 审批者，白名单也强制 human_only，agent 不能审批。
+    _enable_agent_reviewer(repo, svc)
+    svc.set_plan_settings("t1", requires_human_approval=["baseline"])
+    assert svc.get_task_plan("t1")["approval_policy"] == "human_only"
+    with pytest.raises(PlanningError, match="不是 agent_reviewer"):
+        svc.decide_agent_baseline("t1", decision="accept", actor_session_id="s2")
+    human = svc.decide_agent_baseline("t1", decision="accept", reason="人工放行")
+    assert human["baseline"]["approval_status"] == "approved"
+    assert human["baseline"]["approved_by"] == "user"
+
+    # 兼容旧布尔开关：auto_approve_agent_plan=True 映射到 approval_policy=auto。
+    svc.lock_baseline("t1", False)
+    svc.set_plan_settings("t1", requires_human_approval=[])
+    legacy = svc.set_plan_settings("t1", auto_approve_agent_plan=True)
+    assert legacy["approval_policy"] == "auto"
+    assert legacy["auto_approve_agent_plan"] is True
+
+
+@pytest.mark.asyncio
+async def test_auto_policy_and_legacy_flag_auto_approve_agent_baseline(tmp_path: Path):
+    repo, svc, *_ = _setup(tmp_path)
+    svc.set_plan_settings("t1", approval_policy="auto")
+    created = svc.create_agent_baseline(
+        "t1", [{"title": "可信场景自动生效", "criteria": "自动验收"}],
+        actor_session_id="s1",
+    )
+    assert created["auto_approved"] is True
+    assert created["pending_approval"] is False
+    baseline = repo.planning.current_baseline("t1")
+    assert baseline["approval_status"] == "approved"
+    assert baseline["approved_by"] == "auto"
+    assert baseline["locked"] is True
+    approved = next(
+        e for e in reversed(repo.planning.list_plan_events("t1"))
+        if e["kind"] == "plan.baseline_approved"
+    )
+    assert approved["source"] == "system"
+    assert approved["payload"]["approved_by"] == "auto"
+    assert approved["payload"]["approval_policy"] == "auto"

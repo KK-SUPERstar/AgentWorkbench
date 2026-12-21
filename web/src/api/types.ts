@@ -351,6 +351,10 @@ export interface TaskPlan {
   superseded: PlanItem[]
   locked: boolean
   auto_approve_agent_plan?: boolean
+  approval_policy?: 'human_only' | 'agent_reviewer' | 'auto' | string
+  configured_approval_policy?: string
+  approver_session_id?: string
+  requires_human_approval?: string[]
   plan_events: PlanEvent[]
 }
 

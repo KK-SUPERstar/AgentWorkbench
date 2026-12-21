@@ -51,17 +51,65 @@ async def create_task_plan(
         return guarded
     service, task_id = guarded
     try:
-        result = service.create_agent_baseline(
-            task_id, items=items, actor_session_id=ctx.deps.session_id, reason=reason,
-        )
+        creator = getattr(service, "create_agent_baseline_async", None)
+        if creator is not None:
+            result = await creator(
+                task_id, items=items, actor_session_id=ctx.deps.session_id, reason=reason,
+            )
+        else:
+            result = service.create_agent_baseline(
+                task_id, items=items, actor_session_id=ctx.deps.session_id, reason=reason,
+            )
     except Exception as exc:  # noqa: BLE001
         return _json({"status": "error", "error": str(exc)})
     return _json({
         "status": "ok",
         "pending_approval": bool(result.get("pending_approval")),
         "auto_approved": bool(result.get("auto_approved")),
+        "review_requested": bool(result.get("review_requested")),
+        "approval_policy": result.get("approval_policy"),
+        "approver_session_id": result.get("approver_session_id"),
         "baseline": result.get("baseline"),
         "event_seq": (result.get("event") or {}).get("seq"),
+        "plan": result,
+    })
+
+
+async def decide_task_baseline(
+    ctx: RunContext[SessionDeps],
+    decision: Literal["accept", "reject", "escalate"],
+    reason: str = "",
+) -> str:
+    """指定只读审批 agent 对当前待审批基线提案做出裁决（仅审批者可调用）。
+
+    - accept：批准并锁定基线（事件 approved_by=agent，actor=当前审批 session）；
+    - reject：驳回提案，提案者需重新提交完整提案；
+    - escalate：有疑虑或证据不足时升级给人工裁决（不硬开辩论/共识）。
+    仅当当前任务 approval_policy=agent_reviewer、当前会话是指定 approver、
+    且不是提案者本人时可用；审批过程只读，不能修改文件或计划设置。
+    """
+    guarded = _guard(ctx)
+    if isinstance(guarded, str):
+        return guarded
+    service, task_id = guarded
+    try:
+        decider = getattr(service, "decide_agent_baseline_async", None)
+        kwargs = {
+            "decision": decision, "reason": reason, "actor_session_id": ctx.deps.session_id,
+        }
+        if decider is not None:
+            result = await decider(task_id, **kwargs)
+        else:
+            result = service.decide_agent_baseline(task_id, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return _json({"status": "error", "error": str(exc)})
+    return _json({
+        "status": "ok",
+        "decision": result.get("decision"),
+        "escalated": bool(result.get("escalated")),
+        "baseline_decided": result.get("baseline_decided"),
+        "event_seq": (result.get("event") or {}).get("seq"),
+        "approval_policy": result.get("approval_policy"),
         "plan": result,
     })
 

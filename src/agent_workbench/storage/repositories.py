@@ -252,6 +252,9 @@ def _task(row: sqlite3.Row) -> Task:
         push_branch=row["push_branch"] if "push_branch" in keys else None,
         auto_push_on_pass=bool(row["auto_push_on_pass"]) if "auto_push_on_pass" in keys else False,
         auto_approve_agent_plan=bool(row["auto_approve_agent_plan"]) if "auto_approve_agent_plan" in keys else False,
+        approval_policy=(row["approval_policy"] if "approval_policy" in keys else None) or "human_only",
+        approver_session_id=(row["approver_session_id"] if "approver_session_id" in keys else None) or "",
+        requires_human_approval=_loads(row["requires_human_approval"], []) if "requires_human_approval" in keys else [],
         created_at=row["created_at"], updated_at=row["updated_at"],
         started_at=row["started_at"], finished_at=row["finished_at"],
     )
@@ -1415,8 +1418,9 @@ class TaskRepository:
                     id, title, goal, status, owner_session_id, constraints_json,
                     budget_json, progress_json, acceptance_json, created_at, updated_at,
                     started_at, finished_at, repo_root, repo_required, push_remote, push_branch,
-                    auto_push_on_pass, auto_approve_agent_plan
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    auto_push_on_pass, auto_approve_agent_plan,
+                    approval_policy, approver_session_id, requires_human_approval
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task.id, task.title, task.goal, task.status, task.owner_session_id,
@@ -1427,6 +1431,9 @@ class TaskRepository:
                     task.push_remote or "origin", task.push_branch,
                     1 if task.auto_push_on_pass else 0,
                     1 if task.auto_approve_agent_plan else 0,
+                    task.approval_policy or "human_only",
+                    task.approver_session_id or "",
+                    _dumps(task.requires_human_approval or []),
                 ),
             )
             for session_id in dict.fromkeys(session_ids or []):
@@ -1463,8 +1470,34 @@ class TaskRepository:
 
     def set_auto_approve_agent_plan(self, task_id: str, enabled: bool) -> Task | None:
         self.db.execute(
-            "UPDATE tasks SET auto_approve_agent_plan=?, updated_at=? WHERE id=?",
-            (1 if enabled else 0, utc_now(), task_id),
+            "UPDATE tasks SET auto_approve_agent_plan=?, approval_policy=?, updated_at=? WHERE id=?",
+            (1 if enabled else 0, "auto" if enabled else "human_only", utc_now(), task_id),
+        )
+        return self.get(task_id)
+
+    def set_plan_approval_policy(
+        self,
+        task_id: str,
+        *,
+        approval_policy: str,
+        approver_session_id: str = "",
+        requires_human_approval: list[str] | None = None,
+    ) -> Task | None:
+        self.db.execute(
+            """
+            UPDATE tasks
+            SET approval_policy=?, approver_session_id=?, requires_human_approval=?,
+                auto_approve_agent_plan=?, updated_at=?
+            WHERE id=?
+            """,
+            (
+                approval_policy,
+                approver_session_id or "",
+                _dumps(list(requires_human_approval or [])),
+                1 if approval_policy == "auto" else 0,
+                utc_now(),
+                task_id,
+            ),
         )
         return self.get(task_id)
 

@@ -22,6 +22,7 @@ READONLY_AUDIT_ROLES = frozenset({"verifier", "reviewer", "auditor"})
 READONLY_AUDIT_TOOLS = frozenset({
     "read_file", "list_files", "search_files", "search_code", "read_symbol",
     "index_status", "git_status", "git_diff", "run_verification",
+    "decide_task_baseline",
 })
 
 

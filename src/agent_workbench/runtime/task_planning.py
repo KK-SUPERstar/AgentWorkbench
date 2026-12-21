@@ -30,6 +30,7 @@ from agent_workbench.runtime.verification import (
     enforce_objective_verdict,
     evaluate_causal_consistency,
     hash_baseline_paths,
+    is_readonly_audit_member,
     validate_stage_role_assignment,
 )
 from agent_workbench.utils.ids import new_id
@@ -37,6 +38,8 @@ from agent_workbench.utils.ids import new_id
 PLAN_EVENT_KINDS = {
     "plan.created",
     "plan.created_by_agent",
+    "plan.baseline_review_requested",
+    "plan.baseline_escalated",
     "plan.baseline_approved",
     "plan.baseline_rejected",
     "plan.item_added",
@@ -73,6 +76,10 @@ STAGE_STATUSES = {
     "pending", "unlocked", "in_progress", "awaiting_review", "reworking",
     "passed", "rejected", "rolled_back", "escalated",
 }
+
+
+APPROVAL_POLICIES = ("human_only", "agent_reviewer", "auto")
+HUMAN_APPROVAL_DECISIONS = ("baseline",)
 
 
 def _stage_substantive_required(stage: dict[str, Any]) -> bool:
@@ -115,10 +122,36 @@ def render_stage_context(sync: dict[str, Any], session_id: str, *, plan: dict[st
                 f"locked={bool(baseline.get('locked'))})."
             )
             if status == "pending_approval":
-                lines.append(
-                    "This agent-created baseline is pending human approval. Do not edit the plan or "
-                    "attempt stage generation until a human approves it."
-                )
+                events = (plan or {}).get("plan_events") or []
+                escalated = next((
+                    e for e in reversed(events)
+                    if e.get("kind") == "plan.baseline_escalated"
+                    and (e.get("payload") or {}).get("baseline_id") == baseline.get("id")
+                ), None)
+                policy = str((plan or {}).get("approval_policy") or "human_only")
+                approver = str((plan or {}).get("approver_session_id") or "")
+                if escalated is not None:
+                    lines.append(
+                        "This agent-created baseline was escalated to a human for decision "
+                        f"(reason={str((escalated.get('payload') or {}).get('reason') or '')[:300]}). "
+                        "Do not edit the plan or attempt stage generation until a human decides."
+                    )
+                elif policy == "agent_reviewer" and approver and approver == session_id:
+                    lines.append(
+                        "You are the designated READ-ONLY baseline approver. Review the proposal and evidence, "
+                        "then call decide_task_baseline(decision=\"accept\"|\"reject\"|\"escalate\", reason=\"...\"). "
+                        "Do not modify files or the plan; escalate to a human when uncertain."
+                    )
+                elif policy == "agent_reviewer" and approver:
+                    lines.append(
+                        f"This agent-created baseline is pending approval by designated read-only agent reviewer "
+                        f"{approver}. Do not edit the plan or attempt stage generation until it is approved."
+                    )
+                else:
+                    lines.append(
+                        "This agent-created baseline is pending human approval. Do not edit the plan or "
+                        "attempt stage generation until a human approves it."
+                    )
             elif status == "rejected":
                 lines.append(
                     "The agent-created baseline was rejected. Wait for human direction, then submit a "
@@ -354,11 +387,66 @@ class TaskPlanningService:
             "proposals": proposals,
             "superseded": superseded,
             "locked": bool(baseline and baseline["locked"]),
-            "auto_approve_agent_plan": bool(
-                getattr(task, "auto_approve_agent_plan", False)
-            ),
+            "auto_approve_agent_plan": self._effective_approval_policy(task) == "auto",
+            "approval_policy": self._effective_approval_policy(task),
+            "configured_approval_policy": str(getattr(task, "approval_policy", "human_only") or "human_only"),
+            "approver_session_id": str(getattr(task, "approver_session_id", "") or ""),
+            "requires_human_approval": list(getattr(task, "requires_human_approval", []) or []),
             "plan_events": self.repo.planning.list_plan_events(task_id, limit=200),
         }
+
+    def _effective_approval_policy(self, task: Any) -> str:
+        """Configured policy, with human veto overrides and legacy flag fallback."""
+        requires = [str(v).strip() for v in (getattr(task, "requires_human_approval", []) or []) if str(v).strip()]
+        if "baseline" in requires:
+            return "human_only"
+        policy = str(getattr(task, "approval_policy", "") or "human_only")
+        if policy not in APPROVAL_POLICIES:
+            policy = "human_only"
+        if policy == "human_only" and bool(getattr(task, "auto_approve_agent_plan", False)):
+            # 兼容 Migration 35 时代的布尔开关（迁移会回填 approval_policy=auto）。
+            return "auto"
+        return policy
+
+    def _validate_plan_approver(
+        self, task_id: str, approver_session_id: str, *, proposer_session_id: str | None = None,
+    ) -> None:
+        """Approver must exist in task scope, be read-only, and never be the proposer."""
+        approver = str(approver_session_id or "").strip()
+        if not approver:
+            raise PlanningError("agent_reviewer 策略必须指定审批会话 approver_session_id")
+        if proposer_session_id and approver == str(proposer_session_id):
+            raise PlanningError("审批者不能是提案者本人（审批者 ≠ 提案者）")
+        allowed = self._allowed_stage_session_ids(task_id)
+        if approver not in allowed:
+            raise PlanningError(f"审批会话不存在或不属于本任务/群组：{approver}")
+        session = self.repo.sessions.get(approver)
+        if session is None:
+            raise PlanningError(f"审批会话不存在：{approver}")
+        gid = None
+        try:
+            gid = self.repo.planning.group_id_for_task(task_id)
+        except Exception:  # noqa: BLE001
+            gid = None
+        permissions = dict(getattr(session, "permissions", {}) or {})
+        if gid:
+            member = next(
+                (m for m in self.repo.groups.members(gid) if getattr(m, "session_id", None) == approver),
+                None,
+            )
+            policy = self.repo.groups.get_member_policy(gid, approver) or {}
+            if member is not None:
+                stage_roles = policy.get("stage_roles") or {}
+                if not is_readonly_audit_member(getattr(member, "role", None), stage_roles):
+                    raise PlanningError(
+                        "审批者必须是只读审计角色（群组成员 stage_roles 声明 reviewer/verifier/auditor）"
+                    )
+                if policy.get("permissions"):
+                    permissions = dict(policy.get("permissions") or {})
+        if not permissions.get("read"):
+            raise PlanningError("审批者必须具有 read 权限")
+        if permissions.get("write") or permissions.get("terminal") or permissions.get("dangerous"):
+            raise PlanningError("审批者必须是只读审计角色：不能授予 write/terminal/dangerous 权限")
 
     # ------------------------------------------------------------------
     # planning: immutable human baseline + agent iterations
@@ -495,10 +583,57 @@ class TaskPlanningService:
         view["baseline_created"] = baseline
         return view
 
-    def set_plan_settings(self, task_id: str, *, auto_approve_agent_plan: bool) -> dict[str, Any]:
-        """Task-level opt-in for unattended agent baseline auto-approval (default off)."""
-        self._require_task(task_id)
-        self.repo.tasks.set_auto_approve_agent_plan(task_id, bool(auto_approve_agent_plan))
+    def set_plan_settings(
+        self,
+        task_id: str,
+        *,
+        auto_approve_agent_plan: bool | None = None,
+        approval_policy: str | None = None,
+        approver_session_id: str | None = None,
+        requires_human_approval: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Human-owned task-level approval policy settings.
+
+        ``approval_policy``: human_only (default) | agent_reviewer | auto.
+        Legacy ``auto_approve_agent_plan`` is mapped to auto/human_only. No agent
+        tool exposes this method: rule configuration stays human-only.
+        """
+        task = self._require_task(task_id)
+        if approval_policy is None:
+            if auto_approve_agent_plan is None:
+                policy = str(getattr(task, "approval_policy", "") or "human_only")
+                if policy not in APPROVAL_POLICIES:
+                    policy = "human_only"
+            else:
+                policy = "auto" if auto_approve_agent_plan else "human_only"
+        else:
+            policy = str(approval_policy).strip()
+            if policy not in APPROVAL_POLICIES:
+                raise PlanningError(f"approval_policy 必须是 {' / '.join(APPROVAL_POLICIES)}")
+        if requires_human_approval is None:
+            requires = [str(v).strip() for v in (getattr(task, "requires_human_approval", []) or []) if str(v).strip()]
+        else:
+            if not isinstance(requires_human_approval, list):
+                raise PlanningError("requires_human_approval 必须是字符串数组")
+            requires = [str(v).strip() for v in requires_human_approval if str(v).strip()]
+        unknown = [v for v in requires if v not in HUMAN_APPROVAL_DECISIONS]
+        if unknown:
+            raise PlanningError(f"requires_human_approval 含未知决策类型：{unknown}")
+        if policy == "agent_reviewer":
+            approver = str(
+                approver_session_id
+                if approver_session_id is not None
+                else getattr(task, "approver_session_id", "")
+            ).strip()
+            self._validate_plan_approver(task_id, approver)
+        else:
+            approver = ""
+        self.repo.tasks.set_plan_approval_policy(
+            task_id,
+            approval_policy=policy,
+            approver_session_id=approver,
+            requires_human_approval=requires,
+        )
         return self._plan_view(task_id)
 
     @staticmethod
@@ -529,6 +664,112 @@ class TaskPlanningService:
             raise PlanningError("Agent 基线至少需要一条计划条目")
         return clean
 
+    def _baseline_events(self, task_id: str, baseline_id: str) -> list[dict[str, Any]]:
+        events = self.repo.planning.list_plan_events(task_id, limit=500)
+        return [
+            e for e in events
+            if str((e.get("payload") or {}).get("baseline_id") or "") == str(baseline_id)
+        ]
+
+    def _baseline_escalated(self, task_id: str, baseline_id: str) -> bool:
+        events = self._baseline_events(task_id, baseline_id)
+        return bool(events and events[-1].get("kind") == "plan.baseline_escalated")
+
+    def is_plan_baseline_approver(self, task_id: str, session_id: str) -> bool:
+        """True only for the designated read-only agent approver of a pending baseline."""
+        try:
+            task = self.repo.tasks.get(task_id)
+            if task is None or self._effective_approval_policy(task) != "agent_reviewer":
+                return False
+            if str(getattr(task, "approver_session_id", "") or "") != str(session_id):
+                return False
+            baseline = self.repo.planning.current_baseline(task_id)
+            if baseline is None:
+                return False
+            if baseline.get("source", "human") != "agent" or baseline.get("approval_status") != "pending_approval":
+                return False
+            if str(baseline.get("created_by") or "") == str(session_id):
+                return False
+            return not self._baseline_escalated(task_id, str(baseline["id"]))
+        except Exception:  # noqa: BLE001 - runtime guard must fail closed
+            return False
+
+    def _plan_review_delivery(
+        self, task: Any, baseline: dict[str, Any], items: list[dict[str, Any]],
+        approver: str, proposer: str, reason: str,
+    ) -> dict[str, Any]:
+        lines = [
+            f'<plan-review-ask task_id="{task.id}" baseline_id="{baseline["id"]}" version="{baseline["version"]}">',
+            f"Task: {getattr(task, 'title', '') or task.id}",
+            f"Goal: {getattr(task, 'goal', '') or ''}",
+            f"Proposer session: {proposer}",
+            "Proposed baseline items (immutable once approved):",
+        ]
+        for idx, item in enumerate(items, start=1):
+            criteria = str(item.get("criteria") or "").strip()
+            lines.append(f"{idx}. {item.get('title')} | criteria: {criteria or '-'}")
+        if reason:
+            lines.append(f"Proposal reason/evidence: {reason}")
+        lines.extend([
+            "You are the designated READ-ONLY baseline approver (no write/terminal tools).",
+            "Judge the proposal against the task goal and cited evidence; do not assume the proposer is right.",
+            "Call decide_task_baseline(decision=\"accept\"|\"reject\"|\"escalate\", reason=\"...\"). "
+            "Use escalate if uncertain or if evidence is missing; a human will then decide.",
+            "</plan-review-ask>",
+        ])
+        return {
+            "recipient_session_id": approver,
+            "body": "\n".join(line for line in lines if line),
+            "metadata": {
+                "task_id": task.id, "kind": "plan_review_requested",
+                "baseline_id": baseline["id"], "version": baseline["version"],
+                "approver_session_id": approver, "proposer_session_id": proposer,
+            },
+        }
+
+    def _plan_review_result_delivery(
+        self, task: Any, baseline: dict[str, Any], recipient: str,
+        decision: str, approved_by: str, approver: str, reason: str,
+    ) -> dict[str, Any] | None:
+        if not recipient or recipient == approver:
+            return None
+        lines = [
+            f'<plan-review-result task_id="{task.id}" baseline_id="{baseline["id"]}" decision="{decision}">',
+            f"Approver session: {approver} (approved_by={approved_by or '-'})",
+            f"Reason: {reason or '-'}",
+            "If rejected, submit a fresh complete proposal with create_task_plan when appropriate; "
+            "if accepted, do not edit the baseline directly." if decision == "reject" else
+            "Baseline approved. Stage generation remains a manual human action.",
+            "</plan-review-result>",
+        ]
+        return {
+            "recipient_session_id": recipient,
+            "body": "\n".join(lines),
+            "metadata": {
+                "task_id": task.id, "kind": "plan_review_result",
+                "baseline_id": baseline["id"], "decision": decision,
+                "approver_session_id": approver,
+            },
+        }
+
+    async def _dispatch_delivery(self, delivery: dict[str, Any] | None) -> None:
+        if delivery is None or self.delivery_sink is None:
+            return
+        try:
+            await _maybe_await(self.delivery_sink(delivery))
+        except Exception:  # noqa: BLE001 - delivery failure must not lose events
+            pass
+
+    async def create_agent_baseline_async(self, task_id: str, items: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        result = self.create_agent_baseline(task_id, items, **kwargs)
+        await self._dispatch_delivery(result.get("delivery"))
+        return result
+
+    async def decide_agent_baseline_async(self, task_id: str, **kwargs: Any) -> dict[str, Any]:
+        result = self.decide_agent_baseline(task_id, **kwargs)
+        await self._dispatch_delivery(result.get("delivery"))
+        return result
+
     def create_agent_baseline(
         self,
         task_id: str,
@@ -541,9 +782,10 @@ class TaskPlanningService:
     ) -> dict[str, Any]:
         """Create an agent-sourced v1 (or next) baseline when no active baseline exists.
 
-        Default is pending human approval (immutable audit row, items inactive).
-        If the task explicitly opted into auto_approve_agent_plan, it is immediately
-        approved with approved_by='auto' and locked for subsequent agent iterations.
+        Approval follows task.approval_policy:
+        - human_only: pending human approval (default, immutable audit row, items inactive)
+        - agent_reviewer: pending approval dispatched to a designated read-only approver session
+        - auto: immediately approved with approved_by='auto' and locked
         """
         task = self._require_task(task_id)
         clean = self._normalize_agent_baseline_items(items)
@@ -551,16 +793,21 @@ class TaskPlanningService:
         if current is not None:
             current_status = current.get("approval_status", "approved")
             if current_status == "pending_approval":
-                raise PlanningError("已有待人工审批的 agent 基线提案，不能重复创建")
+                raise PlanningError("已有待审批的 agent 基线提案，不能重复创建")
             if current_status == "approved":
                 raise PlanningError("已有生效基线；如需修改请使用 propose_plan_update 提交增量提案")
             if current.get("locked"):
                 raise PlanLockedError("当前基线已锁定，不能创建新基线")
-        auto_approve = bool(getattr(task, "auto_approve_agent_plan", False))
+        actor = actor_session_id or "agent"
+        policy = self._effective_approval_policy(task)
+        approver = ""
+        if policy == "agent_reviewer":
+            approver = str(getattr(task, "approver_session_id", "") or "").strip()
+            self._validate_plan_approver(task_id, approver, proposer_session_id=actor)
+        auto_approve = policy == "auto"
         approval_status = "approved" if auto_approve else "pending_approval"
         approved_by = "auto" if auto_approve else ""
         locked = auto_approve
-        actor = actor_session_id or "agent"
         with self.repo.db.transaction() as conn:
             for item in clean:
                 if item["id"]:
@@ -598,6 +845,7 @@ class TaskPlanningService:
                 payload={
                     "baseline_id": baseline["id"], "version": baseline["version"],
                     "source": "agent", "approval_status": approval_status,
+                    "approval_policy": policy, "approver_session_id": approver,
                     "auto_approved": auto_approve, "approved_by": approved_by,
                     "locked": locked, "items": clean,
                     "reason": (reason or "").strip()[:1000],
@@ -612,17 +860,43 @@ class TaskPlanningService:
                     payload={
                         "baseline_id": baseline["id"], "version": baseline["version"],
                         "decision": "accept", "approved_by": "auto", "auto": True,
+                        "approval_policy": "auto", "approver_session_id": "",
                         "locked": True, "reason": "auto_approve_agent_plan",
+                    },
+                )
+            review_event = None
+            if policy == "agent_reviewer":
+                review_event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.baseline_review_requested", source="system",
+                    actor="system", caused_by=created_event["event_id"],
+                    payload={
+                        "baseline_id": baseline["id"], "version": baseline["version"],
+                        "approval_policy": policy, "approver_session_id": approver,
+                        "proposer_session_id": actor, "items": clean,
+                        "reason": (reason or "").strip()[:1000],
                     },
                 )
         self._emit("plan.created_by_agent", created_event)
         if approval_event is not None:
             self._emit("plan.baseline_approved", approval_event)
+        if review_event is not None:
+            self._emit("plan.baseline_review_requested", review_event)
         view = self._plan_view(task_id)
+        delivery = None
+        if policy == "agent_reviewer":
+            delivery = self._plan_review_delivery(
+                task, baseline, clean, approver, actor, (reason or "").strip()[:1000],
+            )
         view["baseline_created"] = baseline
         view["event"] = created_event
+        if review_event is not None:
+            view["review_event"] = review_event
         view["pending_approval"] = not auto_approve
         view["auto_approved"] = auto_approve
+        view["review_requested"] = policy == "agent_reviewer"
+        view["approval_policy"] = policy
+        view["approver_session_id"] = approver
+        view["delivery"] = delivery
         return view
 
     def decide_agent_baseline(
@@ -632,11 +906,12 @@ class TaskPlanningService:
         decision: str,
         actor: str = "user",
         reason: str = "",
+        actor_session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Human approval/rejection of a pending agent-created baseline."""
-        self._require_task(task_id)
-        if decision not in ("accept", "reject"):
-            raise PlanningError("decision 必须是 accept 或 reject")
+        """Approve/reject (human or designated read-only agent) or escalate to human."""
+        task = self._require_task(task_id)
+        if decision not in ("accept", "reject", "escalate"):
+            raise PlanningError("decision 必须是 accept / reject / escalate")
         baseline = self.repo.planning.current_baseline(task_id)
         if baseline is None:
             raise PlanningError("当前没有可审批的基线")
@@ -644,22 +919,69 @@ class TaskPlanningService:
             raise PlanningError("当前基线由人类创建，无需审批")
         if baseline.get("approval_status", "approved") != "pending_approval":
             raise PlanningError("当前基线不在待审批状态")
+        policy = self._effective_approval_policy(task)
+        configured_approver = str(getattr(task, "approver_session_id", "") or "").strip()
+        agent_actor = str(actor_session_id or "").strip() or None
+        if agent_actor:
+            if policy != "agent_reviewer":
+                raise PlanningError("当前任务审批策略不是 agent_reviewer，agent 不能审批基线")
+            if configured_approver != agent_actor:
+                raise PlanningError(f"只有指定审批会话才能审批该基线：{configured_approver or '-'}")
+            self._validate_plan_approver(
+                task_id, agent_actor, proposer_session_id=str(baseline.get("created_by") or ""),
+            )
+            if self._baseline_escalated(task_id, str(baseline["id"])):
+                raise PlanningError("该基线提案已升级人工裁决，agent 不能继续审批")
+        clean_reason = (reason or "").strip()[:1000]
+        proposer = str(baseline.get("created_by") or "")
+        approver_for_event = agent_actor or (
+            configured_approver if policy == "agent_reviewer" else ""
+        )
+        if decision == "escalate":
+            if not agent_actor:
+                raise PlanningError("只有 agent 审批者可以升级人工；人类请直接 accept/reject")
+            with self.repo.db.transaction() as conn:
+                event = self.repo.planning.append_plan_event(
+                    conn, task_id=task_id, kind="plan.baseline_escalated",
+                    source="agent", actor=agent_actor,
+                    payload={
+                        "baseline_id": baseline["id"], "version": baseline["version"],
+                        "decision": "escalate", "approved_by": "",
+                        "approval_policy": policy, "approver_session_id": agent_actor,
+                        "proposer_session_id": proposer, "escalated_to": "human",
+                        "locked": False, "reason": clean_reason,
+                    },
+                )
+            self._emit(event["kind"], event)
+            view = self._plan_view(task_id)
+            view["event"] = event
+            view["decision"] = "escalate"
+            view["escalated"] = True
+            view["baseline_decided"] = {
+                "id": baseline["id"], "version": baseline["version"],
+                "approval_status": "pending_approval",
+            }
+            return view
         accepted = decision == "accept"
+        approved_by = ("agent" if agent_actor else actor) if accepted else ""
         with self.repo.db.transaction() as conn:
             self.repo.planning.decide_baseline_conn(
                 conn, task_id, baseline["id"],
                 approval_status="approved" if accepted else "rejected",
-                approved_by=actor if accepted else "",
+                approved_by=approved_by,
                 locked=True if accepted else False,
             )
             event = self.repo.planning.append_plan_event(
                 conn, task_id=task_id,
                 kind="plan.baseline_approved" if accepted else "plan.baseline_rejected",
-                source="human", actor=actor,
+                source="agent" if agent_actor else "human",
+                actor=agent_actor or actor,
                 payload={
                     "baseline_id": baseline["id"], "version": baseline["version"],
-                    "decision": decision, "approved_by": actor if accepted else "",
-                    "locked": accepted, "reason": (reason or "").strip()[:1000],
+                    "decision": decision, "approved_by": approved_by,
+                    "approval_policy": policy, "approver_session_id": approver_for_event,
+                    "proposer_session_id": proposer,
+                    "locked": accepted, "reason": clean_reason,
                 },
             )
         self._emit(event["kind"], event)
@@ -670,6 +992,10 @@ class TaskPlanningService:
             "id": baseline["id"], "version": baseline["version"],
             "approval_status": "approved" if accepted else "rejected",
         }
+        if agent_actor:
+            view["delivery"] = self._plan_review_result_delivery(
+                task, baseline, proposer, decision, approved_by, agent_actor, clean_reason,
+            )
         return view
 
     def lock_baseline(self, task_id: str, locked: bool, *, item_id: str | None = None, actor: str = "user") -> dict[str, Any]:
@@ -1056,7 +1382,7 @@ class TaskPlanningService:
             baseline_status = baseline.get("approval_status", "approved")
             if baseline_status == "pending_approval":
                 raise PlanningError(
-                    f"Agent 基线 v{baseline.get('version')} 待人工批准，批准后才能生成阶段计划"
+                    f"Agent 基线 v{baseline.get('version')} 待审批（人工或指定审批 agent），批准后才能生成阶段计划"
                 )
             if baseline_status == "rejected":
                 raise PlanningError(
