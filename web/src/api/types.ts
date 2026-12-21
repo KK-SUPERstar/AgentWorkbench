@@ -825,6 +825,8 @@ export interface ContextManagerSettings {
   external_timeout_s: number
   cooldown_seconds: number
   max_transcript_chars: number
+  external_ack_full_history: boolean
+  external_include_tool_results: boolean
   external_api_key_configured?: boolean
   metrics?: CompactionMetrics
 }

@@ -113,14 +113,22 @@ def test_settings_validation_and_persistence(tmp_path):
         manager.update_settings({"pre_fraction": 0.80})
     with pytest.raises(ValueError, match="external"):
         manager.update_settings({"executor": "external"})
+    with pytest.raises(ValueError, match="external_ack_full_history"):
+        manager.update_settings({
+            "executor": "external", "external_base_url": "https://summary.example/v1",
+            "external_model": "cheap-summarizer",
+        })
     with pytest.raises(ValueError, match="未知配置项"):
         manager.update_settings({"nope": 1})
     updated = manager.update_settings({
         "executor": "external", "external_base_url": "https://summary.example/v1",
         "external_model": "cheap-summarizer", "compact_fraction": 0.70,
         "pre_fraction": 0.35, "snapshot_fraction": 0.55, "force_fraction": 0.92,
+        "external_ack_full_history": True,
     })
     assert updated["executor"] == "external"
+    assert updated["external_ack_full_history"] is True
+    assert updated["external_include_tool_results"] is False
     assert updated["external_api_key_configured"] is False
     assert manager.get_settings().compact_fraction == 0.70
     # 关闭后不注入 pinned facts，不挂载托管执行者。
@@ -165,7 +173,7 @@ def test_external_executor_success_and_failure_fallback_with_cooldown(tmp_path, 
     manager = ContextManager(repo, event_bus=EventBus(), metrics=metrics)
     manager.update_settings({
         "executor": "external", "external_base_url": "https://summary.example/v1",
-        "external_model": "cheap", "cooldown_seconds": 120,
+        "external_model": "cheap", "cooldown_seconds": 120, "external_ack_full_history": True,
     })
     strategy = manager.build_strategy(active_message="")
     ctx = _ctx()
@@ -357,10 +365,16 @@ def test_threshold_classification_and_r03_not_replaced(tmp_path):
     assert manager.classify_threshold(0.75, settings) == "compact"
     assert manager.classify_threshold(0.90, settings) == "force"
     # PinnedFactsBlock 是叠在 R-03 之上的独立块，不修改 context_budget 的记忆预算口径。
-    from agent_workbench.runtime.context_budget import MEMORY_BUDGET_FRACTION, memory_budget_tokens
+    from agent_workbench.runtime.context_budget import (
+        MEMORY_BUDGET_FRACTION, PINNED_FACTS_BUDGET_FRACTION, memory_budget_tokens, pinned_budget_tokens,
+    )
 
     assert MEMORY_BUDGET_FRACTION == 0.25
     assert memory_budget_tokens(8000) == 2000
+    # pinned facts 是第二个独立静态切片：最多窗口 12.5%，静态注入总上限 37.5%。
+    assert PINNED_FACTS_BUDGET_FRACTION == 0.125
+    assert pinned_budget_tokens(5000, 8000) == 1000
+    assert memory_budget_tokens(8000) + pinned_budget_tokens(5000, 8000) <= int(8000 * 0.375)
 
 def test_agent_builder_mounts_context_manager_and_injects_pinned_facts(tmp_path, monkeypatch):
     from pydantic_ai.models.test import TestModel
@@ -406,3 +420,264 @@ def test_agent_builder_mounts_context_manager_and_injects_pinned_facts(tmp_path,
     strategy = fake.build_strategy(active_message="continue")
     assert strategy.incremental is False
     assert strategy.keep_messages == 12
+
+
+def test_rebuild_preserves_tool_pairs_across_keep_boundary_and_latest_active_turn(tmp_path, monkeypatch):
+    """P0-1：incremental=False 重建仍须保住 tool_call/tool_return 配对；重复 ask 命中最新。"""
+    from pydantic_ai.messages import (
+        ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart,
+    )
+
+    repo = _repo(tmp_path)
+    _seed(repo)
+    for index in range(1, 5):
+        repo.messages.add(
+            message_id=f"pair_old_{index}", session_id="s1", turn_id="t_old",
+            role="user" if index % 2 else "assistant", kind="text",
+            content=f"stable history {index}",
+        )
+    manager = ContextManager(repo)
+    strategy = manager.build_strategy(active_message="")
+    strategy.keep_messages = 2
+
+    async def fake_builtin(strat, input_text, run_ctx):
+        return "## Intent\n保留 stable history 与工具配对"
+
+    monkeypatch.setattr(manager.builtin_executor, "summarize", fake_builtin)
+    ctx = _ctx(turn_id="t_old")
+    messages = [
+        ModelRequest(parts=[UserPromptPart(content="old user")]),
+        ModelResponse(parts=[TextPart(content="old answer")]),
+        ModelRequest(parts=[UserPromptPart(content="more")]),
+        ModelResponse(parts=[
+            TextPart(content="calling tool"),
+            ToolCallPart(tool_name="read_file", args={"path": "a.py"}, tool_call_id="pair-1"),
+        ]),
+        ModelRequest(parts=[ToolReturnPart(
+            tool_name="read_file", content="TOOL_RETURN_PAIR_CONTENT", tool_call_id="pair-1",
+        )]),
+        ModelResponse(parts=[TextPart(content="tail answer")]),
+    ]
+    compacted = asyncio_run(strategy.compact(messages, ctx))
+
+    calls = [
+        part.tool_call_id for message in compacted if isinstance(message, ModelResponse)
+        for part in message.parts if isinstance(part, ToolCallPart)
+    ]
+    returns = [
+        part.tool_call_id for message in compacted if isinstance(message, ModelRequest)
+        for part in message.parts if isinstance(part, ToolReturnPart)
+    ]
+    assert "pair-1" in calls and calls == returns, (calls, returns)
+
+    duplicate = [
+        ModelRequest(parts=[UserPromptPart(content="继续")]),
+        ModelResponse(parts=[TextPart(content="old result")]),
+        ModelRequest(parts=[UserPromptPart(content="继续")]),
+        ModelResponse(parts=[TextPart(content="new active result")]),
+    ]
+    assert _find_active_start(duplicate, "继续") == 2
+
+
+def test_prepared_snapshot_applies_prefix_when_new_messages_appended(tmp_path):
+    """P0-2：快照生成后追加了新用户消息时，按前缀匹配应用而不是整份作废。"""
+    repo = _repo(tmp_path)
+    _seed(repo)
+    manager = ContextManager(repo)
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+
+    original = [
+        ModelRequest(parts=[UserPromptPart(content="old user")]),
+        ModelResponse(parts=[TextPart(content="old answer")]),
+    ]
+    prepared = [ModelRequest(parts=[UserPromptPart(content="summary")])]
+    appended_ask = ModelRequest(parts=[UserPromptPart(content="new ask after snapshot")])
+    manager._prepared["s1"] = {
+        "source_len": len(original),
+        "source_tail": manager._tail_key(original),
+        "source_prefix": manager._prefix_key(original),
+        "messages": prepared,
+        "trigger": "pre",
+    }
+    conversation = SimpleNamespace(
+        messages=[*original, appended_ask], new_message_index=len(original) + 1,
+    )
+    model_config = SimpleNamespace(context_limit=100_000)
+    deps = SimpleNamespace(active_user_message="")
+    result = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t_new", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert result["action"] == "applied_background"
+    assert result["appended_messages"] == 1
+    assert conversation.messages == [*prepared, appended_ask]
+    assert conversation.new_message_index == 0
+
+
+def test_force_threshold_blocks_and_emits_event_when_compaction_fails(tmp_path, monkeypatch):
+    """P0-4：90% 强制保护不能只是配置校验；压缩失败时必须返回 blocked 并通知。"""
+    import agent_workbench.runtime.context_manager as cm
+
+    repo = _repo(tmp_path)
+    _seed(repo)
+    bus = EventBus()
+    received: list[object] = []
+    bus.subscribe(received.append)
+    metrics = RuntimeMetrics()
+    manager = ContextManager(repo, event_bus=bus, metrics=metrics)
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    conversation = SimpleNamespace(
+        messages=[ModelRequest(parts=[UserPromptPart(content="huge context")])],
+        new_message_index=1,
+    )
+    monkeypatch.setattr(cm, "estimate_token_count", lambda messages: 9000)
+
+    async def fail_compact(*args, **kwargs):
+        raise RuntimeError("compaction model down")
+
+    monkeypatch.setattr(cm, "compact_now", fail_compact)
+    import agent_workbench.providers.factory as factory
+    monkeypatch.setattr(factory, "build_model", lambda *a, **k: SimpleNamespace())
+    model_config = SimpleNamespace(context_limit=8000)
+    deps = SimpleNamespace(active_user_message="")
+    result = asyncio_run(manager.before_turn(
+        session_id="s1", turn_id="t_new", conversation=conversation,
+        model_config=model_config, api_key="k", deps=deps,
+    ))
+    assert result["action"] == "blocked"
+    assert result["reason"] == "force_compaction_failed"
+    assert conversation.messages[0].parts[0].content == "huge context"
+    assert metrics.counters.get("compaction.force_blocked_total") == 1
+    blocked_events = [
+        e for e in received
+        if getattr(e, "kind", None) == "context_manager"
+        and getattr(e, "data", {}).get("status") == "context_limit_blocked"
+    ]
+    assert blocked_events and blocked_events[-1].data["warnings"] == ["force_failed"]
+    assert cm.ContextForceBlockedError.__name__ == "ContextForceBlockedError"
+
+
+def test_external_strips_tool_results_by_default_and_requires_ack(tmp_path, monkeypatch):
+    """P0-5：External 默认剥离工具消息/结果；显式打开才发送，并必须确认全历史授权。"""
+    repo = _repo(tmp_path)
+    _seed(repo)
+    repo.messages.add(
+        message_id="x_user", session_id="s1", turn_id="t_old", role="user", kind="text",
+        content="USER_VISIBLE_CONTEXT",
+    )
+    repo.messages.add(
+        message_id="x_tool", session_id="s1", turn_id="t_old", role="assistant", kind="tool_result",
+        content="TOOL_RESULT_ONLY_SECRET",
+    )
+    manager = ContextManager(repo)
+    manager.update_settings({
+        "executor": "external", "external_base_url": "https://summary.example/v1",
+        "external_model": "cheap", "external_ack_full_history": True,
+    })
+    prompts: list[str] = []
+
+    def capture(self, prompt: str) -> str:
+        prompts.append(prompt)
+        return "## Intent\nok\n## Open signals and blockers\nnone"
+
+    monkeypatch.setattr(ExternalCompactionExecutor, "_request", capture)
+    strategy = manager.build_strategy(active_message="")
+    # 当前 turn=t_new，messages 所属 t_old 属于已稳定历史。
+    ctx = _ctx(turn_id="t_new")
+    _, meta = asyncio_run(manager.summarize(strategy, [], ctx))
+    assert meta["executor"] == "external"
+    assert meta["external_tool_results_included"] is False
+    assert "USER_VISIBLE_CONTEXT" in prompts[-1]
+    assert "TOOL_RESULT_ONLY_SECRET" not in prompts[-1]
+    assert "RUN_OUTPUT_SECRET" not in prompts[-1]
+
+    with pytest.raises(ValueError, match="external_ack_full_history"):
+        manager.update_settings({"external_ack_full_history": False})
+    manager.update_settings({"external_include_tool_results": True})
+    _, meta2 = asyncio_run(manager.summarize(strategy, [], ctx))
+    assert meta2["external_tool_results_included"] is True
+    assert "TOOL_RESULT_ONLY_SECRET" in prompts[-1]
+
+
+def test_context_manifest_readers_isolate_compaction_audit_by_adapter_id(tmp_path):
+    """P0-3：context_manifests 普通读取默认排除 context_manager* 命名空间。"""
+    repo = _repo(tmp_path)
+    _seed(repo)
+    manager = ContextManager(repo)
+    from agent_workbench.runtime.context_engine import build_context_ref, record_manifest
+
+    base = {
+        "manifest_id": "man_normal", "turn_id": "t_old", "step": 1,
+        "source_message_ids": [], "source_conversation_ids": [],
+        "native_session_id": "s1", "adapter_id": "pydantic_ai",
+        "context_session_id": "s1", "recorded_at": "2026-12-22T00:00:00Z",
+    }
+    repo.harness.record_manifest(base)
+    record_manifest(
+        repo, turn_id="t_old", context=build_context_ref(session_id="s1"), step=901,
+        source_message_ids=[], native_session_id="s1", adapter_id="context_manager_audit",
+        intent_audit={"compaction": {"kind": "compaction_audit", "ok": True}},
+    )
+    normal = repo.harness.list_context_manifests("s1")
+    assert [row["adapter_id"] for row in normal] == ["pydantic_ai"]
+    assert {row["adapter_id"] for row in repo.harness.list_context_manifests("s1", include_internal=True)} == {
+        "pydantic_ai", "context_manager_audit",
+    }
+    audits = repo.harness.list_compaction_audits("s1")
+    assert len(audits) == 1 and audits[0]["adapter_id"] == "context_manager_audit"
+    assert audits[0]["step"] == 901
+
+
+def test_execution_pipeline_force_blocked_skips_adapter_creation(tmp_path, monkeypatch):
+    """P0-4 接线：before_turn=blocked 时在 create_adapter 前抛出，绝不发起模型调用。"""
+    import agent_workbench.runtime.execution_pipeline as pipeline_mod
+    from agent_workbench.runtime.context_manager import ContextForceBlockedError
+    from agent_workbench.runtime.execution_pipeline import ExecutionPipeline
+
+    repo = _repo(tmp_path)
+    model = _seed(repo)
+    session = repo.sessions.get("s1")
+
+    class _Host:
+        def __init__(self):
+            self.repo = repo
+            self.event_bus = EventBus()
+            self.bus = None
+            self.session_id = "s1"
+            self.context_manager = SimpleNamespace(
+                build_pinned_block=lambda *a, **k: "",
+                before_turn=lambda **kwargs: _blocked_before_turn(),
+            )
+            self.manager = SimpleNamespace(
+                context_manager=self.context_manager, planning=None, canvas_service=None,
+            )
+            self.memory = None
+            self.conversations = SimpleNamespace(load=lambda sid: _empty_conversation())
+            self.semaphore = None
+            self.memory_context_provider = None
+            self.memory_authorized_provider = None
+            self.memory_record_provider = None
+            self.usage_record_provider = None
+            self.guard_settings_provider = None
+            self._side_effects = None
+
+    async def _blocked_before_turn():
+        return {"action": "blocked", "reason": "force_compaction_failed"}
+
+    async def _empty_conversation():
+        return SimpleNamespace(messages=[], new_message_index=0)
+
+    called = {"adapter": False}
+
+    def fake_create_adapter(*args, **kwargs):
+        called["adapter"] = True
+        raise AssertionError("blocked 后不得创建 adapter")
+
+    monkeypatch.setattr(pipeline_mod, "create_adapter", fake_create_adapter)
+    pipeline = ExecutionPipeline(_Host(), lifecycle=None)
+    turn = SimpleNamespace(id="t_new", task_id=None)
+    request = SimpleNamespace(collaboration_id=None)
+    with pytest.raises(ContextForceBlockedError, match="强制保护阈值"):
+        asyncio_run(pipeline.run_agent(session, model, "k", turn, request))
+    assert called["adapter"] is False

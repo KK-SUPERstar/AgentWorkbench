@@ -40,10 +40,16 @@ from pydantic_ai_harness.compaction._summary import WrittenSummary
 
 from agent_workbench.domain.entities import utc_now
 from agent_workbench.runtime.context_engine import build_context_ref, record_manifest
-from agent_workbench.runtime.context_budget import estimate_tokens
+from agent_workbench.runtime.context_budget import estimate_tokens, pinned_budget_tokens
 from agent_workbench.utils.redact import redact
 
 CONTEXT_MANAGER_SETTINGS_KEY = "context_manager.settings"
+COMPACTION_AUDIT_ADAPTER_ID = "context_manager_audit"
+COMPACTION_AUDIT_STEP = 901
+
+
+class ContextForceBlockedError(RuntimeError):
+    """上下文达到 force 阈值且强制压缩失败/仍超阈值：本 turn 禁止发起模型调用。"""
 
 SUMMARY_PROMPT = """\
 You maintain a rebuildable context cache for a long-running engineering agent.
@@ -101,6 +107,8 @@ class ContextManagerSettings:
     external_timeout_s: float = 30.0
     cooldown_seconds: int = 300
     max_transcript_chars: int = 48000
+    external_ack_full_history: bool = False
+    external_include_tool_results: bool = False
 
     def validate(self) -> "ContextManagerSettings":
         if self.executor not in ("builtin", "external"):
@@ -117,6 +125,8 @@ class ContextManagerSettings:
         self.cooldown_seconds = int(self.cooldown_seconds)
         self.external_timeout_s = float(self.external_timeout_s)
         self.max_transcript_chars = int(self.max_transcript_chars)
+        self.external_ack_full_history = bool(self.external_ack_full_history)
+        self.external_include_tool_results = bool(self.external_include_tool_results)
         if not (2 <= int(self.keep_messages) <= 100):
             raise ValueError("keep_messages 必须在 2~100 之间")
         if not (100 <= int(self.pinned_max_tokens) <= 8000):
@@ -129,6 +139,11 @@ class ContextManagerSettings:
             raise ValueError("max_transcript_chars 必须在 2000~500000 之间")
         if self.executor == "external" and (not self.external_base_url.strip() or not self.external_model.strip()):
             raise ValueError("启用 external 执行器必须显式配置 base_url 与 model")
+        if self.executor == "external" and not self.external_ack_full_history:
+            raise ValueError(
+                "启用 external 执行器必须显式确认 external_ack_full_history=true："
+                "摘要请求会读取脱敏后的会话原文（可能包含文件/工具内容）"
+            )
         if self.external_api_key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.external_api_key_env):
             raise ValueError("external_api_key_env 必须是合法环境变量名")
         return self
@@ -276,7 +291,12 @@ class PinExtractor:
         stable_msgs = [m for m in messages if not turn_id or getattr(m, "turn_id", None) != turn_id]
         if stable_msgs:
             facts["watermark"] = int(getattr(stable_msgs[-1], "seq", 0) or 0)
-        assistants = [m for m in stable_msgs if str(getattr(m, "role", "")) == "assistant" and str(getattr(m, "content", "")).strip()]
+        assistants = [
+            m for m in stable_msgs
+            if str(getattr(m, "role", "")) == "assistant"
+            and str(getattr(m, "kind", "text") or "text") == "text"
+            and str(getattr(m, "content", "")).strip()
+        ]
         for msg in assistants[-2:]:
             facts["recent_assistant"].append({
                 "seq": getattr(msg, "seq", 0), "content": self._truncate(msg.content, 500),
@@ -442,16 +462,42 @@ class ContextManager:
         if not settings.enabled:
             return ""
         facts = self.pin_extractor.extract(session_id, turn_id=turn_id, group_id=group_id)
-        return PinExtractor.render(facts, max_tokens=settings.pinned_max_tokens)
+        context_limit = self._session_context_limit(session_id)
+        budget = (
+            pinned_budget_tokens(settings.pinned_max_tokens, context_limit)
+            if context_limit > 0 else int(settings.pinned_max_tokens)
+        )
+        return PinExtractor.render(facts, max_tokens=budget)
+
+    def _session_context_limit(self, session_id: str) -> int:
+        try:
+            session = self.repo.sessions.get(session_id)
+            snapshot = getattr(session, "model_snapshot", None) or {}
+            limit = snapshot.get("context_limit") if isinstance(snapshot, dict) else None
+            if not limit and session is not None:
+                model = self.repo.models.get(getattr(session, "model_config_id", "") or "")
+                limit = getattr(model, "context_limit", 0) if model is not None else 0
+            return int(limit or 0)
+        except Exception:  # noqa: BLE001
+            return 0
 
     # ---- original-history rebuild ----------------------------------------
     def build_original_transcript(
         self, session_id: str, *, turn_id: str | None = None, max_chars: int = 48000,
+        include_tool_results: bool = True,
     ) -> dict[str, Any]:
         messages = list(self.repo.messages.list(session_id, limit=4000))
         stable = [m for m in messages if not turn_id or getattr(m, "turn_id", None) != turn_id]
+        if not include_tool_results:
+            stable = [
+                m for m in stable
+                if str(getattr(m, "kind", "") or "") not in ("tool_call", "tool_result")
+            ]
         tool_calls = list(self.repo.tool_calls.list_by_session(session_id, limit=300))
-        stable_tools = [t for t in tool_calls if not turn_id or getattr(t, "turn_id", None) != turn_id]
+        stable_tools = [
+            t for t in tool_calls
+            if (not turn_id or getattr(t, "turn_id", None) != turn_id)
+        ] if include_tool_results else []
         lines: list[tuple[int, str]] = []
         for m in stable:
             seq = int(getattr(m, "seq", 0) or 0)
@@ -518,8 +564,12 @@ class ContextManager:
         session_id = str(getattr(deps, "session_id", "") or "")
         turn_id = getattr(deps, "turn_id", None)
         group_id = getattr(deps, "group_id", None)
+        include_tool_results = not (
+            settings.executor == "external" and not settings.external_include_tool_results
+        )
         original = self.build_original_transcript(
             session_id, turn_id=turn_id, max_chars=int(settings.max_transcript_chars),
+            include_tool_results=include_tool_results,
         )
         pinned = self.build_pinned_block(session_id, turn_id=turn_id, group_id=group_id)
         transcript = original["transcript"]
@@ -528,6 +578,24 @@ class ContextManager:
             # 但仍过滤掉旧 CompactionPart 以避免摘要叠加。
             from pydantic_ai_harness.compaction._summarizing_compaction import format_transcript
             filtered = [m for m in messages if not _is_compaction_message(m)]
+            if not include_tool_results:
+                from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+                cleaned: list[ModelMessage] = []
+                for message in filtered:
+                    if isinstance(message, ModelRequest):
+                        parts = [
+                            p for p in message.parts
+                            if not isinstance(p, (ToolReturnPart, RetryPromptPart))
+                        ]
+                        if parts:
+                            cleaned.append(ModelRequest(parts=parts))
+                    elif isinstance(message, ModelResponse):
+                        parts = [p for p in message.parts if not isinstance(p, ToolCallPart)]
+                        if parts:
+                            cleaned.append(ModelResponse(parts=parts))
+                    else:
+                        cleaned.append(message)
+                filtered = cleaned
             transcript = format_transcript(filtered, tool_return_max_chars=500)
             original["truncated"] = False
         input_text = (
@@ -547,6 +615,7 @@ class ContextManager:
             "switch_point": getattr(strategy, "switch_point", "model_request_gap"),
             "stable_only": True,
             "incremental": False,
+            "external_tool_results_included": bool(include_tool_results),
         }
         text: str | None = None
         if settings.executor == "external":
@@ -681,10 +750,10 @@ class ContextManager:
                     self.repo,
                     turn_id=str(turn_id),
                     context=build_context_ref(session_id=session_id or "unknown"),
-                    step=901,
+                    step=COMPACTION_AUDIT_STEP,
                     source_message_ids=list(audit["source_message_ids"]),
                     native_session_id=session_id,
-                    adapter_id="context_manager_audit",
+                    adapter_id=COMPACTION_AUDIT_ADAPTER_ID,
                     intent_audit={"compaction": audit},
                 )
             except Exception:  # noqa: BLE001
@@ -749,10 +818,31 @@ class ContextManager:
         return f"{len(messages)}:{hashlib.sha1(raw).hexdigest()[:16]}"
 
     @staticmethod
+    def _prefix_key(messages: list[ModelMessage]) -> str:
+        raw = repr(messages).encode("utf-8", errors="replace")
+        return f"{len(messages)}:{hashlib.sha1(raw).hexdigest()[:16]}"
+
+    @staticmethod
     def _matches_prepared(entry: dict[str, Any], messages: list[ModelMessage]) -> bool:
-        return len(messages) == int(entry.get("source_len", -1)) and (
+        source_len = int(entry.get("source_len", -1))
+        if source_len < 0 or len(messages) < source_len:
+            return False
+        prefix = entry.get("source_prefix")
+        if prefix:
+            # 快照覆盖的是前缀；之后追加的新消息（如用户新 ask）不影响前缀应用。
+            return ContextManager._prefix_key(messages[:source_len]) == prefix
+        # 兼容没有 source_prefix 的旧快照：只允许完全相等时应用。
+        return len(messages) == source_len and (
             ContextManager._tail_key(messages) == entry.get("source_tail")
         )
+
+    @staticmethod
+    def _apply_prepared(conversation: Any, entry: dict[str, Any], messages: list[ModelMessage]) -> int:
+        source_len = int(entry.get("source_len", 0))
+        appended = list(messages[source_len:]) if len(messages) > source_len else []
+        conversation.messages[:] = [*entry["messages"], *appended]
+        conversation.new_message_index = 0
+        return len(appended)
 
     # ---- safe switch points ----------------------------------------------
     async def before_turn(
@@ -777,10 +867,12 @@ class ContextManager:
         prepared = self._prepared.pop(session_id, None)
         task = self._bg_tasks.pop(session_id, None)
         if prepared is not None and self._matches_prepared(prepared, messages):
-            conversation.messages[:] = prepared["messages"]
-            conversation.new_message_index = 0
+            appended = self._apply_prepared(conversation, prepared, messages)
             self._inc("compaction.background_applied_total")
-            return {"action": "applied_background", "trigger": prepared.get("trigger"), "tokens": tokens, "pressure": audit}
+            return {
+                "action": "applied_background", "trigger": prepared.get("trigger"),
+                "tokens": tokens, "appended_messages": appended, "pressure": audit,
+            }
         if task is not None and not task.done() and threshold == "force":
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=20.0)
@@ -788,10 +880,12 @@ class ContextManager:
                 pass
             prepared = self._prepared.pop(session_id, None)
             if prepared is not None and self._matches_prepared(prepared, messages):
-                conversation.messages[:] = prepared["messages"]
-                conversation.new_message_index = 0
+                appended = self._apply_prepared(conversation, prepared, messages)
                 self._inc("compaction.background_applied_total")
-                return {"action": "applied_background", "trigger": prepared.get("trigger"), "tokens": tokens, "pressure": audit}
+                return {
+                    "action": "applied_background", "trigger": prepared.get("trigger"),
+                    "tokens": tokens, "appended_messages": appended, "pressure": audit,
+                }
         if task is not None and not task.done():
             self._bg_tasks[session_id] = task  # 仍未被消费，留待下一次边界检查
         if threshold == "force":
@@ -806,21 +900,44 @@ class ContextManager:
                     strategy, messages, model=model, deps=deps, conversation_id=session_id,
                 )
             except Exception as exc:  # noqa: BLE001
-                self._inc("compaction.force_failures_total")
+                self._inc("compaction.force_blocked_total")
                 if self.event_bus is not None:
                     self.event_bus.emit(
-                        "context_manager", session_id, status="compaction_audit_warning",
+                        "context_manager", session_id, status="context_limit_blocked",
                         warnings=["force_failed"], error=self.desensitize(str(exc))[:200],
                     )
-                return {"action": "force_failed", "tokens": tokens, "pressure": audit}
+                return {
+                    "action": "blocked", "reason": "force_compaction_failed",
+                    "tokens": tokens, "pressure": audit,
+                }
             finally:
                 deps.active_user_message = previous_active
-            if len(compacted) != len(messages):
+            tokens_after = estimate_token_count(compacted) if compacted else tokens
+            force_limit = int(window * float(settings.force_fraction))
+            if len(compacted) != len(messages) and tokens_after < force_limit:
                 conversation.messages[:] = compacted
                 conversation.new_message_index = 0
                 self._inc("compaction.turn_boundary_forced_total")
                 self._observe("compaction.force_switch_ms", (time.perf_counter() - started) * 1000)
-                return {"action": "forced", "tokens": tokens, "pressure": audit}
+                return {
+                    "action": "forced", "tokens": tokens, "tokens_after": tokens_after,
+                    "pressure": audit,
+                }
+            reason = (
+                "force_compaction_ineffective"
+                if len(compacted) == len(messages) else "force_still_above_threshold"
+            )
+            self._inc("compaction.force_blocked_total")
+            if self.event_bus is not None:
+                self.event_bus.emit(
+                    "context_manager", session_id, status="context_limit_blocked",
+                    warnings=[reason], tokens=tokens, tokens_after=tokens_after,
+                    force_fraction=settings.force_fraction,
+                )
+            return {
+                "action": "blocked", "reason": reason, "tokens": tokens,
+                "tokens_after": tokens_after, "pressure": audit,
+            }
         return {"action": "observed", "threshold": threshold, "tokens": tokens, "pressure": audit}
 
     async def after_turn(
@@ -862,7 +979,8 @@ class ContextManager:
                 if len(compacted) != len(snapshot):
                     self._prepared[session_id] = {
                         "source_len": len(snapshot), "source_tail": self._tail_key(snapshot),
-                        "source_last": snapshot[-1], "trigger": threshold,
+                        "source_prefix": self._prefix_key(snapshot),
+                        "source_last": snapshot[-1] if snapshot else None, "trigger": threshold,
                         "messages": compacted, "prepared_at": utc_now(),
                     }
                     self._inc("compaction.background_completed_total")
@@ -933,12 +1051,16 @@ def _find_active_start(messages: list[ModelMessage], active_message: str) -> int
         return None
     needle = active_message.strip()
     last_user_index: int | None = None
-    for index, message in enumerate(messages):
+    # 从最新消息向前找：同一句 ask（例如“继续”）历史上出现过时，必须命中本轮最新的
+    # 用户输入，不能把第一次出现的位置当成本轮活跃段起点。
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
             if isinstance(part, UserPromptPart):
-                last_user_index = index
+                if last_user_index is None:
+                    last_user_index = index
                 text = _part_text(part).strip()
                 if text == needle or needle in text or (len(needle) > 40 and needle[:40] in text):
                     return index

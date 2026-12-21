@@ -42,6 +42,8 @@ export function ContextManagerTab() {
   const [cooldown, setCooldown] = useState('300')
   const [maxChars, setMaxChars] = useState('48000')
   const [selectedModelId, setSelectedModelId] = useState('')
+  const [externalAck, setExternalAck] = useState(false)
+  const [includeToolResults, setIncludeToolResults] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -66,6 +68,8 @@ export function ContextManagerTab() {
     setTimeoutS(String(s.external_timeout_s ?? 30))
     setCooldown(String(s.cooldown_seconds ?? 300))
     setMaxChars(String(s.max_transcript_chars ?? 48000))
+    setExternalAck(Boolean(s.external_ack_full_history))
+    setIncludeToolResults(Boolean(s.external_include_tool_results))
     setSelectedModelId('')
   }
 
@@ -111,6 +115,8 @@ export function ContextManagerTab() {
         external_timeout_s: numericField(timeoutS, 'external_timeout_s'),
         cooldown_seconds: numericField(cooldown, 'cooldown_seconds', true),
         max_transcript_chars: numericField(maxChars, 'max_transcript_chars', true),
+        external_ack_full_history: externalAck,
+        external_include_tool_results: includeToolResults,
       }
       const updated = await api.updateContextManagerSettings(payload)
       applySettings(updated)
@@ -241,6 +247,28 @@ export function ContextManagerTab() {
               : t('settings.context.keyNotConfigured')}
           </Badge>
           <span>{t('settings.context.keyStoredInEnv')}</span>
+        </div>
+        <div className="flex flex-col gap-2 rounded border border-amber-500/30 bg-amber-500/5 p-2 text-[11px]">
+          <label className="flex items-start gap-2">
+            <input
+              type="checkbox"
+              checked={externalAck}
+              onChange={(event) => setExternalAck(event.target.checked)}
+              data-testid="context-external-ack"
+            />
+            <span>{t('settings.context.externalAck')}</span>
+          </label>
+          <label className="flex items-start gap-2">
+            <input
+              type="checkbox"
+              checked={includeToolResults}
+              disabled={!externalAck}
+              onChange={(event) => setIncludeToolResults(event.target.checked)}
+              data-testid="context-external-include-tools"
+            />
+            <span>{t('settings.context.externalIncludeTools')}</span>
+          </label>
+          <span className="text-fg-subtle">{t('settings.context.externalPrivacyHint')}</span>
         </div>
       </section>
 

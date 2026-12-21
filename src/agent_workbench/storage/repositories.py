@@ -2711,6 +2711,31 @@ class HarnessRepository:
             ),
         )
 
+    def list_context_manifests(
+        self, session_id: str, *, limit: int = 200, include_internal: bool = False,
+    ) -> list[dict[str, Any]]:
+        """正常注入审计读取入口：默认排除 ContextManager 的内部审计命名空间。
+
+        CompactionAudit 复用 context_manifests 存储但不属于“每轮模型请求注入”
+        语义，因此由 ``adapter_id`` 严格隔离（不依赖 step=901）。
+        """
+        sql = "SELECT * FROM context_manifests WHERE context_session_id=?"
+        params: list[Any] = [session_id]
+        if not include_internal:
+            sql += " AND adapter_id NOT LIKE 'context_manager%'"
+        sql += " ORDER BY recorded_at DESC, step DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return [dict(row) for row in self.db.query(sql, tuple(params))]
+
+    def list_compaction_audits(self, session_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM context_manifests "
+            "WHERE context_session_id=? AND adapter_id=? "
+            "ORDER BY recorded_at DESC LIMIT ?",
+            (session_id, "context_manager_audit", max(1, int(limit))),
+        )
+        return [dict(row) for row in rows]
+
     def record_guard_event(
         self,
         *,

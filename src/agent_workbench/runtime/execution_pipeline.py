@@ -504,14 +504,22 @@ class ExecutionPipeline:
         )
         host._guard = self.build_guard(turn)
         if conversation is not None and ctx_manager is not None:
+            cm_result = None
             try:
-                await ctx_manager.before_turn(
+                cm_result = await ctx_manager.before_turn(
                     session_id=session.id, turn_id=turn.id, conversation=conversation,
                     model_config=model_config, api_key=api_key, deps=deps,
                 )
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit(
                     "error", self.session_id, message=f"turn 边界上下文整理失败：{redact(str(exc))}",
+                )
+            if isinstance(cm_result, dict) and cm_result.get("action") == "blocked":
+                from agent_workbench.runtime.context_manager import ContextForceBlockedError
+
+                raise ContextForceBlockedError(
+                    "上下文已达强制保护阈值且压缩未能生效"
+                    f"（{cm_result.get('reason') or 'force_blocked'}），本轮模型调用已暂停"
                 )
         adapter = create_adapter(
             session.adapter_type,

@@ -23,6 +23,11 @@ from dataclasses import dataclass
 MEMORY_BUDGET_FRACTION = 0.25
 MIN_MEMORY_BUDGET_TOKENS = 500
 MAX_MEMORY_BUDGET_TOKENS = 24_000
+# 静态注入的第二个独立切片：pinned facts 最多占窗口 12.5%，且不超过显式配置值。
+# 静态注入总上限 = 25% 记忆背景 + 12.5% pinned facts = 37.5%，其余 >=62.5% 留给
+# 系统提示、历史消息（压缩后）、当前 ask 与工具输出；不改变 R-03 的记忆预算口径。
+PINNED_FACTS_BUDGET_FRACTION = 0.125
+MIN_PINNED_BUDGET_TOKENS = 100
 
 
 def estimate_tokens(text: str) -> int:
@@ -40,6 +45,15 @@ def memory_budget_tokens(context_limit: int) -> int:
         MAX_MEMORY_BUDGET_TOKENS,
         max(MIN_MEMORY_BUDGET_TOKENS, int(window * MEMORY_BUDGET_FRACTION)),
     )
+
+
+def pinned_budget_tokens(configured: int, context_limit: int) -> int:
+    """pinned facts 的生效 token 预算：显式配置与窗口 12.5% 取小。"""
+    cap = max(
+        MIN_PINNED_BUDGET_TOKENS,
+        int(max(1_000, int(context_limit or 0)) * PINNED_FACTS_BUDGET_FRACTION),
+    )
+    return max(MIN_PINNED_BUDGET_TOKENS, min(int(configured or 0), cap))
 
 
 def memory_budget_chars(context_limit: int) -> tuple[int, int]:
