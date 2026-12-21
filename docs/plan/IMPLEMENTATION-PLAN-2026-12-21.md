@@ -434,3 +434,41 @@
 - D-3 扩展到同群跨轮写冲突 + scope 文本重叠启发式（待拍板）。
 - 清理 `test_v37_acceptance.py::test_acceptance_isolation_matrix` 既有 `RuntimeWarning`（未 await `shutdown()`）。
 - ContextManager（P1 语义保留 + P2 阈值/可插拔执行器）与混合路线协作取证（P4）仍为后续迭代。
+## 12. ContextManager 实施（2026-12-21 方案纠偏后）
+
+### 12.1 设计口径
+
+按《方案：语义保留（必做）+ 压缩执行器可插拔（可选）》与四点纠偏落地：
+
+1. **服务不是 Agent**：`ContextManager` 位于 `runtime/context_manager.py`，由 `RuntimeManager` 持有；无自己的 turn/预算/状态机/业务工具，不进入协作拓扑。
+2. **真相与缓存分离**：`conversations.db` 原始历史是唯一真相；每次摘要从 `messages` 表 stable 段 + runtime 表抽取的 pinned facts 重建，`incremental=False`，旧摘要不进 prompt；`source_watermark` / `source_message_ids` 进入审计。
+3. **不建并行状态存储**：`PinExtractor` 只读现有 `sessions / tasks / agent_groups / group_intent_signals / group_done_criteria_reports / tool_calls / execution_events / external_effects / messages`；审计写 `context_manifests`（`adapter_id=context_manager_audit`, `step=901`）；配置写 `settings[context_manager.settings]`；无迁移 31。
+4. **硬上限 / 阈值 / 安全切换点分层**：R-01 20k 工具输出截断与 R-03 静态注入预算（`MEMORY_BUDGET_FRACTION=0.25`）保持；阈值 `pre=0.40 / snapshot=0.60 / compact=0.75 / force=0.90` 严格递增校验；`after_turn` 在 turn 边界后异步预压缩，`before_turn` 仅在消息长度+尾哈希匹配时原子应用；turn 内 `ManagedSummarizingCompaction.compact` 用 `_find_active_start` 把当前活跃 turn 全部排除在摘要外。
+5. **组件分期**：P1 语义保留（PinExtractor / PinnedFactsBlock / 原文重建 / CompactionAudit / 安全切换 / E2E）与 P2（阈值调度 + Builtin/External 执行器 + 降级冷却 + 90% 强制保护 + R-03 协调）以及 P3（`/system/metrics` compaction 块 + 设置 API + 设置页 Tab）本轮完成；Context Retriever/Embedding 后置独立立项；继续复用官方 `TieredCompaction([ClearToolResults(keep_pairs=3), ManagedSummarizingCompaction])`，不重写 harness。
+
+### 12.2 实现清单
+
+| 模块 | 内容 |
+|---|---|
+| `src/agent_workbench/runtime/context_manager.py` | `ContextManagerSettings`（validate/public_dict/持久化）、`PinExtractor` + `render`、`build_pinned_block`、`build_original_transcript`、`BuiltinCompactionExecutor`、`ExternalCompactionExecutor`（环境变量密钥、脱敏、超时、失败降级与 cooldown）、`ManagedSummarizingCompaction`（incremental=False、active turn 保留、审计/指标/事件）、`record_compaction`、`pressure_audit`、`classify_threshold`、`before_turn`（原子应用/force 同步兜底）、`after_turn`（后台预压缩）、`snapshot` |
+| 接线 | `RuntimeManager.context_manager`；`SessionDeps` 新增 `context_manager/pinned_facts/active_user_message`；`PydanticAIAdapter.send_message` 设置当前 ask；`execution_pipeline` 注入 pinned facts + `before_turn` / `after_turn`；`agent_builder` 用 `ManagedSummarizingCompaction` 替换默认 SummarizingCompaction 并注入 `<pinned-facts>`（与 `<group-intent>` 同层）；`observability.metrics_snapshot` 新增 `compaction` 块；`ExternalEffectRepository.list_recent_for_session` |
+| API/事件 | `GET/PUT /harness/context-manager/settings`（非法值 400、audit log）；新事件 kind `context_manager` 登记于 `events/catalog.py`（owner=`runtime/context_manager`，可丢观测事件，DB 审计为准）；`feature-parity.json` 两条路由归类 `status/configuration`，`ui=web/src/features/settings/ContextManagerTab.tsx` |
+| 前端 | `api/types.ts / endpoints.ts / queries.ts`（CompactionAudit/CompactionMetrics/ContextManagerSettings + GET/PUT + `useContextManagerSettings`）；`ContextManagerTab.tsx` + `context-manager-utils.ts(.test.ts)`；`SettingsPage` 新增 `context` Tab；`dispatcher.ts` 消费 `context_manager` 事件（warning toast + invalidate）；`i18n.ts` zh/en 文案 |
+| 测试 | `tests/test_context_manager.py` 8 tests：PinExtractor 抽取与预算截断；settings 校验/持久化/关闭关闭注入；原始 transcript 排除 active turn 与 watermark/source ids；External 成功 + 失败降级 + 脱敏 + cooldown + metrics；活跃 turn 永不压缩 + 审计/指标；before_turn 原子应用缓存；阈值分类与 R-03 保留；agent_builder 挂载 + pinned facts 注入 |
+
+### 12.3 验收证据
+
+| 项 | 结果 |
+|---|---|
+| 代码提交 | `ee0e72160a502a1409e5e066e35ca2a8414a9310`（功能/测试/前端/parity） |
+| 干净快照 | `%TEMP%\aw-v0.1.0-ee0e721`（`git archive`，独立 `AGENT_WORKBENCH_DATA_DIR`） |
+| 后端全量 | **763 passed, 3 skipped, 1 warning in 813.71s**；日志 `%TEMP%\aw-snap-ee0e721-pytest.log`；唯一 warning 为既有 `test_v37_acceptance.py` shutdown 未 await |
+| 定向测试 | `test_context_manager.py` 8 passed；`test_event_catalog.py + test_v010_followups.py` 32 passed |
+| 门禁 | `check_boundaries.py --strict-size` PASS（event kinds 57 unregistered 0、cycles 0、size 全部在基线内）；`check_feature_parity.py --root .` PASS（routes 188 / ui calls 204 / missing routes 0 / missing pages 0 / exemptions 14） |
+| 前端 | typecheck 通过；15 files / 89 tests passed；build 成功（`assets/index-DIVVO2c9.js` 1,547.94 kB、`assets/index-BPlKmpN0.css` 77.55 kB） |
+| 活服务 | PID 34352；`ready=true, db_version=30`；`/system/metrics` compaction 块完整；`GET/PUT /harness/context-manager/settings` 正常（非法阈值 400、同值 PUT 成功）；`GET /sessions` total=9；SPA `/` 与 `/settings` 200，引用 `assets/index-DIVVO2c9.js` 且资源 200 |
+
+### 12.4 未纳入与下一步
+
+- 不捆绑：Context Retriever + Embedding（RAG 独立立项）、`/system/metrics` 独立监控图表页。
+- v0.1.0 之后：D-3 同群跨轮写冲突与 scope 文本重叠启发式；`FileIndex.status()` 并发竞争修复；`test_v37_acceptance.py` warning 清理；混合路线协作取证。

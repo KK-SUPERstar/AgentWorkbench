@@ -62,7 +62,7 @@
 - 群组会话（R3）：`runtime/group_ops.py` 只做确定性接力控制，不另建执行器；接力只由数据库 `completed` 终态触发，`failed/interrupted/cancelled/uncertain` 一律不接力；`agent_groups` / `group_members` 为 Migration 13，成员仍是独立 Session。
 - 协作拓扑：`collaboration_members` + `collaboration_edges` 有向图；完成事件只按出边投递；relay 模式不注册 `send_message` 工具，active 模式才注册。
 - 模型历史使用官方 `SqliteConversationStore` 持久化；UI 消息与工具审计用自有表，两者通过 `turn_id` 关联。
-- 上下文压缩使用官方 `TieredCompaction`（ClearToolResults + SummarizingCompaction）。
+- 上下文压缩使用官方 `TieredCompaction`（ClearToolResults + SummarizingCompaction）；`ContextManager` 是 Runtime 服务（不是 Agent），替换 SummarizingCompaction 的执行者并从原始消息表重建摘要，叠加 pinned facts 注入与审计（`context_manifests` step=901），设置页可切换 Builtin/External 执行器；RAG/Retriever 不在此链路。
 - 记忆使用官方 `Memory(SqliteMemoryStore)`，namespace 按会话隔离，默认关闭、会话设置显式开启。
 - 终端在 Windows 上使用官方 `Workspace.run`（`WindowsWorkspaceBackend`），不要自己实现 PowerShell 执行器。
 - 外部副作用统一经 `runtime/side_effects.py`：稳定键 `v2:<scope>:<tool>:<canonical_args_hash>`；只有 `write_file`/`apply_patch`/只读命令可 `local_cache` 复用，非只读命令必须 `uncertain_only`，不得统一套用缓存。
