@@ -5,6 +5,7 @@ import {
   ListChecks,
   Network,
   Settings,
+  ShieldCheck,
   UsersRound,
 } from 'lucide-react'
 import type { ComponentType } from 'react'
@@ -25,6 +26,7 @@ const items: NavItem[] = [
   { to: '/tasks', labelKey: 'nav.tasks', icon: ListChecks },
   { to: '/supervision', labelKey: 'nav.supervision', icon: Eye },
   { to: '/memory', labelKey: 'nav.memory', icon: BrainCircuit },
+  { to: '/permissions', labelKey: 'nav.permissions', icon: ShieldCheck },
 ]
 
 export function NavItems() {

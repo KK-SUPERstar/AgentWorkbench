@@ -114,6 +114,11 @@ class AppService:
             send_message=lambda sid, text: self.services.session.send_message(sid, text),
             memory=self.memory, memory_policy=self.memory_policy, deletions=self.deletions,
         )
+        # Phase 1a：execution_pipeline 通过 RuntimeManager 取权限服务（request_permission）。
+        try:
+            runtime.permission_service = self.services.permissions
+        except Exception:  # noqa: BLE001 - optional runtime attribute
+            pass
         # 画布（会话右侧代码图谱/业务思维导图，规格 §7/§8）。
         from agent_workbench.application.services.canvas import CanvasService
         from agent_workbench.storage.canvas_repository import attach as attach_canvas

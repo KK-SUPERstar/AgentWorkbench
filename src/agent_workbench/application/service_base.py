@@ -59,9 +59,10 @@ class Services:
     supervision: Any
     model: Any
     harness: Any
+    permissions: Any = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "session": self.session,
             "task": self.task,
             "memory": self.memory,
@@ -70,3 +71,6 @@ class Services:
             "model": self.model,
             "harness": self.harness,
         }
+        if self.permissions is not None:
+            data["permissions"] = self.permissions
+        return data

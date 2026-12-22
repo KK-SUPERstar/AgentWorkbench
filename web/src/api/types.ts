@@ -23,6 +23,43 @@ export interface Session {
   [key: string]: unknown
 }
 
+export interface PermissionRequest {
+  id: string
+  requester_session_id: string
+  permission: string
+  scope_json?: unknown
+  risk_tier?: string
+  reason?: string
+  evidence_json?: unknown
+  status: string
+  requested_at?: string
+  expires_at?: string | null
+  decided_at?: string | null
+  decided_by?: string | null
+  decided_by_session_id?: string | null
+  decision_reason?: string | null
+  grant_id?: string | null
+  [key: string]: unknown
+}
+
+export interface PermissionGrant {
+  id: string
+  session_id: string
+  permission: string
+  granted_by?: string | null
+  reason?: string | null
+  scope_json?: unknown
+  risk_tier?: string
+  legacy_broad_grant?: boolean | number
+  source_request_id?: string | null
+  approver_session_id?: string | null
+  grant_event_id?: string | null
+  granted_at?: string
+  expires_at?: string | null
+  revoked_at?: string | null
+  [key: string]: unknown
+}
+
 export interface ModelConfig {
   id: string
   display_name: string

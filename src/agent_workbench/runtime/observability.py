@@ -154,6 +154,17 @@ class ObservabilityMixin:
                         stage_timeouts = await self.planning.sweep_review_timeouts()
                     except Exception:  # noqa: BLE001 - timeout sweep is best effort
                         stage_timeouts = []
+                permission_expired: list[dict[str, Any]] = []
+                try:
+                    from agent_workbench.runtime.permission_expiry import (
+                        expire_overdue_permission_requests,
+                    )
+
+                    permission_expired = expire_overdue_permission_requests(
+                        self.repo, self.event_bus,
+                    )
+                except Exception:  # noqa: BLE001 - best-effort sweep
+                    permission_expired = []
                 self.metrics.inc("watchdog.scans_total")
                 self.metrics.inc("watchdog.compensated_sessions_total", len(woken))
                 self.metrics.set_gauge("watchdog.last_woken_sessions", len(woken))
@@ -164,6 +175,7 @@ class ObservabilityMixin:
                     interval_s=self.idle_scan_interval, woken_sessions=woken,
                     pause_timeouts=len(paused_notified),
                     stage_review_timeouts=len(stage_timeouts),
+                    permission_expired=len(permission_expired),
                 )
             except Exception as exc:  # noqa: BLE001
                 self.event_bus.emit("error", None, message=f"空闲扫描失败：{redact(str(exc))}")

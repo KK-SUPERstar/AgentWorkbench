@@ -46,6 +46,8 @@ export const qk = {
   uncertain: ['uncertain'] as const,
   verifications: ['verifications'] as const,
   supervisors: ['supervisors'] as const,
+  permissionRequests: (status = 'pending,escalated') => ['permission-requests', status] as const,
+  permissionGrants: (sessionId?: string) => ['permission-grants', sessionId ?? 'all'] as const,
   alerts: (id?: string) => ['alerts', id ?? 'all'] as const,
   digest: (id: string, target?: string) => ['digest', id, target ?? ''] as const,
   supervisorForSession: (id: string) => ['supervisor-session', id] as const,

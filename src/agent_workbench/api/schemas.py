@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ModelPayload(BaseModel):
@@ -106,6 +106,38 @@ class WorkspacePayload(BaseModel):
 
 class PermissionPayload(BaseModel):
     permission: str
+
+
+class PermissionRequestPayload(BaseModel):
+    """REST counterpart of request_permission; scope is recorded, not enforced in 1a."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requester_session_id: str
+    permission: str
+    reason: str
+    scope: Any | None = None
+    evidence: dict[str, Any] | None = None
+
+
+class PermissionDecisionPayload(BaseModel):
+    """Strict approve/deny body: cannot change permission or scope (approval != expansion)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = ""
+
+
+class PermissionEscalatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1)
+
+
+class PermissionRevokePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = ""
 
 
 class SubscriptionPayload(BaseModel):

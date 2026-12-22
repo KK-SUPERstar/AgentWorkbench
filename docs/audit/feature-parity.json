@@ -1299,6 +1299,51 @@
    "path": "/tasks/{}/revert",
    "kind": "user_action",
    "ui": "web/src/features/tasks/TaskPlanningPanel.tsx"
+  },
+  {
+   "method": "GET",
+   "path": "/permissions/requests",
+   "kind": "status",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/permissions/requests",
+   "kind": "internal",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx",
+   "owner": "backend",
+   "forced_kind_reason": "权限申请由 Agent 工具 request_permission 产生，人工无需直接创建",
+   "reason": "request_permission 工具/REST 对应入口，前端只审批与查看不直接创建申请"
+  },
+  {
+   "method": "POST",
+   "path": "/permissions/requests/{}/approve",
+   "kind": "user_action",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/permissions/requests/{}/deny",
+   "kind": "user_action",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/permissions/requests/{}/escalate",
+   "kind": "user_action",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx"
+  },
+  {
+   "method": "GET",
+   "path": "/permissions/grants",
+   "kind": "status",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx"
+  },
+  {
+   "method": "POST",
+   "path": "/permissions/grants/{}/revoke",
+   "kind": "user_action",
+   "ui": "web/src/features/permissions/PermissionsPage.tsx"
   }
  ],
  "exemptions": [],

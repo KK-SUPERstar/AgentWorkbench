@@ -1448,6 +1448,65 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE tasks ADD COLUMN requires_human_approval TEXT NOT NULL DEFAULT '[]';
         UPDATE tasks SET approval_policy='auto' WHERE auto_approve_agent_plan=1;
     """),
+    (
+        37,
+        """
+        -- Phase 1a 权限申请/审批：
+        -- 1) 重建 permission_grants 去掉 UNIQUE(session_id, permission)，为 Phase 1b 多条
+        --    scope grant 预留；旧行映射为全 workspace 授权（scope_json=NULL,
+        --    legacy_broad_grant=1, risk_tier='high'），granted_by 保留“谁授予的”（legacy 语义），
+        --    approver_session_id 区分“哪个审批 session”（旧行为 NULL）。
+        -- 2) permission_requests 记录结构化申请与审批状态；scope_json 仅存申请原始
+        --    scope 供 Phase 1b 审计，Phase 1a 不生效。expires_at 为申请过期（24h）。
+        CREATE TABLE permission_grants_v37 (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            permission TEXT NOT NULL,
+            granted_by TEXT NOT NULL,
+            reason TEXT,
+            granted_at TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT,
+            scope_json TEXT,
+            risk_tier TEXT NOT NULL DEFAULT 'high',
+            legacy_broad_grant INTEGER NOT NULL DEFAULT 0,
+            source_request_id TEXT,
+            approver_session_id TEXT,
+            grant_event_id TEXT
+        );
+        INSERT INTO permission_grants_v37(
+            id, session_id, permission, granted_by, reason, granted_at, expires_at,
+            revoked_at, scope_json, risk_tier, legacy_broad_grant,
+            source_request_id, approver_session_id, grant_event_id
+        )
+        SELECT id, session_id, permission, granted_by, reason, granted_at, expires_at,
+               revoked_at, NULL, 'high', 1, NULL, NULL, NULL
+        FROM permission_grants;
+        DROP TABLE permission_grants;
+        ALTER TABLE permission_grants_v37 RENAME TO permission_grants;
+        CREATE INDEX idx_permission_grants_session
+            ON permission_grants(session_id, permission);
+        CREATE TABLE permission_requests (
+            id TEXT PRIMARY KEY,
+            requester_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            permission TEXT NOT NULL,
+            scope_json TEXT,
+            risk_tier TEXT NOT NULL DEFAULT 'high',
+            reason TEXT NOT NULL,
+            evidence_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','granted','denied','escalated','expired')),
+            requested_at TEXT NOT NULL,
+            expires_at TEXT,
+            decided_at TEXT,
+            decided_by TEXT,
+            decided_by_session_id TEXT,
+            decision_reason TEXT,
+            grant_id TEXT
+        );
+        CREATE INDEX idx_permission_requests_status
+            ON permission_requests(status, expires_at);
+    """),
 ]
 
 

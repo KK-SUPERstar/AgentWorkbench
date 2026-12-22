@@ -10,6 +10,7 @@ import {
   TopologyPage,
 } from '../../features/scaffold/PlaceholderPages'
 import { GroupsPage } from '../../features/groups/GroupsPage'
+import { PermissionsPage } from '../../features/permissions/PermissionsPage'
 import { WorkbenchPage } from '../../features/workbench/WorkbenchPage'
 import { ConsolePage } from '../../features/console/ConsolePage'
 import { TaskDetailPage } from '../../features/tasks/TaskDetailPage'
@@ -78,6 +79,7 @@ export function AppShell() {
             <Route path="/tasks" element={<TasksPage />} />
             <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
             <Route path="/supervision" element={<SupervisionPage />} />
+            <Route path="/permissions" element={<PermissionsPage />} />
             <Route path="/memory" element={<MemoryPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/console" replace />} />

@@ -104,17 +104,16 @@
 - **阶段角色 `stage_roles`**：群组成员上的 producer/reviewer/verifier/auditor 元数据，用于只读隔离和写前冲突校验（同成员不得兼 producer 与审阅角色）。实际 stage 绑定以阶段计划里的 `producer_session_id` / `reviewer_session_id` 为准，verifier 身份权威是 `stage_projection.reviewer_session_id`。
 - UI 文案已明确区分：「业务角色（role：人设与视角，区别于右边的阶段角色）」与「阶段角色仅用于只读隔离等策略；实际 stage 绑定以阶段计划中的 producer/reviewer(verifier mode) 为准」。
 
-## 8. 已确定的设计边界：权限审批（尚未实现）
+## 8. 权限审批（Phase 1a 已实现；scope 校验留待 Phase 1b）
 
-以下为架构讨论结论，**当前代码未实现**，不得在操作文档中当作现成功能：
-
-- 不把 `boss_agent` 加入现有 task 级 `approval_policy`；权限审批是 session/workspace/group 级、跨任务，应设独立 `permission_approval_policy`，审批者仍是只读 `agent_reviewer` 会话。
-- 权限模型从布尔扩为带 scope/risk 的 grant：新增 `permission_requests`（pending/granted/denied/escalated/expired），扩展 `permission_grants`（scope、risk_tier、source_request_id、approver_session_id、legacy_broad_grant、grant_event_id 等），重建唯一约束。
-- Phase 1 只对文件类工具（`write_file` / `apply_patch` / `read_file`）做可靠 scope 校验；`run_command` 对受限写 scope 直接拒（不假装能约束命令内部写入）；`canvas_patch` 继续走独立 `canvas_edit` 开关。
-- 旧布尔授权 scope 留空 = 全量授权并标 `legacy_broad_grant=1`，提示人工复核；迁移不破坏旧会话。
-- 低风险白名单为静态配置、人维护；`agent_reviewer` 只能在白名单内批/驳/升级，不能扩权；`risk_tier` 由系统按 permission + scope 推导，不由申请者填。
-- 结构化 `permission.requested` 事件 + 人工审批队列 + 过期（如 24h）；`escalate` 进人工队列；scope 级 revoke 立即生效并进 turn 日志；`grant_id` 写入 `tool_calls` 闭合审计链；权限审批者与基线审批者分开配置，身份隔离同样生效。
-- 实施顺序：Phase 1a 事件/请求表 + 自批拒绝 + 高风险强制人批；Phase 1b scope 模型 + 文件工具校验 + revoke + grant_id + 过期；Phase 2 低风险白名单内只读 Agent 审批；Phase 3 抽检与审计统计。
+- 不把 `boss_agent` 加入现有 task 级 `approval_policy`；权限审批是 session/workspace/group 级、跨任务，使用独立 `permission_approval_policy`（Phase 1a 默认 `human_only`）。
+- Migration 37 新增 `permission_requests`（`pending/granted/denied/escalated/expired`，带 `scope_json` 预留、`risk_tier`、`reason`、`evidence_json`、`expires_at`、`grant_id` 等）并重建 `permission_grants`：去掉 `UNIQUE(session_id, permission)`，增加 `scope_json/risk_tier/legacy_broad_grant/source_request_id/approver_session_id/grant_event_id/revoked_at`。旧行回填 `scope_json=NULL`、`risk_tier='high'`、`legacy_broad_grant=1`、`approver_session_id=NULL`，保留原 `granted_by`。
+- 工具 `request_permission(permission, reason, scope=None)` 声明 `permission="read"` 且不桥接 `report_intent`。`read` 默认开启、不接受申请（返回明确错误且不落库）；`write / terminal / dangerous` 统一按 `high` 风险处理并强制人工审批，`agent_reviewer` 无批准入口。审批 API 使用严格 schema（`extra="forbid"`），批准时服务端原样复制申请中的 `permission`；Phase 1a 不启用 scope，grant 的 `scope_json` 一律写 `NULL`（全 workspace），请求的 `scope_json` 仅存档供 Phase 1b 审计/迁移。
+- 申请 24 小时过期：读取队列/审批时懒检查 + `ObservabilityMixin._watchdog_loop` 兜底扫描，幂等发出 `permission.expired`。`POST /permissions/requests/{id}/approve|deny|escalate`；`escalate` 在 Phase 1a 只是状态占位（必须带非空 reason），不引入更高审批者层级。自批拒绝（审批 session 与申请 session 相同即拒）。
+- `POST /permissions/grants/{id}/revoke` 仅允许人类操作，幂等（已撤销返回 `already_revoked` 且不重复发事件），用 `revoked_at` 标记撤销；无剩余有效 grant 时清 `sessions.permissions` 缓存。`granted_by` 记录“谁授予的（人/agent/system）”，新行可用 `approver_session_id` 记录审批 session，二者不冲突。
+- 事件：`permission.requested / permission.granted / permission.denied / permission.escalated / permission.expired / permission.revoked`。
+- Phase 1b 才实现 scope 生效与工具层校验：文件类工具（`write_file` / `apply_patch` / `read_file`）按 scope 校验；`run_command` 对受限写 scope 直接拒（不假装能约束命令内部写入）；`canvas_patch` 继续走独立 `canvas_edit` 开关。Phase 1b 上线时旧行 `scope_json=NULL` 按全量授权处理。
+- 后续：Phase 2 低风险白名单内只读 Agent 审批（白名单静态配置、人维护，`risk_tier` 由系统推导不由申请者填）；Phase 3 抽检与审计统计；`grant_id` 写入 `tool_calls` 闭合审计链。
 
 ## 9. 后置项
 

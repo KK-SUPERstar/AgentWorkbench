@@ -268,6 +268,7 @@ def build_default_registry() -> ToolRegistry:
         report_verification,
         run_verification,
     )
+    from agent_workbench.tools.permission_tools import request_permission
     from agent_workbench.tools.task_planning_tools import (
         create_task_plan,
         decide_stage_review,
@@ -395,6 +396,12 @@ def build_default_registry() -> ToolRegistry:
             requires_planning=True, verifier_only=True, side_effect=True,
             timeout_s=None, capability="task_planning",
             summary="Submit a verifier verification_report (objective exit-code verdict) to review.decided.",
+        ),
+        # ---- Phase 1a：结构化权限申请（申请本身只读，不授予权限）---------------
+        ToolSpec(
+            name="request_permission", func=request_permission, permission="read",
+            side_effect=True, capability="runtime",
+            summary="Submit a structured permission request (write/terminal/dangerous) to the human approval queue.",
         ),
         # ---- 双层任务规划 + 事件级阶段同步（仅规划任务上下文暴露）----------
         ToolSpec(

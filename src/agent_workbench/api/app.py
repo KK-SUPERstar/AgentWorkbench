@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from agent_workbench.api.logging_setup import LogHub, span_var, trace_scope, trace_var
-from agent_workbench.api.routers import accounts, agents, canvas, collab, conversations, groups, memory, models, sessions, settings, supervisors, system, tasks, ws
+from agent_workbench.api.routers import accounts, agents, canvas, collab, conversations, groups, memory, models, permissions, sessions, settings, supervisors, system, tasks, ws
 from agent_workbench.api.security import make_http_dependency
 from agent_workbench.api.state import RuntimeState
 from agent_workbench.codegraph.contracts import ProviderUnavailable
@@ -110,7 +110,7 @@ def create_app(state: RuntimeState, web_dist: str | None = None) -> FastAPI:
         return _error(503, "provider_unavailable", exc)
 
     guard = [Depends(make_http_dependency(state.token))]
-    for module in (system, models, agents, accounts, sessions, collab, groups, tasks, supervisors, memory, settings, conversations, canvas):
+    for module in (system, models, agents, accounts, sessions, permissions, collab, groups, tasks, supervisors, memory, settings, conversations, canvas):
         app.include_router(module.router, dependencies=guard)
     app.include_router(ws.router)
 

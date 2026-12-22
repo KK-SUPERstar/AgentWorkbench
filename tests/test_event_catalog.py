@@ -39,6 +39,13 @@ LEGACY_CRITICAL = {
     "workspace_required",
     # 多 Agent 群组会话：群组状态迁移属于控制面，必须先落库再分发。
     "group",
+    # Phase 1a 权限申请/审批控制面事件：审批链必须落库后再分发。
+    "permission.requested",
+    "permission.granted",
+    "permission.denied",
+    "permission.escalated",
+    "permission.expired",
+    "permission.revoked",
 }
 
 #: 唯一的动态 emit 点：索引协调器按 phase 分发四种 harness 事件。

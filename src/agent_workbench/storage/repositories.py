@@ -56,6 +56,20 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _permission_grant_row(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["scope"] = _loads(data.pop("scope_json", None), None)
+    data["legacy_broad_grant"] = bool(data.get("legacy_broad_grant"))
+    return data
+
+
+def _permission_request_row(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["scope"] = _loads(data.pop("scope_json", None), None)
+    data["evidence"] = _loads(data.pop("evidence_json", None), {})
+    return data
+
+
 def _model(row: sqlite3.Row) -> ModelConfig:
     return ModelConfig(
         id=row["id"],
@@ -566,16 +580,33 @@ class SessionRepository:
         )
 
     def grant_permission(
-        self, session_id: str, permission: str, *, granted_by: str, reason: str | None = None
-    ) -> None:
+        self, session_id: str, permission: str, *, granted_by: str, reason: str | None = None,
+        expires_at: str | None = None,
+    ) -> str:
+        """Grant a full-workspace permission (legacy direct-human path). Returns grant id."""
         now = utc_now()
-        self.db.execute(
-            "INSERT INTO permission_grants(id, session_id, permission, granted_by, reason, granted_at) "
-            "VALUES (?,?,?,?,?,?) ON CONFLICT(session_id, permission) DO UPDATE SET "
-            "granted_by=excluded.granted_by, reason=excluded.reason, granted_at=excluded.granted_at, "
-            "revoked_at=NULL",
-            (new_id("perm"), session_id, permission, granted_by, reason, now),
+        row = self.db.query_one(
+            "SELECT id FROM permission_grants WHERE session_id=? AND permission=? "
+            "AND revoked_at IS NULL AND scope_json IS NULL ORDER BY granted_at DESC LIMIT 1",
+            (session_id, permission),
         )
+        if row is not None:
+            grant_id = str(row["id"])
+            self.db.execute(
+                "UPDATE permission_grants SET granted_by=?, reason=?, granted_at=?, "
+                "expires_at=?, revoked_at=NULL, legacy_broad_grant=0, risk_tier='high' "
+                "WHERE id=?",
+                (granted_by, reason, now, expires_at, grant_id),
+            )
+            return grant_id
+        grant_id = new_id("perm")
+        self.db.execute(
+            "INSERT INTO permission_grants(id, session_id, permission, granted_by, reason, "
+            "granted_at, expires_at, scope_json, risk_tier, legacy_broad_grant) "
+            "VALUES (?,?,?,?,?,?,?,NULL,'high',0)",
+            (grant_id, session_id, permission, granted_by, reason, now, expires_at),
+        )
+        return grant_id
 
     def revoke_permission(self, session_id: str, permission: str) -> None:
         self.db.execute(
@@ -587,11 +618,12 @@ class SessionRepository:
     def list_permissions(self, session_id: str) -> list[dict[str, Any]]:
         rows = self.db.query(
             "SELECT id, session_id, permission, granted_by, reason, granted_at, "
-            "expires_at, revoked_at FROM permission_grants WHERE session_id=? "
-            "ORDER BY granted_at ASC",
+            "expires_at, revoked_at, scope_json, risk_tier, legacy_broad_grant, "
+            "source_request_id, approver_session_id, grant_event_id "
+            "FROM permission_grants WHERE session_id=? ORDER BY granted_at ASC",
             (session_id,),
         )
-        return [dict(row) for row in rows]
+        return [_permission_grant_row(row) for row in rows]
 
     def set_archived(self, session_id: str, archived: bool) -> None:
         self.db.execute(
@@ -601,6 +633,142 @@ class SessionRepository:
 
     def delete(self, session_id: str) -> None:
         self.db.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+
+
+class PermissionRepository:
+    """Phase 1a permission requests + scoped-ready grants."""
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    def create_request(
+        self, *, requester_session_id: str, permission: str, reason: str,
+        scope: Any = None, risk_tier: str = "high", evidence: dict[str, Any] | None = None,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        request_id = new_id("preq")
+        now = utc_now()
+        scope_json = _dumps(scope) if scope is not None else None
+        self.db.execute(
+            "INSERT INTO permission_requests(id, requester_session_id, permission, scope_json, "
+            "risk_tier, reason, evidence_json, status, requested_at, expires_at) "
+            "VALUES (?,?,?,?,?,?,?,'pending',?,?)",
+            (request_id, requester_session_id, permission, scope_json, risk_tier,
+             reason, _dumps(evidence or {}), now, expires_at),
+        )
+        return self.get_request(request_id) or {}
+
+    def get_request(self, request_id: str) -> dict[str, Any] | None:
+        row = self.db.query_one("SELECT * FROM permission_requests WHERE id=?", (request_id,))
+        return _permission_request_row(row) if row is not None else None
+
+    def list_requests(self, statuses: list[str] | None = None) -> list[dict[str, Any]]:
+        if statuses:
+            marks = ",".join("?" for _ in statuses)
+            rows = self.db.query(
+                f"SELECT * FROM permission_requests WHERE status IN ({marks}) "
+                "ORDER BY requested_at ASC",
+                tuple(statuses),
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM permission_requests ORDER BY requested_at DESC",
+            )
+        return [_permission_request_row(r) for r in rows]
+
+    def overdue_open_requests(self, now: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM permission_requests WHERE status IN ('pending','escalated') "
+            "AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at ASC",
+            (now,),
+        )
+        return [_permission_request_row(r) for r in rows]
+
+    def mark_request_expired(self, request_id: str, *, now: str) -> bool:
+        return bool(self.db.execute_count(
+            "UPDATE permission_requests SET status='expired', decided_at=?, "
+            "decided_by='system', decision_reason='expired' "
+            "WHERE id=? AND status IN ('pending','escalated')",
+            (now, request_id),
+        ))
+
+    def mark_request_escalated(self, request_id: str, *, reason: str) -> bool:
+        return bool(self.db.execute_count(
+            "UPDATE permission_requests SET status='escalated', decision_reason=? "
+            "WHERE id=? AND status='pending'",
+            (reason, request_id),
+        ))
+
+    def mark_request_denied(
+        self, request_id: str, *, decided_by: str, decided_by_session_id: str | None,
+        reason: str, now: str,
+    ) -> bool:
+        return bool(self.db.execute_count(
+            "UPDATE permission_requests SET status='denied', decided_at=?, decided_by=?, "
+            "decided_by_session_id=?, decision_reason=? "
+            "WHERE id=? AND status IN ('pending','escalated')",
+            (now, decided_by, decided_by_session_id, reason, request_id),
+        ))
+
+    def mark_request_granted(
+        self, request_id: str, *, grant_id: str, decided_by: str,
+        decided_by_session_id: str | None, reason: str, now: str,
+    ) -> bool:
+        return bool(self.db.execute_count(
+            "UPDATE permission_requests SET status='granted', decided_at=?, decided_by=?, "
+            "decided_by_session_id=?, decision_reason=?, grant_id=? "
+            "WHERE id=? AND status IN ('pending','escalated')",
+            (now, decided_by, decided_by_session_id, reason, grant_id, request_id),
+        ))
+
+    def create_grant(
+        self, *, session_id: str, permission: str, granted_by: str, reason: str | None = None,
+        scope: Any = None, risk_tier: str = "high", legacy_broad_grant: bool = False,
+        source_request_id: str | None = None, approver_session_id: str | None = None,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        grant_id = new_id("perm")
+        now = utc_now()
+        self.db.execute(
+            "INSERT INTO permission_grants(id, session_id, permission, granted_by, reason, "
+            "granted_at, expires_at, scope_json, risk_tier, legacy_broad_grant, "
+            "source_request_id, approver_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (grant_id, session_id, permission, granted_by, reason, now, expires_at,
+             _dumps(scope) if scope is not None else None, risk_tier,
+             int(legacy_broad_grant), source_request_id, approver_session_id),
+        )
+        return self.get_grant(grant_id) or {}
+
+    def get_grant(self, grant_id: str) -> dict[str, Any] | None:
+        row = self.db.query_one("SELECT * FROM permission_grants WHERE id=?", (grant_id,))
+        return _permission_grant_row(row) if row is not None else None
+
+    def set_grant_event(self, grant_id: str, event_id: str) -> None:
+        self.db.execute(
+            "UPDATE permission_grants SET grant_event_id=? WHERE id=?", (event_id, grant_id),
+        )
+
+    def delete_grant(self, grant_id: str) -> None:
+        """Rollback helper for a grant created before the request CAS update lost."""
+        self.db.execute("DELETE FROM permission_grants WHERE id=?", (grant_id,))
+
+    def revoke_grant(self, grant_id: str, *, now: str | None = None) -> bool:
+        return bool(self.db.execute_count(
+            "UPDATE permission_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+            (now or utc_now(), grant_id),
+        ))
+
+    def list_grants(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        if session_id:
+            rows = self.db.query(
+                "SELECT * FROM permission_grants WHERE session_id=? ORDER BY granted_at DESC",
+                (session_id,),
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM permission_grants ORDER BY granted_at DESC",
+            )
+        return [_permission_grant_row(r) for r in rows]
 
 
 class TurnRepository:
@@ -3984,6 +4152,7 @@ class Repository:
         self.secrets = SecretRepository(db)
         self.agents = AgentRepository(db)
         self.sessions = SessionRepository(db)
+        self.permissions = PermissionRepository(db)
         self.turns = TurnRepository(db)
         self.messages = MessageRepository(db)
         self.tool_calls = ToolCallRepository(db)

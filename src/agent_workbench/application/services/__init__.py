@@ -20,6 +20,7 @@ from agent_workbench.application.services.collaboration import CollaborationServ
 from agent_workbench.application.services.harness import HarnessService
 from agent_workbench.application.services.memory import MemoryDomainService
 from agent_workbench.application.services.model import ModelService
+from agent_workbench.application.services.permissions import PermissionService
 from agent_workbench.application.services.session import SessionService
 from agent_workbench.application.services.supervision import SupervisionService
 from agent_workbench.application.services.task import TaskService
@@ -52,6 +53,7 @@ def build_services(
         supervision=SupervisionService(**kwargs, supervisor=supervisor, send_message=send_message),
         model=model_service,
         harness=HarnessService(**kwargs),
+        permissions=PermissionService(**kwargs),
     )
 
 
@@ -60,6 +62,7 @@ __all__ = [
     "HarnessService",
     "MemoryDomainService",
     "ModelService",
+    "PermissionService",
     "ServiceBase",
     "Services",
     "SessionService",

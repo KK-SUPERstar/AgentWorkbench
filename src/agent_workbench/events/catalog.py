@@ -84,6 +84,31 @@ _SPECS: tuple[EventSpec, ...] = (
         "session_permission_revoked", "session", critical=True, owner="application/service",
         recovery="source_of_truth", summary="会话权限撤销",
     ),
+    # ---- Phase 1a 权限申请/审批（结构化事件；不复用 report_intent） ----
+    _spec(
+        "permission.requested", "permission", critical=True, owner="application/services/permissions",
+        recovery="source_of_truth", summary="结构化权限申请（permission_requests pending）",
+    ),
+    _spec(
+        "permission.granted", "permission", critical=True, owner="application/services/permissions",
+        recovery="source_of_truth", summary="权限申请批准并生成 grant（grant_id 行 ID）",
+    ),
+    _spec(
+        "permission.denied", "permission", critical=True, owner="application/services/permissions",
+        recovery="source_of_truth", summary="权限申请被人工驳回",
+    ),
+    _spec(
+        "permission.escalated", "permission", critical=True, owner="application/services/permissions",
+        recovery="source_of_truth", summary="权限申请标记升级（Phase 1a 状态占位）",
+    ),
+    _spec(
+        "permission.expired", "permission", critical=True, owner="runtime/permission_expiry",
+        recovery="source_of_truth", summary="权限申请 24h 过期（幂等）",
+    ),
+    _spec(
+        "permission.revoked", "permission", critical=True, owner="application/services/permissions",
+        recovery="source_of_truth", summary="按 grant_id 撤销授权（立即生效）",
+    ),
     # ---- 轮次 ----
     _spec(
         "turn_started", "turn", critical=True, owner="runtime/session_worker",

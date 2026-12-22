@@ -17,6 +17,8 @@ import type {
   MemberIntent,
   MemoryEntry,
   MemoryGrant,
+  PermissionGrant,
+  PermissionRequest,
   MemorySpace,
   Message,
   ModelConfig,
@@ -90,6 +92,23 @@ export const api = {
     http.post<Session>(`/sessions/${id}/permissions`, { permission }),
   revokePermission: (id: string, permission: string) =>
     http.del<Session>(`/sessions/${id}/permissions/${encodeURIComponent(permission)}`),
+
+  // ---- permission requests / approval queue (Phase 1a) ------------------
+  permissionRequests: (status = 'pending,escalated') =>
+    http.get<{ items: PermissionRequest[] }>('/permissions/requests', { status }),
+  approvePermissionRequest: (id: string, reason = '') =>
+    http.post<Json>(`/permissions/requests/${id}/approve`, { reason }),
+  denyPermissionRequest: (id: string, reason = '') =>
+    http.post<Json>(`/permissions/requests/${id}/deny`, { reason }),
+  escalatePermissionRequest: (id: string, reason: string) =>
+    http.post<Json>(`/permissions/requests/${id}/escalate`, { reason }),
+  permissionGrants: (sessionId?: string) =>
+    http.get<{ items: PermissionGrant[] }>(
+      '/permissions/grants',
+      sessionId ? { session_id: sessionId } : undefined,
+    ),
+  revokePermissionGrant: (id: string, reason = '') =>
+    http.post<Json>(`/permissions/grants/${id}/revoke`, { reason }),
   sendMessage: (id: string, text: string, canvasRefs?: { canvas_id: string; node_id: string; canvas_revision: number; generation_id: string | null }[]) =>
     http.post(`/sessions/${id}/messages`, {
       text,

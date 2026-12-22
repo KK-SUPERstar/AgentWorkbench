@@ -20,6 +20,7 @@ from agent_workbench.application.services import (
     HarnessService,
     MemoryDomainService,
     ModelService,
+    PermissionService,
     Services,
     SessionService,
     SupervisionService,
@@ -59,8 +60,10 @@ def test_build_services_returns_seven_domains(repo):
     assert isinstance(services.supervision, SupervisionService)
     assert isinstance(services.model, ModelService)
     assert isinstance(services.harness, HarnessService)
+    assert isinstance(services.permissions, PermissionService)
     assert set(services.as_dict()) == {
         "session", "task", "memory", "collaboration", "supervision", "model", "harness",
+        "permissions",
     }
 
 
