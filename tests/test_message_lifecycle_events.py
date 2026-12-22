@@ -32,14 +32,17 @@ class _BusStub:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    def requeue(self, delivery_id: str, reason: str) -> None:
+    def requeue(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.calls.append(("requeue", delivery_id))
+        return True
 
-    def mark_failed(self, delivery_id: str, reason: str) -> None:
+    def mark_failed(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.calls.append(("fail", delivery_id))
+        return True
 
-    def mark_uncertain(self, delivery_id: str, reason: str) -> None:
+    def mark_uncertain(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.calls.append(("uncertain", delivery_id))
+        return True
 
 
 def _env(tmp_path):

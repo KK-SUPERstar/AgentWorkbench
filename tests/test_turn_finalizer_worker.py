@@ -11,7 +11,8 @@ import asyncio
 
 import pytest
 
-from agent_workbench.domain.entities import ModelConfig, Session
+from agent_workbench.domain.entities import Collaboration, ModelConfig, Session
+from agent_workbench.messaging.bus import DurableMessageBus
 from agent_workbench.runtime.events import EventBus
 from agent_workbench.runtime.session_worker import SessionWorker, TurnRequest
 from agent_workbench.storage.database import Database
@@ -25,14 +26,17 @@ class RecordingBus:
         self.failed: list[tuple[str, str]] = []
         self.uncertain: list[tuple[str, str]] = []
 
-    def requeue(self, delivery_id: str, reason: str) -> None:
+    def requeue(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.requeued.append((delivery_id, reason))
+        return True
 
-    def mark_failed(self, delivery_id: str, reason: str) -> None:
+    def mark_failed(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.failed.append((delivery_id, reason))
+        return True
 
-    def mark_uncertain(self, delivery_id: str, reason: str) -> None:
+    def mark_uncertain(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.uncertain.append((delivery_id, reason))
+        return True
 
 
 @pytest.fixture()
@@ -243,4 +247,100 @@ def test_finalize_failed_wrapper_still_delegates(env):
     worker._finalize_failed(turn, request, RuntimeError("boom"))
 
     assert repo.turn_errors.list_by_turn(turn.id)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_empty_wakes_do_not_create_turns(env):
+    repo, session, _unused_worker, _unused_bus, _unused_captured = env
+    real_bus = DurableMessageBus(repo, EventBus())
+    worker = SessionWorker(
+        session.id,
+        repo=repo,
+        bus=real_bus,
+        event_bus=EventBus(),
+        conversations=None,
+        credentials=None,
+        manager=None,
+        inference_semaphore=asyncio.Semaphore(1),
+    )
+    worker.start()
+    try:
+        for _ in range(20):
+            worker.wake_delivery()
+        for _ in range(200):
+            if worker.pending_count == 0 and worker.current_turn_id is None:
+                break
+            await asyncio.sleep(0.01)
+        assert worker.pending_count == 0
+        assert worker.current_turn_id is None
+        assert repo.db.scalar(
+            "SELECT COUNT(*) FROM turns WHERE session_id=?", (session.id,)
+        ) == 0
+        assert repo.sessions.get(session.id).status == "idle"
+    finally:
+        await worker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stopped_collaboration_delivery_is_rejected_without_turn(env):
+    repo, session, _unused_worker, _unused_bus, _unused_captured = env
+    sender = repo.sessions.create(Session(
+        id="s2",
+        name="S2",
+        model_config_id=session.model_config_id,
+        model_snapshot=session.model_snapshot,
+    ))
+    repo.collaborations.create(Collaboration(
+        id="c1",
+        mode="relay",
+        initiator_session_id=sender.id,
+        partner_session_id=session.id,
+        direction="two_way",
+        status="running",
+        max_deliveries=10,
+    ))
+    delivery, reason = repo.deliveries.enqueue_checked(
+        delivery_id="d-stopped",
+        collaboration_id="c1",
+        sender_session_id=sender.id,
+        recipient_session_id=session.id,
+        source_turn_id="t-source",
+        causation_id="cause-stopped",
+        body="late message",
+    )
+    assert delivery is not None and reason == "ok"
+    repo.collaborations.update_status("c1", "ended", reason="测试停止")
+
+    real_bus = DurableMessageBus(repo, EventBus())
+    worker = SessionWorker(
+        session.id,
+        repo=repo,
+        bus=real_bus,
+        event_bus=EventBus(),
+        conversations=None,
+        credentials=None,
+        manager=None,
+        inference_semaphore=asyncio.Semaphore(1),
+    )
+    worker.start()
+    try:
+        worker.wake_delivery()
+        for _ in range(200):
+            current = repo.deliveries.get("d-stopped")
+            if current is not None and current.status == "failed":
+                break
+            await asyncio.sleep(0.01)
+
+        current = repo.deliveries.get("d-stopped")
+        assert current is not None
+        assert current.status == "failed"
+        assert current.attempt_count == 1
+        assert "协作不存在或已停止" in (current.error or "")
+        assert repo.db.scalar(
+            "SELECT COUNT(*) FROM turns WHERE session_id=?", (session.id,)
+        ) == 0
+        assert repo.sessions.get(session.id).status == "idle"
+        assert repo.deliveries.claim_next(session.id) is None
+    finally:
+        await worker.shutdown()
 

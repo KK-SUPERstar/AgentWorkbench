@@ -169,19 +169,25 @@ class SessionWorker(GroupOutcomeMixin):
             if request.trigger == "delivery":
                 delivery = self.bus.claim_next(self.session_id)
                 if delivery is None:
+                    self._reset_idle_without_turn()
                     continue
                 collab = self.repo.collaborations.get(delivery.collaboration_id)
                 if collab is None or collab.status != "running":
-                    self.repo.db.execute(
-                        "UPDATE deliveries SET status='queued', claimed_at=NULL WHERE id=?",
-                        (delivery.id,),
+                    # 已 claim 的投递不能重新塞回队列形成忙轮询；协作终止后也不允许
+                    # 旧 attempt 继续启动模型 Turn。
+                    self.bus.mark_failed(
+                        delivery.id,
+                        "协作不存在或已停止，投递未启动执行",
+                        expected_attempt=delivery.attempt_count,
                     )
+                    self._reset_idle_without_turn()
                     continue
                 request = TurnRequest(
                     text=delivery.body,
                     trigger="delivery",
                     collaboration_id=delivery.collaboration_id,
                     delivery_id=delivery.id,
+                    delivery_attempt=delivery.attempt_count,
                     source_turn_id=delivery.source_turn_id,
                     causation_id=delivery.causation_id,
                     chain_depth=delivery.chain_depth,
@@ -210,6 +216,7 @@ class SessionWorker(GroupOutcomeMixin):
                 if not items:
                     items = self.repo.inbox.claim(self.session_id, request.inbox_event_ids)
                 if not items:
+                    self._reset_idle_without_turn()
                     continue
                 sub = self.repo.subscriptions.get(items[0].subscription_id)
                 collab = (
@@ -244,6 +251,18 @@ class SessionWorker(GroupOutcomeMixin):
                         SessionStatus.FAILED.value, SessionStatus.PAUSED.value, SessionStatus.ENDED.value
                     ):
                         self._set_status(SessionStatus.IDLE.value)
+
+    def _reset_idle_without_turn(self) -> None:
+        """Reset queued status when a coalesced wake finds no executable work."""
+        if self._closed:
+            return
+        session = self.repo.sessions.get(self.session_id)
+        if session and session.status not in (
+            SessionStatus.FAILED.value,
+            SessionStatus.PAUSED.value,
+            SessionStatus.ENDED.value,
+        ):
+            self._set_status(SessionStatus.IDLE.value)
 
     def _render_canvas_refs(self, text: str, refs: list[dict]) -> str:
         """V1 §12：画布节点引用 → 受限"不可信数据"区（服务端核验后注入模型请求）。"""
@@ -289,7 +308,11 @@ class SessionWorker(GroupOutcomeMixin):
             report = self.manager.check_task_budget(task_id)
             if report is not None and report.blocked:
                 if request.delivery_id:
-                    self.bus.requeue(request.delivery_id, report.reason())
+                    self.bus.requeue(
+                        request.delivery_id,
+                        report.reason(),
+                        expected_attempt=request.delivery_attempt,
+                    )
                 self._append_note(f"任务已暂停：{report.reason()}")
                 self._set_status(SessionStatus.PAUSED.value)
                 # A03：预算暂停不是失败，但群组必须知道"为什么停"，

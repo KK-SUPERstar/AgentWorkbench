@@ -10,6 +10,7 @@ class TurnRequest:
     trigger: str
     collaboration_id: str | None = None
     delivery_id: str | None = None
+    delivery_attempt: int | None = None
     source_turn_id: str | None = None
     causation_id: str | None = None
     subscription_id: str | None = None

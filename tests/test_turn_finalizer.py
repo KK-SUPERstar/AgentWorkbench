@@ -51,14 +51,17 @@ class _Bus:
         self.failed: list[tuple[str, str]] = []
         self.uncertain: list[tuple[str, str]] = []
 
-    def requeue(self, delivery_id: str, reason: str) -> None:
+    def requeue(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.requeued.append((delivery_id, reason))
+        return True
 
-    def mark_failed(self, delivery_id: str, reason: str) -> None:
+    def mark_failed(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.failed.append((delivery_id, reason))
+        return True
 
-    def mark_uncertain(self, delivery_id: str, reason: str) -> None:
+    def mark_uncertain(self, delivery_id: str, reason: str, **_kwargs) -> bool:
         self.uncertain.append((delivery_id, reason))
+        return True
 
 
 def _host() -> SimpleNamespace:

@@ -10,8 +10,7 @@
   "runtime/group_read.py::group_progress::query::select",
   "runtime/manager.py::__init__::query::select",
   "runtime/manager.py::mark_tasks_recovery_required::query::select",
-  "runtime/memory.py::list_records::execute::select",
-  "runtime/session_worker.py::_run_loop::execute::update"
+  "runtime/memory.py::list_records::execute::select"
  ],
  "event_kinds": [
   "adapter_retry",

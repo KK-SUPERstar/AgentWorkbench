@@ -177,6 +177,82 @@ def test_uncertain_delivery_requires_manual_action(repo):
     assert repo.deliveries.claim_next(s2.id).id == "d1"
 
 
+def _two_session_collaboration(repo, *, collaboration_id="c1", max_deliveries=100):
+    model = repo.models.create(make_model())
+    sender = repo.sessions.create(make_session(model))
+    recipient = repo.sessions.create(Session(
+        id="s2", name="S2", model_config_id=model.id, model_snapshot=model.snapshot()
+    ))
+    repo.collaborations.create(Collaboration(
+        id=collaboration_id, mode="relay", initiator_session_id=sender.id,
+        partner_session_id=recipient.id, direction="two_way", status="running",
+        max_deliveries=max_deliveries,
+    ))
+    return sender, recipient
+
+
+def test_duplicate_causation_wakes_delivery_only_once(repo):
+    sender, recipient = _two_session_collaboration(repo)
+
+    first, reason = repo.deliveries.enqueue_checked(
+        delivery_id="d0", collaboration_id="c1", sender_session_id=sender.id,
+        recipient_session_id=recipient.id, source_turn_id="turn-0",
+        causation_id="same-causation", body="wake",
+    )
+    assert first is not None and reason == "ok"
+
+    for index in range(1, 25):
+        duplicate, duplicate_reason = repo.deliveries.enqueue_checked(
+            delivery_id=f"d{index}", collaboration_id="c1", sender_session_id=sender.id,
+            recipient_session_id=recipient.id, source_turn_id=f"turn-{index}",
+            causation_id="same-causation", body="duplicate wake",
+        )
+        assert duplicate is None
+        assert duplicate_reason == "重复投递已忽略"
+
+    assert repo.db.scalar("SELECT COUNT(*) FROM deliveries") == 1
+    claimed = repo.deliveries.claim_next(recipient.id)
+    assert claimed is not None and claimed.id == "d0"
+    # 重复唤醒只能看到已 claim 的投递，不能再次创建可执行投递。
+    assert repo.deliveries.claim_next(recipient.id) is None
+
+
+def test_stale_attempt_cannot_finalize_reclaimed_delivery(repo):
+    sender, recipient = _two_session_collaboration(repo)
+    repo.deliveries.enqueue_checked(
+        delivery_id="d1", collaboration_id="c1", sender_session_id=sender.id,
+        recipient_session_id=recipient.id, source_turn_id="t1", causation_id="t1",
+        body="hi",
+    )
+
+    first_claim = repo.deliveries.claim_next(recipient.id)
+    assert first_claim is not None and first_claim.attempt_count == 1
+    assert repo.deliveries.recover_startup() == 1
+    assert repo.deliveries.retry_failed("d1") is True
+
+    second_claim = repo.deliveries.claim_next(recipient.id)
+    assert second_claim is not None and second_claim.attempt_count == 2
+
+    # 旧进程/旧 Turn 晚到的 completed/failed/requeue 都不能覆盖新 attempt。
+    assert repo.deliveries.mark_completed("d1", expected_attempt=1) is False
+    assert repo.deliveries.mark_failed(
+        "d1", "late failure", expected_attempt=1
+    ) is False
+    assert repo.deliveries.requeue("d1", "late requeue", expected_attempt=1) is False
+    current = repo.deliveries.get("d1")
+    assert current.status == "claimed"
+    assert current.attempt_count == 2
+    assert current.error is None
+
+    assert repo.deliveries.mark_completed("d1", expected_attempt=2) is True
+    assert repo.deliveries.get("d1").status == "completed"
+    # 终态仍然不可被旧回执覆盖。
+    assert repo.deliveries.mark_failed(
+        "d1", "after completion", expected_attempt=2
+    ) is False
+    assert repo.deliveries.get("d1").status == "completed"
+
+
 @pytest.mark.asyncio
 async def test_side_effect_reuses_only_same_delivery_and_never_blocks_new_work(repo):
     model = repo.models.create(make_model())

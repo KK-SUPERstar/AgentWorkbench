@@ -834,7 +834,10 @@ class ExecutionPipeline:
         self.lifecycle.set_status(SessionStatus.IDLE.value)
 
         if request.delivery_id:
-            self.bus.mark_completed(request.delivery_id)
+            self.bus.mark_completed(
+                request.delivery_id,
+                expected_attempt=getattr(request, "delivery_attempt", None),
+            )
         await self.notify_manager_completed(turn, output, final_result)
 
     # ---- tool loop -------------------------------------------------------
@@ -1148,7 +1151,11 @@ class ExecutionPipeline:
         )
         request = host._current_request
         if request is not None and request.delivery_id:
-            self.bus.requeue(request.delivery_id, f"预算暂停：{report.reason()}")
+            self.bus.requeue(
+                request.delivery_id,
+                f"预算暂停：{report.reason()}",
+                expected_attempt=getattr(request, "delivery_attempt", None),
+            )
         adapter = host._adapter
         if adapter is not None:
             asyncio.create_task(adapter.cancel())

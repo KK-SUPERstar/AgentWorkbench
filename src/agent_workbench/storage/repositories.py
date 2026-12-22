@@ -1479,40 +1479,80 @@ class DeliveryRepository:
             (delivery_id,),
         )
 
-    def mark_completed(self, delivery_id: str) -> None:
-        # 终态不可被覆盖：已 completed / cancelled 的投递不再改写。
-        self.db.execute(
+    @staticmethod
+    def _attempt_clause(expected_attempt: int | None) -> tuple[str, tuple[Any, ...]]:
+        if expected_attempt is None:
+            return "", ()
+        return " AND attempt_count=?", (int(expected_attempt),)
+
+    def mark_completed(
+        self, delivery_id: str, *, expected_attempt: int | None = None
+    ) -> bool:
+        # 终态不可被覆盖：已 completed / cancelled 的投递不再改写；attempt 条件用于
+        # 阻止超时/重启后旧执行实例晚到的完成回执覆盖新一轮 claim。
+        attempt_sql, attempt_params = self._attempt_clause(expected_attempt)
+        affected = self.db.execute_count(
             "UPDATE deliveries SET status='completed', completed_at=?, error=NULL "
-            "WHERE id=? AND status IN ('queued','claimed','running')",
-            (utc_now(), delivery_id),
+            "WHERE id=? AND status IN ('queued','claimed','running')" + attempt_sql,
+            (utc_now(), delivery_id, *attempt_params),
         )
+        return affected == 1
 
-    def mark_failed(self, delivery_id: str, error: str) -> None:
-        self.db.execute(
-            "UPDATE deliveries SET status='failed', completed_at=?, error=? WHERE id=?",
-            (utc_now(), error, delivery_id),
+    def mark_failed(
+        self,
+        delivery_id: str,
+        error: str,
+        *,
+        expected_attempt: int | None = None,
+    ) -> bool:
+        attempt_sql, attempt_params = self._attempt_clause(expected_attempt)
+        affected = self.db.execute_count(
+            "UPDATE deliveries SET status='failed', completed_at=?, error=? "
+            "WHERE id=? AND status IN ('queued','claimed','running','uncertain')"
+            + attempt_sql,
+            (utc_now(), error, delivery_id, *attempt_params),
         )
+        return affected == 1
 
-    def mark_uncertain(self, delivery_id: str, error: str) -> None:
-        self.db.execute(
-            "UPDATE deliveries SET status='uncertain', completed_at=?, error=? WHERE id=?",
-            (utc_now(), error, delivery_id),
+    def mark_uncertain(
+        self,
+        delivery_id: str,
+        error: str,
+        *,
+        expected_attempt: int | None = None,
+    ) -> bool:
+        attempt_sql, attempt_params = self._attempt_clause(expected_attempt)
+        affected = self.db.execute_count(
+            "UPDATE deliveries SET status='uncertain', completed_at=?, error=? "
+            "WHERE id=? AND status IN ('queued','claimed','running')" + attempt_sql,
+            (utc_now(), error, delivery_id, *attempt_params),
         )
+        return affected == 1
 
-    def requeue(self, delivery_id: str, note: str | None = None) -> bool:
+    def requeue(
+        self,
+        delivery_id: str,
+        note: str | None = None,
+        *,
+        expected_attempt: int | None = None,
+    ) -> bool:
         """Return a claimed/running delivery to the durable queue.
 
         Used for budget pauses and other pre-execution blocks. This is not a
         recovery action: the delivery never started a model turn.
         """
+        attempt_sql, attempt_params = self._attempt_clause(expected_attempt)
         with self.db.transaction() as conn:
             row = conn.execute("SELECT status FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
             if row is None or row["status"] not in ("claimed", "running"):
                 return False
-            conn.execute(
-                "UPDATE deliveries SET status='queued', claimed_at=NULL, completed_at=NULL, error=? WHERE id=?",
-                (note, delivery_id),
+            cursor = conn.execute(
+                "UPDATE deliveries SET status='queued', claimed_at=NULL, completed_at=NULL, error=? "
+                "WHERE id=? AND status IN ('claimed','running')" + attempt_sql,
+                (note, delivery_id, *attempt_params),
             )
+            if int(getattr(cursor, "rowcount", 0) or 0) != 1:
+                return False
         return True
 
     def list_by_task(self, task_id: str, limit: int = 500) -> list[Delivery]:

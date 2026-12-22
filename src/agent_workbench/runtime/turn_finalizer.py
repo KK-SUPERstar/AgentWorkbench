@@ -71,9 +71,16 @@ class TurnFinalizer:
         delivery_id = getattr(request, "delivery_id", None)
         if not delivery_id:
             return
+        expected_attempt = getattr(request, "delivery_attempt", None)
         if disposition == "requeue":
-            self.host.bus.requeue(delivery_id, message)
+            self.host.bus.requeue(
+                delivery_id, message, expected_attempt=expected_attempt
+            )
         elif disposition == "uncertain":
-            self.host.bus.mark_uncertain(delivery_id, message)
+            self.host.bus.mark_uncertain(
+                delivery_id, message, expected_attempt=expected_attempt
+            )
         else:
-            self.host.bus.mark_failed(delivery_id, message)
+            self.host.bus.mark_failed(
+                delivery_id, message, expected_attempt=expected_attempt
+            )

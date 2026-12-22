@@ -90,20 +90,58 @@ class DurableMessageBus:
     def mark_running(self, delivery_id: str) -> None:
         self.repo.deliveries.mark_running(delivery_id)
 
-    def mark_completed(self, delivery_id: str) -> None:
-        self.repo.deliveries.mark_completed(delivery_id)
-        self.event_bus.emit("delivery", None, status="completed", delivery_id=delivery_id)
+    def mark_completed(
+        self, delivery_id: str, *, expected_attempt: int | None = None
+    ) -> bool:
+        changed = self.repo.deliveries.mark_completed(
+            delivery_id, expected_attempt=expected_attempt
+        )
+        if changed:
+            self.event_bus.emit("delivery", None, status="completed", delivery_id=delivery_id)
+        return changed
 
-    def mark_failed(self, delivery_id: str, error: str) -> None:
-        self.repo.deliveries.mark_failed(delivery_id, error)
-        self.event_bus.emit("delivery", None, status="failed", delivery_id=delivery_id, error=error)
+    def mark_failed(
+        self,
+        delivery_id: str,
+        error: str,
+        *,
+        expected_attempt: int | None = None,
+    ) -> bool:
+        changed = self.repo.deliveries.mark_failed(
+            delivery_id, error, expected_attempt=expected_attempt
+        )
+        if changed:
+            self.event_bus.emit(
+                "delivery", None, status="failed", delivery_id=delivery_id, error=error
+            )
+        return changed
 
-    def mark_uncertain(self, delivery_id: str, error: str) -> None:
-        self.repo.deliveries.mark_uncertain(delivery_id, error)
-        self.event_bus.emit("delivery", None, status="uncertain", delivery_id=delivery_id, error=error)
+    def mark_uncertain(
+        self,
+        delivery_id: str,
+        error: str,
+        *,
+        expected_attempt: int | None = None,
+    ) -> bool:
+        changed = self.repo.deliveries.mark_uncertain(
+            delivery_id, error, expected_attempt=expected_attempt
+        )
+        if changed:
+            self.event_bus.emit(
+                "delivery", None, status="uncertain", delivery_id=delivery_id, error=error
+            )
+        return changed
 
-    def requeue(self, delivery_id: str, note: str | None = None) -> bool:
-        changed = self.repo.deliveries.requeue(delivery_id, note)
+    def requeue(
+        self,
+        delivery_id: str,
+        note: str | None = None,
+        *,
+        expected_attempt: int | None = None,
+    ) -> bool:
+        changed = self.repo.deliveries.requeue(
+            delivery_id, note, expected_attempt=expected_attempt
+        )
         if changed:
             self.event_bus.emit("delivery", None, status="requeued", delivery_id=delivery_id, note=note)
         return changed
