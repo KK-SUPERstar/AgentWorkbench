@@ -26,6 +26,9 @@ class SessionDeps:
     attachments_dir: Path
     # Hash of the final per-turn permission/deny/gate snapshot for audit.
     policy_hash: str = ""
+    # Runtime-owned agent/turn/assignment/revision identity. Tools must not
+    # accept model-provided values as a replacement for this object.
+    execution_identity: Any | None = None
     max_output_chars: int = 20_000
     default_command_timeout: float = 120.0
     collaboration: ActiveCollaboration | None = None

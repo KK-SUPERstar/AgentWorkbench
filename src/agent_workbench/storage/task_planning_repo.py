@@ -97,6 +97,10 @@ def _stage_event(row: sqlite3.Row) -> dict[str, Any]:
         "correlation_id": row["correlation_id"],
         "caused_by": row["caused_by"],
         "revision": row["revision"],
+        "turn_id": row["turn_id"] if "turn_id" in row.keys() else None,
+        "assignment_id": row["assignment_id"] if "assignment_id" in row.keys() else None,
+        "attempt_id": row["attempt_id"] if "attempt_id" in row.keys() else None,
+        "policy_hash": row["policy_hash"] if "policy_hash" in row.keys() else None,
         "payload": _loads(row["payload_json"], {}),
         "created_at": row["created_at"],
     }
@@ -495,6 +499,10 @@ class TaskPlanningRepository:
         correlation_id: str | None = None,
         caused_by: str | None = None,
         revision: int | None = None,
+        turn_id: str | None = None,
+        assignment_id: str | None = None,
+        attempt_id: str | None = None,
+        policy_hash: str | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
         now = created_at or utc_now()
@@ -503,19 +511,22 @@ class TaskPlanningRepository:
             """
             INSERT INTO stage_events(
                 id, event_id, stream_id, seq, kind, actor_session_id, actor_source,
-                correlation_id, caused_by, revision, payload_json, created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                correlation_id, caused_by, revision, payload_json, created_at,
+                turn_id, assignment_id, attempt_id, policy_hash
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 row_id, event_id, stream_id, int(seq), kind, actor_session_id, actor_source,
                 correlation_id, caused_by, revision, _dumps(payload), now,
+                turn_id, assignment_id, attempt_id, policy_hash,
             ),
         )
         return {
             "id": row_id, "event_id": event_id, "stream_id": stream_id, "seq": int(seq),
             "kind": kind, "actor_session_id": actor_session_id, "actor_source": actor_source,
             "correlation_id": correlation_id, "caused_by": caused_by, "revision": revision,
-            "payload": payload, "created_at": now,
+            "turn_id": turn_id, "assignment_id": assignment_id, "attempt_id": attempt_id,
+            "policy_hash": policy_hash, "payload": payload, "created_at": now,
         }
 
     # -- projections -------------------------------------------------------

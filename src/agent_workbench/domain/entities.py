@@ -223,6 +223,7 @@ class Turn:
     root_turn_id: str | None = None
     error: str | None = None
     usage: dict[str, Any] | None = None
+    execution_context: dict[str, Any] | None = None
     started_at: str | None = None
     finished_at: str | None = None
     created_at: str = field(default_factory=utc_now)

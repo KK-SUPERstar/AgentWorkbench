@@ -1530,6 +1530,9 @@ class TaskPlanningService:
         caused_by: str | None = None,
     ) -> dict[str, Any]:
         stream_id = f"task-{task_id}"
+        from agent_workbench.runtime.execution_identity import current_execution_identity
+
+        identity = current_execution_identity()
 
         def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
             self.repo.planning  # facade sanity
@@ -1578,6 +1581,10 @@ class TaskPlanningService:
                     correlation_id=spec.get("correlation_id"),
                     caused_by=spec.get("caused_by"),
                     revision=spec.get("revision"),
+                    turn_id=getattr(identity, "turn_id", None),
+                    assignment_id=getattr(identity, "assignment_id", None),
+                    attempt_id=getattr(identity, "attempt_id", None),
+                    policy_hash=getattr(identity, "policy_hash", None),
                 )
                 new_events.append(ev)
                 outcome = self._project_event(conn, ev)

@@ -26,6 +26,7 @@ from agent_workbench.domain.enums import MessageKind, MessageRole, SessionStatus
 from agent_workbench.messaging.conversations import ConversationStore
 from agent_workbench.providers.errors import build_catalog_error, classify, is_cancellation
 from agent_workbench.providers.retry import RequestInterrupted, RetryExhausted
+from agent_workbench.runtime.execution_identity import clear_execution_identity
 from agent_workbench.runtime.side_effects import SideEffectManager
 from agent_workbench.runtime.turn_errors import GuardBlockedError
 from agent_workbench.runtime.turn_finalizer import TurnFinalizer
@@ -189,6 +190,7 @@ class TurnLifecycle:
     def finish_completed(
         self, turn: Turn, usage: dict[str, Any], *, output_message_id: str | None = None,
     ) -> None:
+        clear_execution_identity()
         self.repo.turns.finish(turn.id, TurnStatus.COMPLETED.value, usage=usage)
         # 原文这里直接写 sessions.status（不发事件），随后 _run_agent 末尾
         # 还会再走一次 set_status(IDLE) 发事件。两次写入都要保留。
@@ -223,6 +225,7 @@ class TurnLifecycle:
 
     # ---- 5. 收尾（取消 / 异常 / 失败） -----------------------------------
     def finalize_cancelled(self, turn: Turn, request: Any) -> None:
+        clear_execution_identity()
         host = self.host
         finalizer = self.finalizer
         budget_stop = host._budget_stop
@@ -264,6 +267,7 @@ class TurnLifecycle:
         if turn.id in host._finalized_turn_ids:
             return
         host._finalized_turn_ids.add(turn.id)
+        clear_execution_identity()
         self._finalize_body(turn, request, exc)
 
     def _finalize_body(self, turn: Turn, request: Any, exc: BaseException) -> None:

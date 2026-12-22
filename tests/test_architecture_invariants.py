@@ -17,6 +17,12 @@ import pytest
 from agent_workbench.domain.entities import Collaboration, ModelConfig, Session, Task
 from agent_workbench.messaging.bus import DurableMessageBus
 from agent_workbench.runtime.events import EventBus
+from agent_workbench.runtime.execution_identity import (
+    bind_execution_identity,
+    current_execution_identity,
+    derive_execution_identity,
+    reset_execution_identity,
+)
 from agent_workbench.runtime.task_planning import StageStateError, TaskPlanningService
 from agent_workbench.runtime.turn_policy import (
     fail_closed_permissions,
@@ -172,6 +178,62 @@ def test_non_gate_adapters_cannot_accept_review_or_verifier_roles():
     ) is None
 
 
+def test_execution_identity_is_runtime_derived_and_persisted(tmp_path: Path):
+    ctx = _setup(tmp_path)
+    turn = ctx.repo.turns.create(
+        turn_id="turn-exec-1", session_id="s1", trigger="delivery", task_id="t1",
+        causation_id="stage-event:delivery:s2:r3", source_delivery_id="dlv-1",
+    )
+    identity = derive_execution_identity(
+        session=SimpleNamespace(id="s1", agent_id="agent-1"),
+        turn=turn,
+        policy_hash="policy-hash",
+        stage={"stage_id": "st1", "current_revision": 3},
+        gate_role="reviewer",
+        delivery_attempt=2,
+    )
+
+    assert identity.agent_id == "agent-1"
+    assert identity.run_id == identity.turn_id == "turn-exec-1"
+    assert identity.assignment_id == "stage-event:delivery:s2:r3"
+    assert identity.attempt_id == "turn-exec-1"
+    assert identity.revision == 3 and identity.delivery_attempt == 2
+
+    ctx.repo.turns.set_execution_context(turn.id, identity.to_dict())
+    loaded = ctx.repo.turns.get(turn.id)
+    assert loaded is not None and loaded.execution_context == identity.to_dict()
+
+    def _insert_stage_event(conn):
+        return ctx.repo.planning.insert_stage_event(
+            conn,
+            stream_id="task-t1",
+            seq=1,
+            event_id="sevt-identity-1",
+            kind="stage.updated",
+            payload={"stage_id": "st1"},
+            actor_session_id="s1",
+            turn_id=identity.turn_id,
+            assignment_id=identity.assignment_id,
+            attempt_id=identity.attempt_id,
+            policy_hash=identity.policy_hash,
+        )
+
+    stage_event = ctx.db.run_transaction(_insert_stage_event)
+    assert stage_event["turn_id"] == turn.id
+    assert stage_event["assignment_id"] == identity.assignment_id
+    reloaded_event = ctx.repo.planning.find_stage_event("sevt-identity-1")
+    assert reloaded_event is not None and reloaded_event["policy_hash"] == "policy-hash"
+
+    token = bind_execution_identity(identity)
+    try:
+        assert current_execution_identity() == identity
+        with pytest.raises(AttributeError):
+            identity.revision = 99  # type: ignore[misc]
+    finally:
+        reset_execution_identity(token)
+    assert current_execution_identity() is None
+
+
 # INV-06 / L2 ----------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -320,7 +382,7 @@ def test_migration_40_upgrades_version_39_and_preserves_outbox(tmp_path: Path):
 
     assert current_version(db) == 39
     result = apply_migrations(db)
-    assert result.from_version == 39 and result.applied == [40]
+    assert result.from_version == 39 and result.applied == [40, 41]
     row = db.query_one(
         "SELECT status, effect_type, attempts, available_at "
         "FROM event_outbox WHERE id='obx-old'"

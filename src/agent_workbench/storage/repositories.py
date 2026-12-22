@@ -172,6 +172,10 @@ def _turn(row: sqlite3.Row) -> Turn:
         root_turn_id=row["root_turn_id"] if "root_turn_id" in row.keys() else None,
         error=row["error"],
         usage=_loads(row["usage_json"], None),
+        execution_context=(
+            _loads(row["execution_context_json"], None)
+            if "execution_context_json" in row.keys() else None
+        ),
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         created_at=row["created_at"],
@@ -965,6 +969,14 @@ class TurnRepository:
         self.db.execute(
             "UPDATE turns SET status=?, usage_json=?, error=?, finished_at=? WHERE id=?",
             (status, _dumps(usage) if usage else None, error, utc_now(), turn_id),
+        )
+
+    def set_execution_context(self, turn_id: str, context: dict[str, Any]) -> None:
+        """Persist the Runtime-derived identity/policy snapshot for a turn."""
+
+        self.db.execute(
+            "UPDATE turns SET execution_context_json=? WHERE id=?",
+            (_dumps(context or {}), turn_id),
         )
 
     def mark_interrupted(self) -> int:

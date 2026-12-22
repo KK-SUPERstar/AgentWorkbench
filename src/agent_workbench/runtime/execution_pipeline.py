@@ -549,6 +549,10 @@ class ExecutionPipeline:
                 self.event_bus.emit(
                     "error", self.session_id, message=f"pinned facts 抽取失败：{redact(str(exc))}",
                 )
+        from agent_workbench.runtime.execution_identity import (
+            activate_turn_identity,
+            reset_execution_identity,
+        )
         from agent_workbench.runtime.turn_policy import policy_hash as compute_policy_hash
 
         effective_policy_hash = compute_policy_hash(
@@ -557,6 +561,18 @@ class ExecutionPipeline:
             gate_role=gate_role,
             adapter_type=getattr(session, "adapter_type", None),
         )
+        # Persist before model/tool execution so a crash leaves the exact
+        # runtime-derived policy and assignment binding for the turn.
+        execution_identity, identity_token = activate_turn_identity(
+            repo=self.repo,
+            request=request,
+            session=session,
+            turn=turn,
+            policy_hash=effective_policy_hash,
+            task_id=planning_task_id,
+            stage=verifier_stage,
+            gate_role=gate_role,
+        )
         deps = SessionDeps(
             session_id=session.id,
             session_name=session.name,
@@ -564,6 +580,7 @@ class ExecutionPipeline:
             permissions=effective_permissions,
             attachments_dir=attachments_dir(),
             policy_hash=effective_policy_hash,
+            execution_identity=execution_identity,
             max_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
             default_command_timeout=DEFAULT_COMMAND_TIMEOUT,
             collaboration=collaboration,
@@ -769,6 +786,7 @@ class ExecutionPipeline:
             raise
         finally:
             host._adapter = None
+            reset_execution_identity(identity_token)
         if host._guard_fatal is not None:
             raise GuardBlockedError(host._guard_fatal)
 

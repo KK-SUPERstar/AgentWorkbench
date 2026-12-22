@@ -1648,6 +1648,24 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON deliveries(causation_id) WHERE causation_id IS NOT NULL;
         COMMIT;
     """),
+    (
+        41,
+        """
+        BEGIN;
+        -- Runtime-derived execution identity for a worker turn.  These are
+        -- audit/projection columns; assignment lifecycle remains owned by the
+        -- stage/delivery state machines rather than a second registry.
+        ALTER TABLE turns ADD COLUMN execution_context_json TEXT;
+        ALTER TABLE stage_events ADD COLUMN turn_id TEXT;
+        ALTER TABLE stage_events ADD COLUMN assignment_id TEXT;
+        ALTER TABLE stage_events ADD COLUMN attempt_id TEXT;
+        ALTER TABLE stage_events ADD COLUMN policy_hash TEXT;
+        CREATE INDEX IF NOT EXISTS idx_stage_events_turn
+            ON stage_events(turn_id);
+        CREATE INDEX IF NOT EXISTS idx_stage_events_assignment
+            ON stage_events(assignment_id);
+        COMMIT;
+    """),
 ]
 
 
