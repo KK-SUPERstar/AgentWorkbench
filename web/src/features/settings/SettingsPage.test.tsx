@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ModelConfig } from '../../api/types'
 
@@ -6,7 +7,9 @@ const mocks = vi.hoisted(() => ({
   api: {
     updateModel: vi.fn(),
     saveModel: vi.fn(),
+    deleteModel: vi.fn(),
   },
+  modelRows: [] as ModelConfig[],
 }))
 
 vi.mock('../../api/endpoints', () => ({ api: mocks.api }))
@@ -19,13 +22,13 @@ vi.mock('../../api/queries', () => {
     useGuardEvents: () => data,
     useGuardSettings: () => data,
     useHarnessTools: () => data,
-    useModels: () => data,
+    useModels: () => ({ ...data, data: mocks.modelRows }),
     useSettings: () => data,
     useWebAccounts: () => data,
   }
 })
 
-import { ModelDialog } from './SettingsPage'
+import { ModelDialog, ModelsTab } from './SettingsPage'
 
 const model: ModelConfig = {
   id: 'm1',
@@ -45,6 +48,8 @@ describe('ModelDialog deep-thinking capability', () => {
   beforeEach(() => {
     mocks.api.updateModel.mockReset().mockResolvedValue({})
     mocks.api.saveModel.mockReset().mockResolvedValue({})
+    mocks.api.deleteModel.mockReset().mockResolvedValue({})
+    mocks.modelRows = []
   })
 
   it('submits existing params/capabilities with the toggled supports_thinking flag', async () => {
@@ -69,5 +74,31 @@ describe('ModelDialog deep-thinking capability', () => {
     expect(body.capabilities).toEqual({ custom_flag: true, supports_thinking: false })
     // api_key left empty must not be sent on edit.
     expect(body).not.toHaveProperty('api_key')
+  })
+})
+
+describe('ModelsTab delete feedback', () => {
+  beforeEach(() => {
+    mocks.api.updateModel.mockReset().mockResolvedValue({})
+    mocks.api.saveModel.mockReset().mockResolvedValue({})
+    mocks.api.deleteModel.mockReset()
+    mocks.modelRows = [model]
+  })
+
+  it('surfaces the backend reason when a referenced model cannot be deleted', async () => {
+    mocks.api.deleteModel.mockRejectedValue(new Error('模型仍被会话引用，不能删除'))
+    const queryClient = new QueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelsTab />
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('delete-model'))
+
+    await waitFor(() => expect(mocks.api.deleteModel).toHaveBeenCalledWith('m1'))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Reasoner')
+    expect(alert.textContent).toContain('模型仍被会话引用，不能删除')
   })
 })

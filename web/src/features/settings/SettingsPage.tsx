@@ -82,7 +82,7 @@ export function SettingsPage() {
   )
 }
 
-function ModelsTab() {
+export function ModelsTab() {
   const t = useT()
   const models = useModels(false)
   const queryClient = useQueryClient()
@@ -90,20 +90,34 @@ function ModelsTab() {
   const [creating, setCreating] = useState(false)
   const [probeTarget, setProbeTarget] = useState<ModelConfig | null>(null)
   const [probeResult, setProbeResult] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
 
   const rows = models.data ?? []
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: qk.models(false) })
   }
 
+  const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err))
+
   const toggleEnabled = async (model: ModelConfig) => {
-    await api.updateModel(model.id, { enabled: !model.enabled })
-    refresh()
+    setActionError(null)
+    try {
+      await api.updateModel(model.id, { enabled: !model.enabled })
+      refresh()
+    } catch (err) {
+      setActionError(t('settings.models.actionFailed', { message: errorText(err) }))
+    }
   }
 
   const remove = async (model: ModelConfig) => {
-    await api.deleteModel(model.id)
-    refresh()
+    setActionError(null)
+    try {
+      await api.deleteModel(model.id)
+      refresh()
+    } catch (err) {
+      const label = model.display_name || model.model_id || model.id
+      setActionError(`${label}：${t('settings.models.actionFailed', { message: errorText(err) })}`)
+    }
   }
 
   const probe = (model: ModelConfig) => {
@@ -146,6 +160,14 @@ function ModelsTab() {
           <Plus /> {t('settings.models.add')}
         </Button>
       </div>
+      {actionError ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-danger/40 bg-danger-dim px-3 py-2 text-xs text-danger"
+        >
+          {actionError}
+        </div>
+      ) : null}
       {rows.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-xs text-fg-subtle">
           {t('settings.models.empty')}
