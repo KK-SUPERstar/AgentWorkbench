@@ -128,3 +128,14 @@ Release 产物：`frontend\build\windows\x64\runner\Release\agent_workbench_ui.e
 - 兼容约束：无阶段投影任务走旧任务/群组/relay/D-1；有阶段投影的群组在 `group_ops.py` 跳过旧 relay；`done_criteria` 仅合流 artifact/review，不覆盖现有 D-1；`EventBus.emit` 调用必须过滤 payload 中的 `kind/session_id/event_id`，`test_task_planning.py` 有真实 EventBus 回归。
 - 群组成员业务角色 `role` 与阶段角色 `stage_roles` 正交：`role` 属于 `StructuredMemberIntent` 对象字段（后端注入 instructions / intent_ask），`EditGroupDialog` 在目标/范围/完成判据/交接规则之前提供显式输入行（`member-intent-role-<session_id>`）；`stage_roles`（producer/reviewer/verifier/auditor）仅作只读隔离元数据。
 - 验收要求：功能提交后用干净快照全量 `pytest`；真实库迁移前必须停服务并备份；仅显式设置基线锁/stages 才启用规划，不自动改旧任务。
+
+## 8. 群组成员级深度思考（2026-12-22）
+
+- 模型能力不新增表列/迁移：沿用 `model_configs.capabilities_json` 的 `supports_thinking`；设置页模型表单提供「支持深度思考」开关。`PUT /models/{id}` 按 `model_fields_set` 合并字段：`params`/`capabilities` 未传或传 `null` 保留原值，显式传 `{}` 才清空；`api_key` 未填保留原 `credential_ref` 并复用凭据槽位，避免保存模型时清空旧配置或产生孤儿密钥。
+- 能力判定三值：`model_supports_thinking(config)` 在无 session/model_config 时返回 `None`；`codex`/`web` 路由占位（provider 为 `codex`/`web` 或 `capabilities.route` 为 `native`/`web`）或未显式标记时返回 `False`；仅 `capabilities.supports_thinking is True` 返回 `True`。`resolve_member_thinking` 仅在配置 `high` 且模型支持时为 `high`，其余为 `off`，不支持时带 `downgraded_reason="model_unsupported"`。
+- 群组成员意图 `StructuredMemberIntent.thinking` 为二态 `off|high`（存 `agent_groups.member_intents_json`，不新增 Migration）。**行为变化：旧群组未设置 `thinking` 的成员现在按显式 `off` 执行，不再继承 `model_configs.params["thinking"]`；`params["thinking"]` 仅用于非群组会话。** 归一化时省略 `off`、只保留 `high`，因此旧成员意图内容哈希不变；成员意图 `intent_ref` 与 stage 的 `trigger_intent_ref`（来自事件 payload/事件 id）分离，`thinking` 变更不会中断已生成 stage 的引用。
+- 保存校验分级：`set_member_intents` 仅在成员已绑定模型且明确不支持时拒绝（API 400）；成员尚未建 session/未绑模型（`None`）允许先保存，运行期兜底。运行期不阻断 turn：降级为 `off`，`intent_audit_json` 写入 `thinking`（配置值）、`effective_thinking`（实际生效值）、`downgraded_reason`；审计生效值与模型实际参数一致。
+- `thinking_downgraded` 群组状态事件按 `(group.id, session.id)` 的配置/模型能力签名去重（仅配置或模型能力变化时重置），避免长对话每轮刷屏。
+- `adapters/pydantic_ai.py::usage_dict` 额外记录 `reasoning_tokens`（取 `Usage.output_reasoning_tokens`，缺失为 0）。Pydantic AI 2.77 的 usage 约定 `output_reasoning_tokens` 已包含在 `output_tokens` 内，任务预算 `total_tokens = input_tokens + output_tokens` 不再重复加 `reasoning_tokens`；使用其他 provider 或 Codex native 时需观察实际 `output_tokens` 与 `reasoning_tokens` 数值确认该包含关系。
+- Codex 原生适配器（provider `codex`/`capabilities.route="native"`）的 reasoning effort 由 Codex 自身配置（`codex.json` / Codex config）管理，不经过 Pydantic AI `ModelSettings.thinking`；成员意图的深度思考开关首版只作用于 Pydantic AI 路径，对 Codex 成员标记为不支持（保存 400 / 运行期降级），不会改动或误关 Codex 自身 reasoning 配置。
+- 前端：编辑群组每个成员增加深度思考开关（`member-thinking-<session_id>`；`true` 可勾选，`false`/`null` 禁用并分别提示模型不支持/未绑定模型），成员状态栏显示「深思 / Thinking」徽章，设置页模型对话框增加「支持深度思考」开关。测试见 `tests/test_member_thinking.py` 与前端 `SettingsPage.test.tsx` 等。
