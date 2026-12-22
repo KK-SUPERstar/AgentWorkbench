@@ -36,6 +36,7 @@ import { EditGroupDialog } from './EditGroupDialog'
 import { GroupComposer } from './GroupComposer'
 import { GroupMemberStatusRail } from './GroupMemberStatusRail'
 import { GroupRoutingDialog } from './GroupRoutingDialog'
+import { GroupTaskBoard } from './GroupTaskBoard'
 import { GroupTimeline } from './GroupTimeline'
 import { MemberManagerDialog } from './MemberManagerDialog'
 import {
@@ -85,6 +86,10 @@ export function GroupDetail({
   const group: Group | undefined = detailQuery.data ?? fallback
   const progress = progressQuery.data ?? progressOf(group)
   const members = orderedMembers(group)
+  const sessionNameMap = new Map(
+    members.map((member) => [member.session_id, member.name ?? member.session_id]),
+  )
+  const memberSessionIds = members.map((member) => member.session_id)
   const notices = noticesMap[groupId] ?? []
 
   let activeLive: { memberId: string; name: string; text: string; tools: number } | null = null
@@ -424,13 +429,22 @@ export function GroupDetail({
         ) : null}
       </header>
 
-      <div className="min-h-0 flex-1">
-        <GroupTimeline
-          messages={messagesQuery.data ?? []}
-          members={members}
-          live={activeLive}
-          isLoading={messagesQuery.isLoading}
-        />
+      <div className="flex min-h-0 flex-1 flex-col">
+        {group.task_id ? (
+          <GroupTaskBoard
+            taskId={group.task_id}
+            memberSessionIds={memberSessionIds}
+            sessionNameById={sessionNameMap}
+          />
+        ) : null}
+        <div className="min-h-0 flex-1">
+          <GroupTimeline
+            messages={messagesQuery.data ?? []}
+            members={members}
+            live={activeLive}
+            isLoading={messagesQuery.isLoading}
+          />
+        </div>
       </div>
 
       <GroupComposer group={group} running={Boolean(activeLive)} />
