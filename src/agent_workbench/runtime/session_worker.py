@@ -495,7 +495,6 @@ def _exception_chain(exc: BaseException, limit: int = 5) -> str:
     current: BaseException | None = exc
     seen: set[int] = set()
     while current is not None and len(parts) < limit and id(current) not in seen:
-        seen.add(id(current))
-        parts.append(f"{type(current).__name__}: {current}")
+        seen.add(id(current)); parts.append(f"{type(current).__name__}: {current}")
         current = current.__cause__ or current.__context__
     return redact(" <- ".join(parts))
