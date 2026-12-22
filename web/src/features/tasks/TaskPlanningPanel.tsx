@@ -69,6 +69,9 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
   const [rejectingBaseline, setRejectingBaseline] = useState(false)
   const [baselineRejectReason, setBaselineRejectReason] = useState('')
   const [noDiffItemIds, setNoDiffItemIds] = useState<string[]>([])
+  const [producerRole, setProducerRole] = useState('')
+  const [reviewerRole, setReviewerRole] = useState('')
+  const [verifierRole, setVerifierRole] = useState('')
 
   const [artifactStage, setArtifactStage] = useState<string | null>(null)
   const [artifactRef, setArtifactRef] = useState('')
@@ -190,7 +193,9 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
     [stageData?.stages],
   )
   const events = stageData?.events ?? []
-  const awaiting = stageList.find((stage) => stage.status === 'awaiting_review')
+  const awaiting = stageList.find(
+    (stage) => stage.status === 'awaiting_review' || stage.status === 'awaiting_verification',
+  )
   const reworking = stageList.find((stage) => stage.status === 'reworking')
   const escalated = stageList.find((stage) => stage.status === 'escalated' || stage.status === 'rejected')
 
@@ -233,7 +238,21 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
 
   const producerDefault = ownerSessionId || sessionIds[0] || ''
   const reviewerDefault = sessionIds.find((sid) => sid !== producerDefault) || ''
-  const canPlanStages = Boolean(producerDefault && reviewerDefault && reviewerDefault !== producerDefault)
+  const verifierDefault = sessionIds.find(
+    (sid) => sid !== producerDefault && sid !== reviewerDefault,
+  ) || ''
+  useEffect(() => {
+    setProducerRole(producerDefault)
+    setReviewerRole(reviewerDefault)
+    setVerifierRole(verifierDefault)
+  }, [taskId, producerDefault, reviewerDefault, verifierDefault])
+  const canPlanStages = Boolean(
+    producerRole && reviewerRole && verifierRole
+    && new Set([producerRole, reviewerRole, verifierRole]).size === 3
+    && sessionIds.includes(producerRole)
+    && sessionIds.includes(reviewerRole)
+    && sessionIds.includes(verifierRole),
+  )
   const sessionLabel = (sid?: string | null) => (sid ? sessionNameById.get(sid) ?? sid : '—')
 
   function beginEdit() {
@@ -775,8 +794,9 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
               onClick={() => void run(
                 () => api.setTaskStages(taskId, {
                   from_baseline: true,
-                  producer_session_id: producerDefault || null,
-                  reviewer_session_id: reviewerDefault || null,
+                  producer_session_id: producerRole || null,
+                  reviewer_session_id: reviewerRole || null,
+                  verifier_session_id: verifierRole || null,
                   no_diff_plan_item_ids: noDiffItemIds,
                 }),
                 t('planning.stageSaved'),
@@ -786,6 +806,49 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             </Button>
           ) : null}
         </div>
+        {!stageData?.has_stage_plan ? (
+          <div className="flex flex-wrap items-center gap-2 text-[10px] text-fg-subtle" data-testid="stage-role-selectors">
+            <label className="flex items-center gap-1">
+              <span>{t('planning.producer')}</span>
+              <select
+                aria-label={t('planning.producer')}
+                data-testid="stage-producer-role"
+                value={producerRole}
+                disabled={busy}
+                onChange={(event) => setProducerRole(event.target.value)}
+                className="rounded border border-border bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg"
+              >
+                {sessionIds.map((sid) => <option key={sid} value={sid}>{sessionLabel(sid)}</option>)}
+              </select>
+            </label>
+            <label className="flex items-center gap-1">
+              <span>{t('planning.reviewerA')}</span>
+              <select
+                aria-label={t('planning.reviewerA')}
+                data-testid="stage-reviewer-role"
+                value={reviewerRole}
+                disabled={busy}
+                onChange={(event) => setReviewerRole(event.target.value)}
+                className="rounded border border-border bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg"
+              >
+                {sessionIds.map((sid) => <option key={sid} value={sid}>{sessionLabel(sid)}</option>)}
+              </select>
+            </label>
+            <label className="flex items-center gap-1">
+              <span>{t('planning.verifierB')}</span>
+              <select
+                aria-label={t('planning.verifierB')}
+                data-testid="stage-verifier-role"
+                value={verifierRole}
+                disabled={busy}
+                onChange={(event) => setVerifierRole(event.target.value)}
+                className="rounded border border-border bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg"
+              >
+                {sessionIds.map((sid) => <option key={sid} value={sid}>{sessionLabel(sid)}</option>)}
+              </select>
+            </label>
+          </div>
+        ) : null}
         {!stageData?.has_stage_plan && !canPlanStages ? (
           <p
             data-testid="stage-role-required-hint"
@@ -966,8 +1029,23 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
             {stageList.map((stage) => {
               const activeProducer = stage.status === 'unlocked' || stage.status === 'in_progress' || stage.status === 'reworking'
               const canRecover = stage.status === 'escalated' || stage.status === 'rejected'
-              const latestReview = (stage.reviews ?? []).slice(-1)[0]
-              const latestVerification = (stage.verification_reports ?? []).slice(-1)[0]
+              const reviewList = stage.reviews ?? []
+              const reportList = stage.verification_reports ?? []
+              const threeRole = Boolean(stage.verifier_session_id)
+              const roleGate = (r: { gate_role?: string }) => r.gate_role ?? 'verifier'
+              const reviewerReview = threeRole
+                ? [...reviewList].reverse().find((r) => roleGate(r) === 'reviewer')
+                : undefined
+              const verifierReview = threeRole
+                ? [...reviewList].reverse().find((r) => roleGate(r) === 'verifier')
+                : [...reviewList].slice(-1)[0]
+              const latestReview = threeRole ? verifierReview : [...reviewList].slice(-1)[0]
+              const reviewerReport = threeRole
+                ? [...reportList].reverse().find((r) => roleGate(r) === 'reviewer')
+                : undefined
+              const latestVerification = threeRole
+                ? [...reportList].reverse().find((r) => roleGate(r) === 'verifier')
+                : [...reportList].slice(-1)[0]
               return (
                 <li key={stage.stage_id} className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2 px-3 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -981,7 +1059,12 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                     <Badge variant="neutral" className="text-[9px]">{t('planning.revision', { revision: stage.current_revision ?? 0 })}</Badge>
                     <span>{t('planning.attempt', { attempt: stage.attempt ?? 0, max: stage.max_rework ?? 0 })}</span>
                     <span>{t('planning.producer')}: {sessionLabel(stage.producer_session_id)}</span>
-                    <span>{t('planning.reviewer')}: {sessionLabel(stage.reviewer_session_id)}</span>
+                    <span>{t('planning.reviewerA')}: {sessionLabel(stage.reviewer_session_id)}</span>
+                    {stage.verifier_session_id ? (
+                      <span data-testid={`stage-verifier-${stage.stage_id}`}>
+                        {t('planning.verifierB')}: {sessionLabel(stage.verifier_session_id)}
+                      </span>
+                    ) : null}
                     {stage.substantive_change_required === false ? (
                       <Badge
                         variant="neutral"
@@ -991,8 +1074,10 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         {t('planning.noDiffStageBadge')}
                       </Badge>
                     ) : null}
-                    {stage.producer_session_id && stage.reviewer_session_id
-                      && stage.producer_session_id === stage.reviewer_session_id ? (
+                    {(() => {
+                      const ids = [stage.producer_session_id, stage.reviewer_session_id, stage.verifier_session_id]
+                        .filter((sid): sid is string => Boolean(sid))
+                      return ids.length >= 2 && new Set(ids).size !== ids.length ? (
                         <Badge
                           variant="danger"
                           data-testid={`stage-role-conflict-${stage.stage_id}`}
@@ -1000,7 +1085,8 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         >
                           {t('planning.roleConflict')}
                         </Badge>
-                      ) : null}
+                      ) : null
+                    })()}
                   </div>
                   {stage.depends_on && stage.depends_on.length > 0 ? (
                     <p className="text-[10px] text-fg-subtle">{t('planning.depends')}: {stage.depends_on.join(', ')}</p>
@@ -1020,9 +1106,24 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                       ))}
                     </div>
                   ) : null}
+                  {threeRole && reviewerReview ? (
+                    <p
+                      data-testid={`stage-reviewer-review-${stage.stage_id}`}
+                      className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[10px] text-fg-muted"
+                    >
+                      {t('planning.reviewerA')} · {reviewerReview.decision} · rev {reviewerReview.revision}
+                      {reviewerReview.actor ? ` · ${reviewerReview.actor}` : ''}
+                      {reviewReason(reviewerReview.feedback) ? ` · ${reviewReason(reviewerReview.feedback)}` : ''}
+                    </p>
+                  ) : null}
                   {latestReview ? (
-                    <p className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[10px] text-fg-muted">
+                    <p
+                      data-testid={`stage-review-${stage.stage_id}`}
+                      className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[10px] text-fg-muted"
+                    >
+                      {threeRole ? `${t('planning.verifierB')} · ` : ''}
                       {latestReview.decision} · rev {latestReview.revision}
+                      {latestReview.actor ? ` · ${latestReview.actor}` : ''}
                       {reviewReason(latestReview.feedback) ? ` · ${reviewReason(latestReview.feedback)}` : ''}
                     </p>
                   ) : null}
@@ -1039,16 +1140,54 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                       {stage.trigger_intent_ref ? ` · intent_ref: ${stage.trigger_intent_ref}` : ''}
                     </p>
                   ) : null}
+                  {threeRole && reviewerReport ? (
+                    <div
+                      data-testid={`stage-reviewer-report-${stage.stage_id}`}
+                      className="rounded-md border border-border bg-surface-1 px-2.5 py-2 text-[10px] text-fg-muted"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-fg">{t('planning.reviewerReport')}</span>
+                        <Badge variant={verificationDecisionTone(reviewerReport.decision)} className="text-[9px]">
+                          {reviewerReport.decision ?? '—'}
+                        </Badge>
+                        <Badge variant={reviewerReport.objective_passed ? 'success' : 'danger'} className="text-[9px]">
+                          {reviewerReport.objective_passed ? t('planning.objectivePassed') : t('planning.objectiveFailed')}
+                        </Badge>
+                        <span>rev {reviewerReport.revision ?? '?'}</span>
+                        {reviewerReport.actor_session_id ? (
+                          <span>{sessionLabel(reviewerReport.actor_session_id)}</span>
+                        ) : null}
+                        <span>checks: {(reviewerReport.checks ?? []).length}</span>
+                      </div>
+                      {reviewerReport.summary ? <p className="mt-1">{reviewerReport.summary}</p> : null}
+                      {(reviewerReport.checks ?? []).length > 0 ? (
+                        <ul className="mt-1 flex flex-col gap-0.5">
+                          {(reviewerReport.checks ?? []).map((check, idx) => (
+                            <li key={`${check.name ?? idx}`} className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono">{check.cmd || check.name}</span>
+                              <Badge variant={check.exit_code === 0 ? 'success' : 'danger'} className="text-[9px]">
+                                exit {check.exit_code}
+                              </Badge>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {latestVerification ? (
                     <div className="rounded-md border border-border bg-surface-1 px-2.5 py-2 text-[10px] text-fg-muted">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-medium text-fg">{t('planning.verificationReport')}</span>
+                        <span className="font-medium text-fg">
+                          {threeRole ? t('planning.verifierReport') : t('planning.verificationReport')}
+                        </span>
                         <Badge variant={verificationDecisionTone(latestVerification.decision)} className="text-[9px]">
                           {latestVerification.decision ?? '—'}
                         </Badge>
-                        <Badge variant={latestVerification.objective_passed ? 'success' : 'danger'} className="text-[9px]">
-                          {latestVerification.objective_passed ? t('planning.objectivePassed') : t('planning.objectiveFailed')}
-                        </Badge>
+                        {threeRole ? null : (
+                          <Badge variant={latestVerification.objective_passed ? 'success' : 'danger'} className="text-[9px]">
+                            {latestVerification.objective_passed ? t('planning.objectivePassed') : t('planning.objectiveFailed')}
+                          </Badge>
+                        )}
                         <span>rev {latestVerification.revision ?? '?'}</span>
                         {latestVerification.requested_decision && latestVerification.requested_decision !== latestVerification.decision ? (
                           <span>{t('planning.requestedDecision')}: {latestVerification.requested_decision}</span>
@@ -1172,7 +1311,7 @@ export function TaskPlanningPanel({ taskId, sessionIds, ownerSessionId, sessionN
                         {t('planning.submitArtifact')}
                       </Button>
                     ) : null}
-                    {stage.status === 'awaiting_review' ? (
+                    {stage.status === 'awaiting_review' || stage.status === 'awaiting_verification' ? (
                       <>
                         <Button size="sm" variant="default" disabled={busy} onClick={() => openDecision(stage, 'pass')}>
                           {t('planning.pass')}

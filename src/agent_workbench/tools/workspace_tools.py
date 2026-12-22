@@ -396,7 +396,10 @@ async def run_command(
         return _denied("run_command", push_denied)
     if not deps.permissions.get("terminal", False):
         verifier_allowed = (
-            bool(getattr(deps, "verifier_mode", False))
+            bool(
+                getattr(deps, "verifier_mode", False)
+                or getattr(deps, "reviewer_gate_mode", False)
+            )
             and validate_verifier_command(command) is None
         )
         if not verifier_allowed:

@@ -117,6 +117,9 @@ def _projection(row: sqlite3.Row) -> dict[str, Any]:
         "current_revision": int(row["current_revision"]),
         "producer_session_id": row["producer_session_id"],
         "reviewer_session_id": row["reviewer_session_id"],
+        "verifier_session_id": (
+            row["verifier_session_id"] if "verifier_session_id" in row.keys() else None
+        ),
         "exit_criteria": _loads(row["exit_criteria_json"], []),
         "depends_on": _loads(row["depends_on_json"], []),
         "baseline_paths": _loads(row["baseline_paths_json"], []),
@@ -133,6 +136,7 @@ def _verification_report(row: sqlite3.Row) -> dict[str, Any]:
         "task_id": row["task_id"],
         "stage_id": row["stage_id"],
         "revision": int(row["revision"]),
+        "gate_role": (row["gate_role"] if "gate_role" in row.keys() else "verifier"),
         "decision": row["decision"],
         "requested_decision": row["requested_decision"],
         "objective_passed": bool(row["objective_passed"]),
@@ -536,10 +540,10 @@ class TaskPlanningRepository:
             INSERT INTO stage_projection(
                 stage_id, task_id, plan_item_id, seq, title, status, attempt, reject_count,
                 max_rework, max_reject, current_revision, producer_session_id,
-                reviewer_session_id, exit_criteria_json, depends_on_json,
+                reviewer_session_id, verifier_session_id, exit_criteria_json, depends_on_json,
                 baseline_paths_json, baseline_commit,
                 rollback_to_stage_id, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(stage_id) DO UPDATE SET
                 task_id=excluded.task_id, plan_item_id=excluded.plan_item_id,
                 seq=excluded.seq, title=excluded.title, status=excluded.status,
@@ -548,6 +552,7 @@ class TaskPlanningRepository:
                 current_revision=excluded.current_revision,
                 producer_session_id=excluded.producer_session_id,
                 reviewer_session_id=excluded.reviewer_session_id,
+                verifier_session_id=excluded.verifier_session_id,
                 exit_criteria_json=excluded.exit_criteria_json,
                 depends_on_json=excluded.depends_on_json,
                 baseline_paths_json=excluded.baseline_paths_json,
@@ -561,6 +566,7 @@ class TaskPlanningRepository:
                 int(proj.get("reject_count", 0)), int(proj.get("max_rework", 2)),
                 int(proj.get("max_reject", 1)), int(proj.get("current_revision", 0)),
                 proj.get("producer_session_id"), proj.get("reviewer_session_id"),
+                proj.get("verifier_session_id"),
                 _dumps(proj.get("exit_criteria") or []), _dumps(proj.get("depends_on") or []),
                 _dumps(proj.get("baseline_paths") or []), proj.get("baseline_commit"),
                 proj.get("rollback_to_stage_id"), now,
@@ -609,17 +615,20 @@ class TaskPlanningRepository:
         feedback: dict[str, Any],
         actor: str,
         event_id: str,
+        gate_role: str = "verifier",
     ) -> None:
+        clean_gate = "reviewer" if gate_role == "reviewer" else "verifier"
         conn.execute(
             """
-            INSERT INTO stage_reviews(id, stage_id, revision, decision, feedback_json, actor, event_id, created_at)
-            VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(stage_id, revision) DO UPDATE SET
+            INSERT INTO stage_reviews(
+                id, stage_id, revision, gate_role, decision, feedback_json, actor, event_id, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(stage_id, revision, gate_role) DO UPDATE SET
                 decision=excluded.decision, feedback_json=excluded.feedback_json,
                 actor=excluded.actor, event_id=excluded.event_id, created_at=excluded.created_at
             """,
             (
-                new_id("srev"), stage_id, int(revision), decision, _dumps(feedback),
+                new_id("srev"), stage_id, int(revision), clean_gate, decision, _dumps(feedback),
                 actor, event_id, utc_now(),
             ),
         )
@@ -709,6 +718,7 @@ class TaskPlanningRepository:
             "task_id": report["task_id"],
             "stage_id": report["stage_id"],
             "revision": int(report["revision"]),
+            "gate_role": "reviewer" if report.get("gate_role") == "reviewer" else "verifier",
             "decision": report["decision"],
             "requested_decision": str(report.get("requested_decision") or report["decision"]),
             "objective_passed": bool(report.get("objective_passed")),
@@ -723,11 +733,11 @@ class TaskPlanningRepository:
         conn.execute(
             """
             INSERT INTO verification_reports(
-                id, task_id, stage_id, revision, decision, requested_decision,
+                id, task_id, stage_id, revision, gate_role, decision, requested_decision,
                 objective_passed, summary, checks_json, suggestions_json,
                 replay_json, report_json, actor_session_id, created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(stage_id, revision) DO UPDATE SET
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(stage_id, revision, gate_role) DO UPDATE SET
                 decision=excluded.decision, requested_decision=excluded.requested_decision,
                 objective_passed=excluded.objective_passed, summary=excluded.summary,
                 checks_json=excluded.checks_json, suggestions_json=excluded.suggestions_json,
@@ -736,7 +746,7 @@ class TaskPlanningRepository:
             """,
             (
                 record["id"], record["task_id"], record["stage_id"], record["revision"],
-                record["decision"], record["requested_decision"],
+                record["gate_role"], record["decision"], record["requested_decision"],
                 1 if record["objective_passed"] else 0, record["summary"],
                 _dumps(record["checks"]), _dumps(record["suggestions"]),
                 _dumps(record["replay"]), _dumps(record["report"]),
@@ -768,6 +778,9 @@ class TaskPlanningRepository:
         awaiting = int(self.db.scalar(
             "SELECT COUNT(*) FROM stage_projection WHERE status='awaiting_review'",
         ) or 0)
+        awaiting_verification = int(self.db.scalar(
+            "SELECT COUNT(*) FROM stage_projection WHERE status='awaiting_verification'",
+        ) or 0)
         events = int(self.db.scalar("SELECT COUNT(*) FROM stage_events") or 0)
         artifacts = int(self.db.scalar("SELECT COUNT(*) FROM stage_artifacts") or 0)
         escalations = int(self.db.scalar(
@@ -776,6 +789,7 @@ class TaskPlanningRepository:
         return {
             "events_total": events,
             "awaiting_review": awaiting,
+            "awaiting_verification": awaiting_verification,
             "artifacts_total": artifacts,
             "reviews_total": total,
             "pass_total": decisions.get("pass", 0),
@@ -856,11 +870,13 @@ class TaskPlanningRepository:
         for sid in old_ids:
             conn.execute("DELETE FROM stage_artifacts WHERE stage_id=?", (sid,))
             conn.execute("DELETE FROM stage_reviews WHERE stage_id=?", (sid,))
+            conn.execute("DELETE FROM verification_reports WHERE stage_id=?", (sid,))
 
     def stale_review_candidates(self) -> list[dict[str, Any]]:
         rows = self.db.query(
             "SELECT p.stage_id, p.task_id, p.current_revision, p.updated_at, t.constraints_json "
-            "FROM stage_projection p JOIN tasks t ON t.id=p.task_id WHERE p.status='awaiting_review'",
+            "FROM stage_projection p JOIN tasks t ON t.id=p.task_id "
+            "WHERE p.status IN ('awaiting_review','awaiting_verification')",
         )
         return [dict(r) for r in rows]
 

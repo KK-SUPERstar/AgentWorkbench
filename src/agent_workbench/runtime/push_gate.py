@@ -343,57 +343,151 @@ class PushGateService:
             rev = int(stage.get("current_revision") or 0)
             producer = str(stage.get("producer_session_id") or "") or None
             reviewer = str(stage.get("reviewer_session_id") or "") or None
+            verifier = str(stage.get("verifier_session_id") or "") or None
+            three_role = bool(verifier)
             if producer and reviewer and producer == reviewer:
                 add_reason(
                     "producer_equals_reviewer_or_verifier_config",
                     f"{sid}: 配置冲突：producer 与 reviewer/verifier 不能为同一会话（{producer}）",
                 )
-            reviews = [r for r in (stage.get("reviews") or []) if int(r.get("revision") or 0) == rev]
-            latest_review = reviews[-1] if reviews else None
-            if latest_review is None or latest_review.get("decision") != "pass":
-                add_reason(f"review_pass_missing:{sid}", f"{sid}: 缺少当前 revision 的 review pass")
-            else:
-                actor = str(latest_review.get("actor") or "")
-                if producer and actor == producer:
+            if three_role:
+                if producer and verifier == producer:
                     add_reason(
-                        "producer_equals_reviewer_legacy",
-                        f"{sid}: producer 自审不具权威（review actor=producer）",
+                        "producer_equals_verifier_config",
+                        f"{sid}: 配置冲突：producer 与 Verifier B 不能为同一会话（{producer}）",
                     )
+                if reviewer and verifier == reviewer:
+                    add_reason(
+                        "reviewer_equals_verifier_config",
+                        f"{sid}: 配置冲突：Reviewer A 与 Verifier B 不能为同一会话（{reviewer}）",
+                    )
+            reviews = [r for r in (stage.get("reviews") or []) if int(r.get("revision") or 0) == rev]
             reports = [
                 r for r in (stage.get("verification_reports") or [])
                 if int(r.get("revision") or 0) == rev
             ]
-            latest_report = reports[-1] if reports else None
-            if latest_report is None:
-                add_reason(f"verifier_report_missing:{sid}", f"{sid}: 缺少独立 verifier 报告")
+            if three_role:
+                reviewer_review = next(
+                    (r for r in reversed(reviews) if str(r.get("gate_role") or "verifier") == "reviewer"),
+                    None,
+                )
+                verifier_review = next(
+                    (r for r in reversed(reviews) if str(r.get("gate_role") or "verifier") == "verifier"),
+                    None,
+                )
+                if reviewer_review is None or reviewer_review.get("decision") != "pass":
+                    add_reason(f"reviewer_review_pass_missing:{sid}", f"{sid}: 缺少 Reviewer A 当前 revision 的 pass 签字")
+                else:
+                    actor = str(reviewer_review.get("actor") or "")
+                    if not reviewer or actor != reviewer or (producer and actor == producer):
+                        add_reason(
+                            "reviewer_actor_not_bound",
+                            f"{sid}: Reviewer A 签字必须由绑定的独立 reviewer 提交（actor={actor or 'missing'}）",
+                        )
+                if verifier_review is None or verifier_review.get("decision") != "pass":
+                    add_reason(f"verifier_review_pass_missing:{sid}", f"{sid}: 缺少 Verifier B 当前 revision 的 pass 签字")
+                else:
+                    actor = str(verifier_review.get("actor") or "")
+                    if not verifier or actor != verifier or (producer and actor == producer) or (reviewer and actor == reviewer):
+                        add_reason(
+                            "verifier_actor_not_bound",
+                            f"{sid}: Verifier B 签字必须由绑定的独立 verifier 提交（actor={actor or 'missing'}）",
+                        )
+                reviewer_report = next(
+                    (r for r in reversed(reports) if str(r.get("gate_role") or "verifier") == "reviewer"),
+                    None,
+                )
+                verifier_report = next(
+                    (r for r in reversed(reports) if str(r.get("gate_role") or "verifier") == "verifier"),
+                    None,
+                )
+                if reviewer_report is None:
+                    add_reason(f"reviewer_report_missing:{sid}", f"{sid}: 缺少 Reviewer A 测试/结论报告")
+                else:
+                    if reviewer_report.get("decision") != "pass" or not reviewer_report.get("objective_passed"):
+                        add_reason(
+                            f"reviewer_report_not_passed:{sid}",
+                            f"{sid}: Reviewer A 报告未 pass 或客观检查未通过",
+                        )
+                    if not reviewer_report.get("checks"):
+                        add_reason(f"reviewer_checks_missing:{sid}", f"{sid}: Reviewer A 报告缺少真实测试 check")
+                    r_actor = reviewer_report.get("actor_session_id")
+                    if not r_actor or (reviewer and r_actor != reviewer) or (producer and r_actor == producer):
+                        add_reason(
+                            "reviewer_report_actor_not_bound",
+                            f"{sid}: Reviewer A 报告 actor 未绑定到独立 reviewer",
+                        )
+                    failed_checks = [
+                        c.get("name") or c.get("cmd") or "check"
+                        for c in (reviewer_report.get("checks") or [])
+                        if int(c.get("exit_code", 1)) != 0
+                    ]
+                    if failed_checks:
+                        add_reason(
+                            f"objective_checks_failed:{sid}",
+                            f"{sid}: 客观检查失败：{', '.join(str(x) for x in failed_checks[:4])}",
+                        )
+                if verifier_report is None:
+                    add_reason(f"verifier_report_missing:{sid}", f"{sid}: 缺少 Verifier B 完成度验证报告")
+                else:
+                    if verifier_report.get("decision") != "pass":
+                        add_reason(
+                            f"verifier_report_not_passed:{sid}",
+                            f"{sid}: Verifier B 完成度报告未 pass",
+                        )
+                    if verifier_report.get("causal_passed") is not True:
+                        add_reason(
+                            f"verifier_causal_failed:{sid}",
+                            f"{sid}: Verifier B 因果/完成度检查未通过",
+                        )
+                    v_actor = verifier_report.get("actor_session_id")
+                    if not v_actor or (verifier and v_actor != verifier) or (producer and v_actor == producer) or (reviewer and v_actor == reviewer):
+                        add_reason(
+                            "verifier_actor_missing",
+                            f"{sid}: Verifier B 报告 actor 未绑定到独立 verifier",
+                        )
             else:
-                if latest_report.get("decision") != "pass" or not latest_report.get("objective_passed"):
-                    add_reason(
-                        f"verifier_report_not_passed:{sid}",
-                        f"{sid}: verifier 报告未 pass 或客观检查未通过",
-                    )
-                vactor = latest_report.get("actor_session_id")
-                if not vactor:
-                    add_reason(
-                        "verifier_actor_missing",
-                        f"{sid}: verifier 报告缺少 actor，无法确认独立性",
-                    )
-                elif producer and vactor == producer:
-                    add_reason(
-                        "producer_equals_verifier_legacy",
-                        f"{sid}: verifier 必须独立于 producer（producer_equals_verifier_legacy）",
-                    )
-                # 客观 exit code 权威：任一 check 非 0 不得 pass
-                failed_checks = [
-                    c.get("name") or c.get("cmd") or "check"
-                    for c in (latest_report.get("checks") or [])
-                    if int(c.get("exit_code", 1)) != 0
-                ]
-                if failed_checks:
-                    add_reason(
-                        f"objective_checks_failed:{sid}",
-                        f"{sid}: 客观检查失败：{', '.join(str(x) for x in failed_checks[:4])}",
-                    )
+                latest_review = reviews[-1] if reviews else None
+                if latest_review is None or latest_review.get("decision") != "pass":
+                    add_reason(f"review_pass_missing:{sid}", f"{sid}: 缺少当前 revision 的 review pass")
+                else:
+                    actor = str(latest_review.get("actor") or "")
+                    if producer and actor == producer:
+                        add_reason(
+                            "producer_equals_reviewer_legacy",
+                            f"{sid}: producer 自审不具权威（review actor=producer）",
+                        )
+                latest_report = reports[-1] if reports else None
+                if latest_report is None:
+                    add_reason(f"verifier_report_missing:{sid}", f"{sid}: 缺少独立 verifier 报告")
+                else:
+                    if latest_report.get("decision") != "pass" or not latest_report.get("objective_passed"):
+                        add_reason(
+                            f"verifier_report_not_passed:{sid}",
+                            f"{sid}: verifier 报告未 pass 或客观检查未通过",
+                        )
+                    vactor = latest_report.get("actor_session_id")
+                    if not vactor:
+                        add_reason(
+                            "verifier_actor_missing",
+                            f"{sid}: verifier 报告缺少 actor，无法确认独立性",
+                        )
+                    elif producer and vactor == producer:
+                        add_reason(
+                            "producer_equals_verifier_legacy",
+                            f"{sid}: verifier 必须独立于 producer（producer_equals_verifier_legacy）",
+                        )
+                    # 客观 exit code 权威：任一 check 非 0 不得 pass
+                    failed_checks = [
+                        c.get("name") or c.get("cmd") or "check"
+                        for c in (latest_report.get("checks") or [])
+                        if int(c.get("exit_code", 1)) != 0
+                    ]
+                    if failed_checks:
+                        add_reason(
+                            f"objective_checks_failed:{sid}",
+                            f"{sid}: 客观检查失败：{', '.join(str(x) for x in failed_checks[:4])}",
+                        )
 
             artifacts = [
                 a for a in (stage.get("artifacts") or [])

@@ -16,6 +16,13 @@ from pathlib import Path
 from typing import Any
 
 VERIFIER_TOOLS = frozenset({"read_file", "run_verification", "report_verification"})
+# 三角色模式下的两道独立关口工具集：
+# Reviewer A 跑测试、审 Worker 结论；Verifier B 不跑测试，只读事件/diff/报告审完成度。
+REVIEWER_GATE_TOOLS = frozenset({"read_file", "run_verification", "report_review"})
+COMPLETION_VERIFIER_TOOLS = frozenset({
+    "read_file", "list_files", "search_files", "search_code", "read_symbol",
+    "index_status", "git_status", "git_diff", "report_completion_review",
+})
 
 # Read-only audit/reviewer roles outside the bound verifier flow: read + git
 # inspection + whitelisted verification commands only. No write/patch/terminal.
@@ -258,23 +265,40 @@ def validate_stage_role_assignment(
     reviewer_session_id: str | None,
     allowed_session_ids: set[str] | None = None,
     require_reviewer: bool = False,
+    verifier_session_id: str | None = None,
+    require_verifier: bool = False,
 ) -> str | None:
     """Shared validation for stage role assignment (plan_stages / plan_stages_from_baseline).
 
-    - producer 与 reviewer/verifier 不能是同一 session（verifier 是 reviewer mode）；
-    - 若提供 ``allowed_session_ids``，producer/reviewer 必须存在且属于本任务/群组，
-      避免 plan_stages 写入悬空引用直到 review.requested 投递才失败。
+    - legacy 两角色：producer 与 reviewer/verifier 不能是同一 session（verifier 是 reviewer mode）；
+    - 三角色：producer / reviewer(A) / verifier(B) 必须三者互不相同，旧阶段无 verifier 继续兼容；
+    - 若提供 ``allowed_session_ids``，所有角色必须存在且属于本任务/群组。
     返回错误文本；合法返回 None（调用方转 PlanningError / ValueError）。
     """
     producer = str(producer_session_id or "").strip() or None
     reviewer = str(reviewer_session_id or "").strip() or None
+    verifier = str(verifier_session_id or "").strip() or None
     prefix = f"阶段 {stage_id} 的" if stage_id else ""
     if require_reviewer and not reviewer:
         return f"{prefix}需要独立的 reviewer/verifier 会话"
+    if require_verifier and not verifier:
+        return f"{prefix}需要独立的 verifier 会话（三角色模式）"
+    if verifier and not reviewer:
+        return f"{prefix}三角色模式必须先指定独立 reviewer 会话"
     if producer and reviewer and producer == reviewer:
         return (
-            f"{prefix} producer 与 reviewer/verifier 不能是同一会话（{producer}），"
+            f"{prefix} producer 与 reviewer 不能是同一会话（{producer}），"
             "请分配独立审阅会话"
+        )
+    if producer and verifier and producer == verifier:
+        return (
+            f"{prefix} producer 与 verifier 不能是同一会话（{producer}），"
+            "请分配独立验证会话"
+        )
+    if reviewer and verifier and reviewer == verifier:
+        return (
+            f"{prefix} reviewer 与 verifier 不能是同一会话（{reviewer}），"
+            "两道独立关口必须由不同审核员签字"
         )
     if allowed_session_ids is not None:
         allowed = {str(s) for s in allowed_session_ids}
@@ -282,6 +306,8 @@ def validate_stage_role_assignment(
             return f"{prefix} producer 会话不存在或不属于本任务/群组：{producer}"
         if reviewer and reviewer not in allowed:
             return f"{prefix} reviewer/verifier 会话不存在或不属于本任务/群组：{reviewer}"
+        if verifier and verifier not in allowed:
+            return f"{prefix} verifier 会话不存在或不属于本任务/群组：{verifier}"
     return None
 
 
@@ -315,9 +341,8 @@ def validate_stage_roles_policy(stage_roles: dict[str, Any] | None) -> str | Non
 def resolve_verifier_stage(stage_sync: dict[str, Any] | None, session_id: str) -> dict[str, Any] | None:
     """Pick the stage this session is bound to verify.
 
-    Runtime authority is ``stage_projection.reviewer_session_id``: verifier is a
-    specialized reviewer *mode*, not a separate session field. ``stage_roles`` in group
-    member policy is read-only role metadata and never grants verifier mode by itself.
+    Legacy 兼容入口：只返回 awaiting_review 中绑定的 reviewer 阶段（旧阶段 reviewer 兼任
+    verifier）。三角色模式请使用 :func:`resolve_stage_gate` 区分 reviewer / verifier 两道关口。
     """
     if not stage_sync:
         return None
@@ -329,6 +354,43 @@ def resolve_verifier_stage(stage_sync: dict[str, Any] | None, session_id: str) -
     ]
     awaiting.sort(key=lambda p: (int(p.get("seq") or 0), str(p.get("stage_id") or "")))
     return awaiting[0] if awaiting else None
+
+
+def resolve_stage_gate(
+    stage_sync: dict[str, Any] | None, session_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve a bound stage gate for this session.
+
+    Returns ``(stage, gate_role)`` where gate_role is:
+    - ``reviewer``: 三角色模式 Reviewer A（awaiting_review，跑测试审结论）；
+    - ``verifier``: 三角色模式 Verifier B（awaiting_verification，只读事件/diff/报告审完成度）；
+    - ``legacy``: 旧两角色阶段（reviewer 兼任 verifier，awaiting_review）。
+    """
+    if not stage_sync:
+        return None, None
+    stages = sorted(
+        stage_sync.get("stages") or [],
+        key=lambda p: (int(p.get("seq") or 0), str(p.get("stage_id") or "")),
+    )
+    for proj in stages:
+        producer = proj.get("producer_session_id")
+        if producer and producer == session_id:
+            continue
+        verifier = str(proj.get("verifier_session_id") or "").strip() or None
+        reviewer = proj.get("reviewer_session_id")
+        status = str(proj.get("status") or "")
+        if verifier:
+            if status == "awaiting_review" and reviewer == session_id:
+                return proj, "reviewer"
+            if (
+                status == "awaiting_verification"
+                and verifier == session_id
+                and reviewer != session_id
+            ):
+                return proj, "verifier"
+        elif status == "awaiting_review" and reviewer == session_id:
+            return proj, "legacy"
+    return None, None
 
 
 def enforce_objective_verdict(

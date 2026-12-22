@@ -160,8 +160,8 @@ function seed() {
 }
 
 function renderPanel(
-  sessionIds: string[] = ['s1', 's2'],
-  sessionNameById = new Map([['s1', 'Producer One'], ['s2', 'Reviewer Two']]),
+  sessionIds: string[] = ['s1', 's2', 's3'],
+  sessionNameById = new Map([['s1', 'Producer One'], ['s2', 'Reviewer Two'], ['s3', 'Verifier Three']]),
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
@@ -330,7 +330,7 @@ describe('TaskPlanningPanel', () => {
     }
     renderPanel(['s1'], new Map([['s1', 'Producer One']]))
     expect(screen.getByRole('button', { name: /按当前基线生成阶段计划/ })).toBeDisabled()
-    expect(screen.getByTestId('stage-role-required-hint')).toHaveTextContent('需要至少两个不同会话')
+    expect(screen.getByTestId('stage-role-required-hint')).toHaveTextContent('需要三个不同会话')
   })
 
   it('shows a role-conflict badge when producer equals reviewer/verifier', () => {

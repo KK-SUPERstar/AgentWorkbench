@@ -39,8 +39,8 @@ function renderBoard() {
     <QueryClientProvider client={queryClient}>
       <GroupTaskBoard
         taskId="task_1"
-        memberSessionIds={['sess_a', 'sess_b']}
-        sessionNameById={new Map([['sess_a', '执行员'], ['sess_b', '审阅员']])}
+        memberSessionIds={['sess_a', 'sess_b', 'sess_c']}
+        sessionNameById={new Map([['sess_a', '执行员'], ['sess_b', '审阅员'], ['sess_c', '验证员']])}
       />
     </QueryClientProvider>,
   )
@@ -101,6 +101,7 @@ describe('GroupTaskBoard', () => {
       from_baseline: true,
       producer_session_id: 'sess_a',
       reviewer_session_id: 'sess_b',
+      verifier_session_id: 'sess_c',
     }))
 
     mocks.stages = { stages, has_stage_plan: true, stream_version: 4, events: [{}, {}, {}, {}] }
@@ -108,8 +109,8 @@ describe('GroupTaskBoard', () => {
       <QueryClientProvider client={new QueryClient()}>
         <GroupTaskBoard
           taskId="task_1"
-          memberSessionIds={['sess_a', 'sess_b']}
-          sessionNameById={new Map([['sess_a', '执行员'], ['sess_b', '审阅员']])}
+          memberSessionIds={['sess_a', 'sess_b', 'sess_c']}
+          sessionNameById={new Map([['sess_a', '执行员'], ['sess_b', '审阅员'], ['sess_c', '验证员']])}
         />
       </QueryClientProvider>,
     )

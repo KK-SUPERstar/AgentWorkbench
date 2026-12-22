@@ -253,8 +253,10 @@ async def run_verification(
             "stdout": "", "stderr": "", "duration_ms": 0,
         })
     verifier_mode = bool(getattr(deps, "verifier_mode", False))
+    reviewer_gate_mode = bool(getattr(deps, "reviewer_gate_mode", False))
+    binding_mode = verifier_mode or reviewer_gate_mode
     audit_readonly = bool(getattr(deps, "audit_readonly", False))
-    readonly_verification = verifier_mode or audit_readonly
+    readonly_verification = binding_mode or audit_readonly
     if not deps.permissions.get("terminal", False) and not readonly_verification:
         return _json({
             "status": "denied", "tool": "run_verification",
@@ -264,7 +266,7 @@ async def run_verification(
     root = deps.workspace_root.resolve()
     expected_commit: str | None = None
     workspace_state: dict[str, Any] = {}
-    if verifier_mode:
+    if binding_mode:
         root_for_guard = deps.workspace_root.resolve() if deps.workspace_root else None
         expected_commit, workspace_state, guard_error = _verifier_commit_guard(deps, root_for_guard)
         if guard_error is not None:
@@ -332,12 +334,12 @@ async def run_verification(
     result["cwd"] = cwd
     result["detected_by"] = detected_by
     result["passed"] = result.get("exit_code") == 0
-    if verifier_mode:
+    if binding_mode:
         result["verified_commit"] = expected_commit
         result["workspace_head_at_verify"] = workspace_state.get("head")
         result["dirty"] = workspace_state.get("dirty")
         result["verification_binding"] = "commit" if expected_commit else "unbound"
-    if verifier_mode:
+    if binding_mode:
         checks = getattr(deps, "verifier_checks", None)
         if checks is not None:
             exit_code = result.get("exit_code")
@@ -444,6 +446,153 @@ async def report_verification(
         "decision": report.get("decision"),
         "requested_decision": report.get("requested_decision"),
         "objective_passed": report.get("objective_passed"),
+        "causal_passed": report.get("causal_passed"),
+        "causal_consistency": report.get("causal_consistency"),
+        "report": report,
+        "events": [e.get("kind") for e in events],
+        "derived": [d.get("kind") for d in (result.get("derived") or [])],
+    })
+
+
+async def report_review(
+    ctx: RunContext[SessionDeps],
+    decision: Literal["pass", "rework", "reject"],
+    summary: str = "",
+    suggestions: list[dict[str, str]] | None = None,
+    rollback_to_stage_id: str | None = None,
+    replan: bool = False,
+) -> str:
+    """Reviewer A（第一道关口）：跑测试并审核 Worker 结论。
+
+    只读 Reviewer A 专用：先调用 run_verification 跑基线/白名单检查，再调用本工具。
+    pass 只把阶段推进到 awaiting_verification，不会直接完成阶段；exit code 权威，
+    任一 check 失败时 pass 会被强制降级为 rework。rework 建议每条含
+    failed_criteria / reason / expected_change / scope_limit。reject 需提供
+    rollback_to_stage_id 或 replan=true。
+    """
+    deps = ctx.deps
+    if not getattr(deps, "reviewer_gate_mode", False):
+        return _json({"status": "denied", "tool": "report_review", "error": "仅 Reviewer A 角色可提交评审报告"})
+    if deps.planning is None or not deps.planning_task_id:
+        return _json({"status": "denied", "tool": "report_review", "error": "当前会话未绑定任务规划"})
+    stage_id = getattr(deps, "verifier_stage_id", None)
+    revision = getattr(deps, "verifier_revision", None)
+    if not stage_id or revision is None:
+        return _json({"status": "denied", "tool": "report_review", "error": "当前会话没有可评审的 Reviewer 阶段"})
+    root = deps.workspace_root.resolve() if deps.workspace_root else None
+    expected_commit, workspace_state, guard_error = _verifier_commit_guard(deps, root)
+    if guard_error is not None:
+        guard_error["tool"] = "report_review"
+        return _json(guard_error)
+    checks = list(getattr(deps, "verifier_checks", None) or [])
+    baseline_row = None
+    try:
+        baseline_row = deps.planning.repo.planning.get_stage_baseline(str(stage_id))
+    except Exception:  # noqa: BLE001
+        baseline_row = None
+    baseline_check = baseline_integrity_check(
+        baseline_row, deps.workspace_root, commit_sha=expected_commit,
+    )
+    if baseline_check is not None:
+        checks = [c for c in checks if c.get("name") != "baseline_tests"] + [baseline_check]
+    if not checks:
+        return _json({
+            "status": "error", "tool": "report_review",
+            "error": "尚未运行任何验证：请先调用 run_verification（至少基线/测试命令）",
+        })
+    from agent_workbench.domain.entities import utc_now
+
+    replay = {
+        "commit": expected_commit,
+        "env": {
+            "workspace_root": str(deps.workspace_root) if deps.workspace_root else None,
+            "session_id": deps.session_id,
+            "verified_at": utc_now(),
+            "verified_commit": expected_commit,
+            "workspace_head_at_verify": workspace_state.get("head"),
+            "dirty": workspace_state.get("dirty"),
+            "verification_binding": "commit" if expected_commit else "unbound",
+        },
+        "commands": [c.get("cmd") for c in checks if c.get("cmd")],
+        "baseline_commit": getattr(deps, "verifier_baseline_commit", None),
+        "verified_commit": expected_commit,
+        "workspace_head_at_verify": workspace_state.get("head"),
+        "dirty": workspace_state.get("dirty"),
+        "verification_binding": "commit" if expected_commit else "unbound",
+    }
+    try:
+        result = await deps.planning.report_review_async(
+            deps.planning_task_id, str(stage_id), int(revision),
+            requested_decision=decision, summary=summary or "",
+            checks=checks, suggestions=suggestions or [], replay=replay,
+            actor_session_id=deps.session_id,
+            rollback_to_stage_id=rollback_to_stage_id, replan=bool(replan),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _json({"status": "error", "tool": "report_review", "error": str(exc)})
+    report = result.get("verification_report") or {}
+    events = result.get("events") or []
+    return _json({
+        "status": "success",
+        "tool": "report_review",
+        "gate_role": "reviewer",
+        "decision": report.get("decision"),
+        "requested_decision": report.get("requested_decision"),
+        "objective_passed": report.get("objective_passed"),
+        "report": report,
+        "events": [e.get("kind") for e in events],
+        "derived": [d.get("kind") for d in (result.get("derived") or [])],
+        "message": (
+            "Reviewer A passed; stage is now awaiting independent Verifier B completion review."
+            if report.get("decision") == "pass" else "Reviewer A decision recorded."
+        ),
+    })
+
+
+async def report_completion_review(
+    ctx: RunContext[SessionDeps],
+    decision: Literal["pass", "rework", "reject"],
+    summary: str = "",
+    causal_consistency: dict[str, Any] | None = None,
+    suggestions: list[dict[str, str]] | None = None,
+    rollback_to_stage_id: str | None = None,
+    replan: bool = False,
+) -> str:
+    """Verifier B（第二道关口）：只读对照任务事件/diff/报告审“这一关是否真正完成”。
+
+    不跑测试（也没有 run_verification 工具）；依据 <causal-context> 事件切片、
+    artifact/commit diff、exit criteria 与 Reviewer A 报告独立签字。
+    causal_consistency 必填：{"responds_to_ask":{"ok":bool,"detail":str}}；
+    within_scope / intent_ref_correct / no_decision_conflict 由系统规则判定。
+    只有 Verifier B 的 pass 才让阶段 passed 并解锁下一关。
+    """
+    deps = ctx.deps
+    if not getattr(deps, "completion_verifier_mode", False):
+        return _json({"status": "denied", "tool": "report_completion_review", "error": "仅 Verifier B 角色可提交完成度验证报告"})
+    if deps.planning is None or not deps.planning_task_id:
+        return _json({"status": "denied", "tool": "report_completion_review", "error": "当前会话未绑定任务规划"})
+    stage_id = getattr(deps, "verifier_stage_id", None)
+    revision = getattr(deps, "verifier_revision", None)
+    if not stage_id or revision is None:
+        return _json({"status": "denied", "tool": "report_completion_review", "error": "当前会话没有可验证的 Verifier 阶段"})
+    try:
+        result = await deps.planning.report_completion_review_async(
+            deps.planning_task_id, str(stage_id), int(revision),
+            requested_decision=decision, summary=summary or "",
+            causal_consistency=causal_consistency, suggestions=suggestions or [],
+            actor_session_id=deps.session_id,
+            rollback_to_stage_id=rollback_to_stage_id, replan=bool(replan),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _json({"status": "error", "tool": "report_completion_review", "error": str(exc)})
+    report = result.get("verification_report") or {}
+    events = result.get("events") or []
+    return _json({
+        "status": "success",
+        "tool": "report_completion_review",
+        "gate_role": "verifier",
+        "decision": report.get("decision"),
+        "requested_decision": report.get("requested_decision"),
         "causal_passed": report.get("causal_passed"),
         "causal_consistency": report.get("causal_consistency"),
         "report": report,

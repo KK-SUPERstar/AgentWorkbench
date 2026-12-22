@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, ClipboardList, ListPlus, Pencil, PlayCircle } from 'lucide-react'
 import { api } from '../../api/endpoints'
@@ -72,7 +72,24 @@ export function GroupTaskBoard({ taskId, memberSessionIds, sessionNameById }: Pr
   }, [task.data?.owner_session_id, memberSessionIds])
   const producerDefault = task.data?.owner_session_id || sessionIds[0] || ''
   const reviewerDefault = sessionIds.find((sid) => sid !== producerDefault) || ''
-  const canPlanStages = Boolean(producerDefault && reviewerDefault)
+  const verifierDefault = sessionIds.find(
+    (sid) => sid !== producerDefault && sid !== reviewerDefault,
+  ) || ''
+  const [producerRole, setProducerRole] = useState(producerDefault)
+  const [reviewerRole, setReviewerRole] = useState(reviewerDefault)
+  const [verifierRole, setVerifierRole] = useState(verifierDefault)
+  useEffect(() => {
+    setProducerRole(producerDefault)
+    setReviewerRole(reviewerDefault)
+    setVerifierRole(verifierDefault)
+  }, [taskId, producerDefault, reviewerDefault, verifierDefault])
+  const canPlanStages = Boolean(
+    producerRole && reviewerRole && verifierRole
+    && new Set([producerRole, reviewerRole, verifierRole]).size === 3
+    && sessionIds.includes(producerRole)
+    && sessionIds.includes(reviewerRole)
+    && sessionIds.includes(verifierRole),
+  )
 
   const sessionLabel = (sid?: string | null) => {
     if (!sid) return '—'
@@ -111,7 +128,7 @@ export function GroupTaskBoard({ taskId, memberSessionIds, sessionNameById }: Pr
   }
 
   async function generateStages() {
-    if (!producerDefault || !reviewerDefault) {
+    if (!canPlanStages) {
       setError(t('group.taskboard.needReviewer'))
       return
     }
@@ -120,8 +137,9 @@ export function GroupTaskBoard({ taskId, memberSessionIds, sessionNameById }: Pr
     try {
       await api.setTaskStages(taskId, {
         from_baseline: true,
-        producer_session_id: producerDefault,
-        reviewer_session_id: reviewerDefault,
+        producer_session_id: producerRole,
+        reviewer_session_id: reviewerRole,
+        verifier_session_id: verifierRole,
       })
       await refresh()
       pushToast({ kind: 'success', title: t('group.taskboard.stagesSaved') })
@@ -214,6 +232,49 @@ export function GroupTaskBoard({ taskId, memberSessionIds, sessionNameById }: Pr
         {!collapsed ? (
           <>
             <p className="text-[10px] leading-relaxed text-fg-subtle">{t('group.taskboard.hint')}</p>
+            {rows.length > 0 && !hasStagePlan && !editing ? (
+              <div className="flex flex-wrap items-center gap-2 text-[10px] text-fg-subtle" data-testid="group-stage-roles">
+                <label className="flex items-center gap-1">
+                  <span>{t('planning.producer')}</span>
+                  <select
+                    aria-label={t('planning.producer')}
+                    data-testid="group-stage-producer"
+                    value={producerRole}
+                    disabled={busy}
+                    onChange={(event) => setProducerRole(event.target.value)}
+                    className="rounded border border-border bg-surface-2 px-1 py-0.5 text-[10px] text-fg"
+                  >
+                    {sessionIds.map((sid) => <option key={sid} value={sid}>{sessionLabel(sid)}</option>)}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1">
+                  <span>{t('planning.reviewerA')}</span>
+                  <select
+                    aria-label={t('planning.reviewerA')}
+                    data-testid="group-stage-reviewer"
+                    value={reviewerRole}
+                    disabled={busy}
+                    onChange={(event) => setReviewerRole(event.target.value)}
+                    className="rounded border border-border bg-surface-2 px-1 py-0.5 text-[10px] text-fg"
+                  >
+                    {sessionIds.map((sid) => <option key={sid} value={sid}>{sessionLabel(sid)}</option>)}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1">
+                  <span>{t('planning.verifierB')}</span>
+                  <select
+                    aria-label={t('planning.verifierB')}
+                    data-testid="group-stage-verifier"
+                    value={verifierRole}
+                    disabled={busy}
+                    onChange={(event) => setVerifierRole(event.target.value)}
+                    className="rounded border border-border bg-surface-2 px-1 py-0.5 text-[10px] text-fg"
+                  >
+                    {sessionIds.map((sid) => <option key={sid} value={sid}>{sessionLabel(sid)}</option>)}
+                  </select>
+                </label>
+              </div>
+            ) : null}
             {error ? (
               <div
                 role="alert"
@@ -322,8 +383,12 @@ function TaskTable({
         <tbody>
           {rows.map((row) => {
             const meta = STATUS_META[row.status]
-            const owner = row.producerSessionId || row.reviewerSessionId
-              ? `${sessionLabel(row.producerSessionId)} → ${sessionLabel(row.reviewerSessionId)}`
+            const owner = row.producerSessionId || row.reviewerSessionId || row.verifierSessionId
+              ? [
+                sessionLabel(row.producerSessionId),
+                sessionLabel(row.reviewerSessionId),
+                ...(row.verifierSessionId ? [sessionLabel(row.verifierSessionId)] : []),
+              ].join(' → ')
               : '—'
             return (
               <tr key={row.key} data-status={row.status} className="border-b border-border/60 last:border-0">

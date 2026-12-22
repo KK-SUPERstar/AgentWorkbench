@@ -17,6 +17,7 @@ export interface GroupTaskRow {
   rawStageStatus?: string
   producerSessionId?: string | null
   reviewerSessionId?: string | null
+  verifierSessionId?: string | null
 }
 
 const STATUS_WORD_RE = /^(?:已通过|通过|pass(?:ed)?|进行中|in[_ ]?progress|未执行|待执行|pending|阻塞|blocked|已完成|done|完成)$/i
@@ -81,7 +82,7 @@ export function taskStatusFromStage(status?: string | null, itemStatus?: string 
   if (status) {
     if (status === 'passed') return 'passed'
     if (status === 'rejected' || status === 'escalated' || status === 'rolled_back') return 'blocked'
-    if (status === 'unlocked' || status === 'in_progress' || status === 'reworking' || status === 'awaiting_review') {
+    if (status === 'unlocked' || status === 'in_progress' || status === 'reworking' || status === 'awaiting_review' || status === 'awaiting_verification') {
       return 'active'
     }
     if (status === 'pending') return 'pending'
@@ -140,6 +141,7 @@ export function buildGroupTaskRows(items: PlanItem[], stages: StageItem[]): Grou
       rawStageStatus: stage?.status,
       producerSessionId: stage?.producer_session_id ?? null,
       reviewerSessionId: stage?.reviewer_session_id ?? null,
+      verifierSessionId: stage?.verifier_session_id ?? null,
     }
   })
 
@@ -154,6 +156,7 @@ export function buildGroupTaskRows(items: PlanItem[], stages: StageItem[]): Grou
     rawStageStatus: stage.status,
     producerSessionId: stage.producer_session_id ?? null,
     reviewerSessionId: stage.reviewer_session_id ?? null,
+    verifierSessionId: stage.verifier_session_id ?? null,
   }))
 }
 

@@ -359,6 +359,7 @@ class TaskService(ServiceBase):
                 task_id,
                 producer_session_id=payload.get("producer_session_id"),
                 reviewer_session_id=payload.get("reviewer_session_id"),
+                verifier_session_id=payload.get("verifier_session_id"),
                 max_rework=int(payload.get("max_rework", 2)),
                 max_reject=int(payload.get("max_reject", 1)),
                 no_diff_plan_item_ids=list(payload.get("no_diff_plan_item_ids") or []),
@@ -394,6 +395,7 @@ class TaskService(ServiceBase):
             feedback=feedback,
             rollback_to_stage_id=payload.get("rollback_to_stage_id"),
             replan=bool(payload.get("replan", False)),
+            gate_role=payload.get("gate_role"),
             actor_session_id=actor_session_id, actor_source="human",
             expected_stream_version=payload.get("expected_stream_version"),
         )

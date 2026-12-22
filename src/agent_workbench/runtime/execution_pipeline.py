@@ -435,14 +435,19 @@ class ExecutionPipeline:
                 self.event_bus.emit(
                     "error", self.session_id, message=f"阶段上下文注入失败：{redact(str(exc))}",
                 )
-        verifier_stage: dict[str, Any] | None = None
+        gate_stage: dict[str, Any] | None = None
+        gate_role: str | None = None
         if stage_sync:
-            from agent_workbench.runtime.verification import resolve_verifier_stage
+            from agent_workbench.runtime.verification import resolve_stage_gate
 
-            verifier_stage = resolve_verifier_stage(stage_sync, session.id)
-        verifier_mode = verifier_stage is not None
+            gate_stage, gate_role = resolve_stage_gate(stage_sync, session.id)
+        verifier_stage = gate_stage if gate_role in ("legacy", "reviewer", "verifier") else None
+        verifier_mode = gate_role == "legacy"
+        reviewer_gate_mode = gate_role == "reviewer"
+        completion_verifier_mode = gate_role == "verifier"
+        bound_gate_mode = verifier_mode or reviewer_gate_mode or completion_verifier_mode
         plan_approver_mode = False
-        if not verifier_mode and planning_service is not None and planning_task_id:
+        if not bound_gate_mode and planning_service is not None and planning_task_id:
             try:
                 plan_approver_mode = bool(
                     planning_service.is_plan_baseline_approver(planning_task_id, session.id)
@@ -451,7 +456,7 @@ class ExecutionPipeline:
                 plan_approver_mode = False
         causal_slice: dict[str, Any] | None = None
         causal_context = ""
-        if verifier_mode and planning_service is not None and planning_task_id and verifier_stage:
+        if bound_gate_mode and planning_service is not None and planning_task_id and verifier_stage:
             try:
                 from agent_workbench.runtime.verification import render_causal_context
 
@@ -465,8 +470,9 @@ class ExecutionPipeline:
                     "error", self.session_id, message=f"因果一致性切片构建失败：{redact(str(exc))}",
                 )
         audit_readonly = False
-        if verifier_mode:
-            # 只读隔离：verifier 不继承写/终端权限；run_verification 通过自身白名单放行。
+        if bound_gate_mode:
+            # 只读隔离：Reviewer A / Verifier B / legacy verifier 不继承写或终端权限；
+            # run_verification 仅在 Reviewer A / legacy verifier 工具集中按白名单放行。
             effective_permissions = {"read": True, "write": False, "terminal": False}
             group_tool_policy = {
                 **(group_tool_policy or {}),
@@ -554,6 +560,9 @@ class ExecutionPipeline:
             planning_task_id=planning_task_id,
             stage_context=stage_context,
             verifier_mode=verifier_mode,
+            reviewer_gate_mode=reviewer_gate_mode,
+            completion_verifier_mode=completion_verifier_mode,
+            stage_gate_role=gate_role,
             verifier_stage_id=(verifier_stage or {}).get("stage_id"),
             verifier_revision=(verifier_stage or {}).get("current_revision"),
             verifier_baseline_commit=(verifier_stage or {}).get("baseline_commit"),

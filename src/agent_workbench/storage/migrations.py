@@ -1516,6 +1516,70 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE tool_calls ADD COLUMN grant_revoked_mid_turn INTEGER NOT NULL DEFAULT 0;
         CREATE INDEX idx_tool_calls_grant ON tool_calls(grant_id);
     """),
+    (
+        39,
+        """
+        -- 三角色/两道独立关口：producer -> reviewer(A: 测试与结论) -> verifier(B: 完成度事件审计)。
+        -- 旧阶段 verifier_session_id 为 NULL 时继续按 reviewer 兼任 verifier 的 legacy 模式。
+        ALTER TABLE stage_projection ADD COLUMN verifier_session_id TEXT;
+
+        -- stage_reviews / verification_reports 原 UNIQUE(stage_id, revision) 无法容纳
+        -- 同一 revision 两位审核人的独立签字；重建表并加入 gate_role 维度。
+        -- 旧记录统一回填 'verifier'，保持 legacy 单签行为不变。
+        CREATE TABLE stage_reviews_v39 (
+            id TEXT PRIMARY KEY,
+            stage_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            gate_role TEXT NOT NULL DEFAULT 'verifier'
+                CHECK(gate_role IN ('reviewer','verifier')),
+            decision TEXT NOT NULL CHECK(decision IN ('pass','rework','reject')),
+            feedback_json TEXT NOT NULL DEFAULT '{}',
+            actor TEXT NOT NULL DEFAULT '',
+            event_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(stage_id, revision, gate_role)
+        );
+        INSERT INTO stage_reviews_v39(
+            id, stage_id, revision, gate_role, decision, feedback_json, actor, event_id, created_at
+        )
+        SELECT id, stage_id, revision, 'verifier', decision, feedback_json, actor, event_id, created_at
+        FROM stage_reviews;
+        DROP TABLE stage_reviews;
+        ALTER TABLE stage_reviews_v39 RENAME TO stage_reviews;
+
+        CREATE TABLE verification_reports_v39 (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            stage_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            gate_role TEXT NOT NULL DEFAULT 'verifier'
+                CHECK(gate_role IN ('reviewer','verifier')),
+            decision TEXT NOT NULL CHECK(decision IN ('pass','rework','reject')),
+            requested_decision TEXT NOT NULL DEFAULT '',
+            objective_passed INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '',
+            checks_json TEXT NOT NULL DEFAULT '[]',
+            suggestions_json TEXT NOT NULL DEFAULT '[]',
+            replay_json TEXT NOT NULL DEFAULT '{}',
+            report_json TEXT NOT NULL DEFAULT '{}',
+            actor_session_id TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(stage_id, revision, gate_role)
+        );
+        INSERT INTO verification_reports_v39(
+            id, task_id, stage_id, revision, gate_role, decision, requested_decision,
+            objective_passed, summary, checks_json, suggestions_json, replay_json,
+            report_json, actor_session_id, created_at
+        )
+        SELECT id, task_id, stage_id, revision, 'verifier', decision, requested_decision,
+               objective_passed, summary, checks_json, suggestions_json, replay_json,
+               report_json, actor_session_id, created_at
+        FROM verification_reports;
+        DROP TABLE verification_reports;
+        ALTER TABLE verification_reports_v39 RENAME TO verification_reports;
+        CREATE INDEX idx_verification_reports_stage
+            ON verification_reports(stage_id, revision, gate_role);
+    """),
 ]
 
 

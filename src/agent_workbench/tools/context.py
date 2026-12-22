@@ -70,8 +70,12 @@ class SessionDeps:
     planning: Any | None = None
     planning_task_id: str | None = None
     stage_context: str = ""
-    # Verifier 角色（reviewer 专门化）：只读工具集 + 白名单验证 + 结构化报告。
+    # Verifier 角色（legacy：reviewer 兼任 verifier）：只读工具集 + 白名单验证 + 结构化报告。
     verifier_mode: bool = False
+    # 三角色两道关口：Reviewer A（跑测试审结论）与 Verifier B（只读审完成度，不跑测试）。
+    reviewer_gate_mode: bool = False
+    completion_verifier_mode: bool = False
+    stage_gate_role: str | None = None
     verifier_stage_id: str | None = None
     verifier_revision: int | None = None
     verifier_checks: list[dict[str, Any]] = field(default_factory=list)

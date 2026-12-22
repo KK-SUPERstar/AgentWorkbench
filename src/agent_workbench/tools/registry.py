@@ -61,6 +61,8 @@ class ToolSpec:
     requires_group: bool = False
     requires_planning: bool = False
     verifier_only: bool = False
+    reviewer_gate_only: bool = False
+    completion_verifier_only: bool = False
     capability: str = "workspace"
     summary: str = ""
     source: str = "local"
@@ -172,20 +174,36 @@ class ToolRegistry:
         group_mode: bool = False,
         planning_mode: bool = False,
         verifier_mode: bool = False,
+        reviewer_gate_mode: bool = False,
+        completion_verifier_mode: bool = False,
         audit_only: bool = False,
     ) -> list[ToolSpec]:
         """Resolve the specs a session may use, mirroring the old inline gates."""
-        from agent_workbench.runtime.verification import READONLY_AUDIT_TOOLS, VERIFIER_TOOLS
+        from agent_workbench.runtime.verification import (
+            COMPLETION_VERIFIER_TOOLS,
+            READONLY_AUDIT_TOOLS,
+            REVIEWER_GATE_TOOLS,
+            VERIFIER_TOOLS,
+        )
 
+        bound_gate_mode = verifier_mode or reviewer_gate_mode or completion_verifier_mode
         selected: list[ToolSpec] = []
         for spec in self._specs.values():
             if not spec.executable:
                 continue
             if spec.verifier_only and not verifier_mode:
                 continue
+            if spec.reviewer_gate_only and not reviewer_gate_mode:
+                continue
+            if spec.completion_verifier_only and not completion_verifier_mode:
+                continue
             if verifier_mode and spec.name not in VERIFIER_TOOLS:
                 continue
-            if audit_only and not verifier_mode and spec.name not in READONLY_AUDIT_TOOLS:
+            if reviewer_gate_mode and spec.name not in REVIEWER_GATE_TOOLS:
+                continue
+            if completion_verifier_mode and spec.name not in COMPLETION_VERIFIER_TOOLS:
+                continue
+            if audit_only and not bound_gate_mode and spec.name not in READONLY_AUDIT_TOOLS:
                 continue
             if spec.requires_group and not group_mode:
                 continue
@@ -196,7 +214,7 @@ class ToolRegistry:
             if spec.permission is not None:
                 if workspace is None:
                     continue
-                verifier_whitelisted = (verifier_mode or audit_only) and spec.name == "run_verification"
+                verifier_whitelisted = (bound_gate_mode or audit_only) and spec.name == "run_verification"
                 if not verifier_whitelisted and not session.permissions.get(spec.permission, False):
                     continue
             if not tool_allowed(session, spec.name):
@@ -265,6 +283,8 @@ def build_default_registry() -> ToolRegistry:
     from agent_workbench.tools.meta_tools import (
         ask_user,
         budget_self_check,
+        report_completion_review,
+        report_review,
         report_verification,
         run_verification,
     )
@@ -395,7 +415,19 @@ def build_default_registry() -> ToolRegistry:
             name="report_verification", func=report_verification, permission=None,
             requires_planning=True, verifier_only=True, side_effect=True,
             timeout_s=None, capability="task_planning",
-            summary="Submit a verifier verification_report (objective exit-code verdict) to review.decided.",
+            summary="Submit a legacy combined verifier verification_report to review.decided.",
+        ),
+        ToolSpec(
+            name="report_review", func=report_review, permission=None,
+            requires_planning=True, reviewer_gate_only=True, side_effect=True,
+            timeout_s=None, capability="task_planning",
+            summary="Reviewer A gate: submit test/conclusion review (pass advances to Verifier B).",
+        ),
+        ToolSpec(
+            name="report_completion_review", func=report_completion_review, permission=None,
+            requires_planning=True, completion_verifier_only=True, side_effect=True,
+            timeout_s=None, capability="task_planning",
+            summary="Verifier B gate: read-only completion audit against stage events and diff (no test rerun).",
         ),
         # ---- Phase 1a：结构化权限申请（申请本身只读，不授予权限）---------------
         ToolSpec(

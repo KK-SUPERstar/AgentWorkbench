@@ -78,7 +78,7 @@ Web 界面只管理 API 创建的 Agent（`adapter_type=pydantic_ai`）；Codex/
 | 业务角色 `role` | 成员意图编辑区第一行「业务角色」 | 人设与视角，例如「架构师 / 产品经理」；注入模型 instructions 和本轮 ask | 否，纯提示性自由文本（trim，最长 2000 字符） |
 | 阶段角色 `stage_roles` | 右侧阶段角色下拉（Producer / Reviewer / Verifier / Auditor） | 只读隔离、门禁角色元数据；实际 stage 绑定仍以阶段计划为准 | 是，用于只读隔离/冲突校验 |
 
-业务角色只是告诉模型「你是谁、从什么视角看」；真正决定权限与审核关系的是阶段计划里的 `producer_session_id` / `reviewer_session_id` 与 `stage_roles`。两者不需要填成同一个值。
+业务角色只是告诉模型「你是谁、从什么视角看」；真正决定权限与审核关系的是阶段计划里的 `producer_session_id` / `reviewer_session_id` / `verifier_session_id` 与 `stage_roles`。新阶段要求三者互不相同（Worker、审核员 A、审核员 B）；旧阶段 `verifier_session_id` 为空继续兼容两角色模式。两者不需要填成同一个值。
 
 成员意图其余字段：`goal`（目标）、`scope`（范围与边界）、`done_criteria`（完成判据）、`handoff_rule`（交接规则）。修改业务角色不会清空其他字段。
 
@@ -143,7 +143,8 @@ Web 界面只管理 API 创建的 Agent（`adapter_type=pydantic_ai`）；Codex/
 
 - 只有 approved 基线才能生成 stage；**生成由人在 UI/API 手动触发**，幂等（已存在阶段计划时重复生成会报错）。
 - 每个 plan item 对应一个 stage；`stage.plan_item_id` 是稳定引用；`exit_criteria` 在生成时快照，之后修改计划条目不会改已生成 stage 的审核标准。
-- stage 流程：producer 提交 artifact（可请求审核）→ 独立 verifier 检查 → pass / rework / reject；rework 返回 producer 修改后重新提交。
+- stage 流程（三角色 / 两道独立关口）：Worker(producer) 提交 artifact → 审核员 A（Reviewer，跑基线/白名单测试并审 Worker 结论，`report_review`）→ 审核员 B（Verifier，只读对照 stage events/commit diff/exit criteria/审核员 A 报告审完成度，`report_completion_review`，不重复跑测试）；任一否决回 producer，两道都 pass 才 `passed` 并解锁下一关。
+- 旧两角色阶段（生成时未绑定 `verifier_session_id`）继续兼容 reviewer 兼任 verifier 的单关口模式与 `report_verification`。
 - `substantive_change_required=false` 可用于确认/审核类 stage（由规划者显式指定，producer 不能自报）。
 - push 门禁通过后可手动 push；`auto_push_on_pass` 默认关闭，开启后才自动 push；失败会回落为末阶段 rework 并留事件，修复后可重试。
 
@@ -175,6 +176,6 @@ Web 界面只管理 API 创建的 Agent（`adapter_type=pydantic_ai`）；Codex/
 | 写权限无法开启 | 会话未绑定工作区；先选择项目目录 |
 | Agent 提案一直 pending | 查看审批策略：默认 `human_only` 需人批；`agent_reviewer` 检查是否指定了合法只读审批者 |
 | Agent 审批者无法调用 `decide_task_baseline` | 仅当策略为 `agent_reviewer`、当前会话是指定审批者、基线 pending 且未被 escalate 时可用 |
-| 「生成阶段计划」不可用 | 基线未批准 / pending / rejected，或当前无可用 producer + reviewer（producer ≠ reviewer） |
+| 「生成阶段计划」不可用 | 基线未批准 / pending / rejected，或当前无可用三角色（Worker、审核员 A、审核员 B 三者互不相同） |
 | 自动化 push 没发生 | `auto_push_on_pass` 默认关闭，或 push 门禁未通过（看时间线 `gate.blocked` 原因） |
 | 需要恢复被中断的执行 | 按界面提示人工核验 `uncertain` 外部副作用；不会自动重放，确认后再接受/放弃/强制重排队 |

@@ -425,6 +425,7 @@ export interface StageReview {
   id?: string
   stage_id?: string
   revision?: number
+  gate_role?: 'reviewer' | 'verifier' | string
   decision?: string
   feedback?: Json | string
   actor?: string
@@ -492,6 +493,7 @@ export interface StageVerificationReport {
   id?: string
   stage_id?: string
   revision?: number
+  gate_role?: 'reviewer' | 'verifier' | string
   decision?: string
   requested_decision?: string
   objective_passed?: boolean
@@ -520,6 +522,7 @@ export interface StageItem {
   current_revision?: number
   producer_session_id?: string | null
   reviewer_session_id?: string | null
+  verifier_session_id?: string | null
   exit_criteria?: string[]
   scope_paths?: string[]
   scope_limit?: string
