@@ -15,7 +15,18 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Phase 1a minimal console: pending/escalated queue + grants/revoke + legacy hint. */
+function requestScope(request: PermissionRequest | PermissionGrant): unknown {
+  return request.scope ?? request.scope_json ?? null
+}
+
+function scopePaths(scope: unknown): string[] {
+  if (!scope || typeof scope !== 'object') return []
+  const raw = (scope as { paths?: unknown }).paths
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => String(item)).filter((item) => item.trim().length > 0)
+}
+
+/** Phase 1b console: request form (scope paths), approval queue + scoped grants/revoke. */
 export function PermissionsPage() {
   const t = useT()
   const queryClient = useQueryClient()
@@ -23,6 +34,11 @@ export function PermissionsPage() {
   const [revokeReasons, setRevokeReasons] = useState<Record<string, string>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [newSessionId, setNewSessionId] = useState('')
+  const [newPermission, setNewPermission] = useState('write')
+  const [newReason, setNewReason] = useState('')
+  const [newPaths, setNewPaths] = useState('')
+  const [submitting, setSubmitting] = useState(false)
 
   const requestsQuery = useQuery({
     queryKey: qk.permissionRequests(QUEUE_STATUS),
@@ -80,6 +96,37 @@ export function PermissionsPage() {
     }
   }
 
+  const submitRequest = async () => {
+    const sessionId = newSessionId.trim()
+    const reason = newReason.trim()
+    if (!sessionId || !newPermission || !reason) {
+      setError(t('permissions.requestRequired'))
+      return
+    }
+    const paths = newPaths
+      .split(/[\n,]+/)
+      .map((value) => value.trim())
+      .filter(Boolean)
+    setSubmitting(true)
+    setError(null)
+    try {
+      await api.createPermissionRequest({
+        requester_session_id: sessionId,
+        permission: newPermission,
+        reason,
+        ...(paths.length ? { scope: { paths } } : {}),
+      })
+      setNewSessionId('')
+      setNewReason('')
+      setNewPaths('')
+      await refresh()
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const revoke = async (grant: PermissionGrant) => {
     setBusyId(grant.id)
     setError(null)
@@ -119,11 +166,15 @@ export function PermissionsPage() {
           {t('permissions.escalatedNote')}: {request.decision_reason}
         </div>
       ) : null}
-      {request.scope_json ? (
+      {requestScope(request) ? (
         <div className="break-all text-[var(--font-size-xs)] text-fg-muted">
-          {t('permissions.scopeRecordedOnly')}: {JSON.stringify(request.scope_json)}
+          {t('permissions.scope')}: {scopePaths(requestScope(request)).join(', ') || t('permissions.scopeWholeWorkspace')}
         </div>
-      ) : null}
+      ) : (
+        <div className="text-[var(--font-size-xs)] text-fg-muted">
+          {t('permissions.scope')}: {t('permissions.scopeWholeWorkspace')}
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <Input
           value={reasons[request.id] ?? ''}
@@ -201,6 +252,47 @@ export function PermissionsPage() {
         </div>
 
         <Panel className="space-y-3 p-4">
+          <SectionTitle hint={t('permissions.requestHint')}>
+            {t('permissions.requestTitle')}
+          </SectionTitle>
+          <div className="grid gap-2 md:grid-cols-2">
+            <Input
+              aria-label={t('permissions.requesterSessionId')}
+              value={newSessionId}
+              onChange={(event) => setNewSessionId(event.target.value)}
+              placeholder={t('permissions.requesterSessionId')}
+            />
+            <select
+              aria-label={t('permissions.permission')}
+              value={newPermission}
+              onChange={(event) => setNewPermission(event.target.value)}
+              className="h-9 rounded-md border border-border bg-surface px-3 text-[var(--font-size-sm)] text-fg"
+            >
+              <option value="write">write</option>
+              <option value="terminal">terminal</option>
+              <option value="dangerous">dangerous</option>
+            </select>
+            <Input
+              aria-label={t('permissions.reason')}
+              value={newReason}
+              onChange={(event) => setNewReason(event.target.value)}
+              placeholder={t('permissions.reason')}
+            />
+            <Input
+              aria-label={t('permissions.scopePaths')}
+              value={newPaths}
+              onChange={(event) => setNewPaths(event.target.value)}
+              placeholder={t('permissions.scopePathsPlaceholder')}
+            />
+          </div>
+          <div className="flex justify-end">
+            <Button size="sm" disabled={submitting} onClick={() => void submitRequest()}>
+              {t('permissions.submitRequest')}
+            </Button>
+          </div>
+        </Panel>
+
+        <Panel className="space-y-3 p-4">
           <SectionTitle hint={t('permissions.grantsHint', { count: grants.length })}>
             {t('permissions.grants')}
           </SectionTitle>
@@ -211,22 +303,33 @@ export function PermissionsPage() {
           ) : (
             grants.map((grant) => {
               const revoked = Boolean(grant.revoked_at)
+              const expired = Boolean(grant.expired)
               const legacy = Boolean(grant.legacy_broad_grant)
+              const paths = scopePaths(requestScope(grant))
               return (
                 <div key={grant.id} className="space-y-2 rounded-lg border border-border bg-surface-2 p-3">
                   <div className="flex flex-wrap items-center gap-2 text-[var(--font-size-sm)]">
                     <span className="font-semibold text-fg">{grant.permission}</span>
                     <Badge variant="neutral">{grant.risk_tier ?? 'high'}</Badge>
+                    <Badge variant={paths.length ? 'info' : 'neutral'}>
+                      {paths.length ? t('permissions.scopedGrant') : t('permissions.scopeWholeWorkspace')}
+                    </Badge>
                     {legacy ? (
                       <Badge variant="warning">{t('permissions.legacyBroadGrant')}</Badge>
                     ) : null}
                     {revoked ? <Badge variant="danger">{t('permissions.revoked')}</Badge> : null}
+                    {expired && !revoked ? (
+                      <Badge variant="danger">{t('permissions.expired')}</Badge>
+                    ) : null}
                     <span className="text-fg-muted">
                       {t('permissions.session')}: {grant.session_id}
                     </span>
                     <span className="text-fg-subtle">
                       {t('permissions.grantedBy')}: {grant.granted_by ?? '—'}
                     </span>
+                  </div>
+                  <div className="break-all text-[var(--font-size-xs)] text-fg-muted">
+                    {t('permissions.scope')}: {paths.length ? paths.join(', ') : t('permissions.scopeWholeWorkspace')}
                   </div>
                   {legacy ? (
                     <div className="text-[var(--font-size-xs)] text-fg-muted">

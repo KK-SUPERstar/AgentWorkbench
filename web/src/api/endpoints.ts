@@ -93,7 +93,14 @@ export const api = {
   revokePermission: (id: string, permission: string) =>
     http.del<Session>(`/sessions/${id}/permissions/${encodeURIComponent(permission)}`),
 
-  // ---- permission requests / approval queue (Phase 1a) ------------------
+  // ---- permission requests / approval queue (Phase 1a/1b) ----------------
+  createPermissionRequest: (body: {
+    requester_session_id: string
+    permission: string
+    reason: string
+    scope?: { paths: string[] } | null
+    evidence?: Json
+  }) => http.post<Json>('/permissions/requests', body),
   permissionRequests: (status = 'pending,escalated') =>
     http.get<{ items: PermissionRequest[] }>('/permissions/requests', { status }),
   approvePermissionRequest: (id: string, reason = '') =>

@@ -1507,6 +1507,15 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX idx_permission_requests_status
             ON permission_requests(status, expires_at);
     """),
+    (
+        38,
+        """
+        -- Phase 1b 权限 scope 生效审计：
+        -- tool_calls 记录本次调用覆盖它的 grant_id，以及回合中途撤销标记。
+        ALTER TABLE tool_calls ADD COLUMN grant_id TEXT;
+        ALTER TABLE tool_calls ADD COLUMN grant_revoked_mid_turn INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX idx_tool_calls_grant ON tool_calls(grant_id);
+    """),
 ]
 
 

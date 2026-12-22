@@ -14,16 +14,24 @@ reserved for a later Hook System; no generic plugin discovery is built yet.
 from __future__ import annotations
 
 import inspect
+import json
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from pydantic_ai.capabilities import Hooks
 
+from agent_workbench.runtime.permission_scope import (
+    PermissionDecision,
+    resolve_permission_decision,
+)
 from agent_workbench.tools.context import SessionDeps
 from agent_workbench.tools.file_index import index_for
 
 READ_TOOL = "read_file"
+_SCOPED_READ_TOOLS = ("read_file", "list_files", "search_files")
 
 # The official read_file result starts with:
 #   [src/app.py | 120 lines | hash:9a1fd5560147]
@@ -59,17 +67,17 @@ def parse_read_result(result: Any) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class ToolMiddleware:
-    """One observation-only middleware attached to named tools.
+    """One tool middleware attached to named tools.
 
-    ``before`` / ``on_error`` are declared now so a later phase can add
-    behaviour without changing call sites, but this phase only registers
-    ``after``. Implementations must never raise: a broken observer must not
-    break a tool call.
+    ``after`` observes results (read ledger). ``execute`` wraps execution and
+    may return a denial payload without invoking the underlying tool (Phase 1b
+    read-scope enforcement). Implementations must never break a tool call.
     """
 
     name: str
     tools: tuple[str, ...]
     after: Callable[..., Awaitable[Any]] | None = None
+    execute: Callable[..., Awaitable[Any]] | None = None
 
 
 def _as_async(func: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
@@ -82,18 +90,121 @@ def _as_async(func: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
     return wrapper
 
 
+def _arg_value(args: Any, key: str) -> Any:
+    if isinstance(args, dict):
+        return args.get(key)
+    return getattr(args, key, None)
+
+
+def _path_inside(root: Path, raw: str) -> Path | None:
+    try:
+        root_resolved = root.resolve()
+        candidate = Path(raw).expanduser() if raw else root_resolved
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        resolved = candidate.resolve(strict=False)
+        common = os.path.commonpath([str(root_resolved), str(resolved)])
+        if os.path.normcase(common) != os.path.normcase(str(root_resolved)):
+            return None
+        return resolved
+    except (OSError, ValueError):
+        return None
+
+
+def _decision_meta(decision: PermissionDecision) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if decision.grant_id:
+        meta["grant_id"] = decision.grant_id
+    if decision.grant_revoked_mid_turn:
+        meta["grant_revoked_mid_turn"] = True
+    return meta
+
+
+def _denied_scope_payload(tool: str, decision: PermissionDecision) -> str:
+    payload: dict[str, Any] = {
+        "status": "denied",
+        "tool": tool,
+        "exit_code": None,
+        "stdout": "",
+        "stderr": "",
+        "error": decision.reason,
+        "duration_ms": 0,
+    }
+    payload.update(_decision_meta(decision))
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _scope_guard_middleware(deps: SessionDeps) -> ToolMiddleware:
+    """Live read-scope guard for official FileSystem tools (Phase 1b)."""
+
+    async def wrap(ctx, *, call, tool_def, args, handler):
+        tool_name = str(getattr(call, "tool_name", "") or "")
+        if deps.workspace_root is None:
+            return await handler(args)
+        target: Path | None = None
+        if tool_name == READ_TOOL:
+            raw_path = _arg_value(args, "path")
+            if raw_path is not None:
+                target = _path_inside(deps.workspace_root, str(raw_path))
+                if target is None:
+                    decision = PermissionDecision(False, reason="路径不在授权工作区内")
+                    return _denied_scope_payload(tool_name, decision)
+        # list_files / search_files: restricted read scope denies whole-workspace listing/search.
+        decision = resolve_permission_decision(
+            permission_repo=getattr(deps, "permission_repo", None),
+            session_repo=getattr(deps, "session_repo", None),
+            session_id=deps.session_id,
+            permission="read",
+            session_flag=bool(deps.permissions.get("read", True)),
+            workspace_root=deps.workspace_root,
+            target=target,
+            operation="path",
+        )
+        if not decision.allowed:
+            meta = _decision_meta(decision)
+            if meta and deps.tool_grant_audit is not None:
+                deps.tool_grant_audit(str(call.tool_call_id), meta)
+            return _denied_scope_payload(tool_name, decision)
+        meta = _decision_meta(decision)
+        if meta and deps.tool_grant_audit is not None:
+            deps.tool_grant_audit(str(call.tool_call_id), meta)
+        return await handler(args)
+
+    return ToolMiddleware(name="permission-scope", tools=_SCOPED_READ_TOOLS, execute=wrap)
+
+
 def install(hooks: Hooks[Any], middlewares: list[ToolMiddleware]) -> Hooks[Any]:
     """Attach middlewares to an official Hooks capability."""
     for middleware in middlewares:
-        if middleware.after is not None:
-            callback = _as_async(middleware.after)
+        for name in middleware.tools:
+            if middleware.after is not None:
+                callback = _as_async(middleware.after)
 
-            @hooks.on.after_tool_execute(tools=list(middleware.tools))
-            async def _after(ctx, *, call, tool_def, args, result, _cb=callback):
-                try:
-                    return await _cb(ctx, call=call, tool_def=tool_def, args=args, result=result)
-                except Exception:  # noqa: BLE001
-                    return result
+                @hooks.on.after_tool_execute(tools=[name])
+                async def _after(ctx, *, call, tool_def, args, result, _cb=callback):
+                    try:
+                        return await _cb(ctx, call=call, tool_def=tool_def, args=args, result=result)
+                    except Exception:  # noqa: BLE001
+                        return result
+            if middleware.execute is not None:
+                callback = _as_async(middleware.execute)
+
+                @hooks.on.tool_execute(tools=[name])
+                async def _execute(ctx, *, call, tool_def, args, handler, _cb=callback,
+                                   _name=middleware.name):
+                    try:
+                        return await _cb(
+                            ctx, call=call, tool_def=tool_def, args=args, handler=handler,
+                        )
+                    except Exception:  # noqa: BLE001
+                        if _name == "permission-scope":
+                            # 权限护栏 fail-closed：校验异常绝不能放行工具。
+                            return json.dumps({
+                                "status": "denied", "tool": str(getattr(call, "tool_name", "")),
+                                "exit_code": None, "stdout": "", "stderr": "",
+                                "error": "权限 scope 校验异常，拒绝执行", "duration_ms": 0,
+                            }, ensure_ascii=False, separators=(",", ":"))
+                        return await handler(args)
     return hooks
 
 
@@ -135,5 +246,5 @@ def build_tool_hooks(deps: SessionDeps) -> Hooks[Any] | None:
     if not deps.permissions.get("read", True):
         return None
     hooks: Hooks[Any] = Hooks()
-    install(hooks, [_read_ledger_middleware(deps)])
+    install(hooks, [_scope_guard_middleware(deps), _read_ledger_middleware(deps)])
     return hooks

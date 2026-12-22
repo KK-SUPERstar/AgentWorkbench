@@ -56,6 +56,9 @@ npm run dev     # http://127.0.0.1:5173，/api 代理到 AW_BACKEND_URL（默认
 - 默认只读。开启 `write`/`terminal` 前必须先绑定工作区；
 - `terminal` 可执行任意命令，属于高风险能力；不要以为路径守卫能约束 shell 内部行为；
 - 权限变更会记审计事件（`session_permission_granted` / `session_permission_revoked`）。
+- 权限申请（Web「权限审批」页）：可填写申请会话、权限、理由与 scope 路径（逗号/换行分隔的工作区相对路径，如 `docs/**, src/app.py`；留空=全 workspace）。人工批准后授权原样复制 scope，不扩大。
+- scope 生效规则（Phase 1b）：受限 scope 的 `write` 授权只允许 `write_file`/`apply_patch` 在列路径内写入；`apply_patch` 会逐个校验 diff 目标路径，任一越界整包拒绝。`read` 授权若带受限 scope，`read_file` 也按路径拦截（默认无 read scope 为全 workspace）。受限 scope 的 `terminal` 授权会直接拒绝 `run_command`（命令可写任意路径，无法可靠约束）；需要跑命令时请申请全 workspace terminal（scope 留空）。`scope_json=NULL` 的旧授权保持全 workspace 兼容。
+- 撤销与过期立即生效：下一次工具调用会实时检查 DB；同一回合中途被撤销时，工具结果与 `tool_calls.grant_revoked_mid_turn` 会标记，`tool_calls.grant_id` 用于追溯本次调用由哪条授权覆盖。授权列表显示 scope 与过期状态。
 
 ### 3.2 群组编辑中的两类角色
 

@@ -10,6 +10,12 @@ from typing import Any
 
 from pydantic_ai import RunContext
 
+from agent_workbench.runtime.permission_scope import (
+    PermissionDecision,
+    relative_to_workspace,
+    resolve_permission_decision,
+    scope_allows_path,
+)
 from agent_workbench.runtime.verification import validate_verifier_command
 from agent_workbench.tools.context import SessionDeps
 from agent_workbench.tools.patch import PatchError, apply_unified_diff
@@ -44,8 +50,8 @@ def _json(data: dict[str, Any]) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def _denied(tool: str, reason: str) -> str:
-    return _json({
+def _denied(tool: str, reason: str, **extra: Any) -> str:
+    data = {
         "status": "denied",
         "tool": tool,
         "exit_code": None,
@@ -53,7 +59,10 @@ def _denied(tool: str, reason: str) -> str:
         "stderr": "",
         "error": reason,
         "duration_ms": 0,
-    })
+    }
+    if extra:
+        data.update({key: value for key, value in extra.items() if value is not None})
+    return _json(data)
 
 
 def _error(tool: str, reason: str, duration_ms: int = 0) -> str:
@@ -146,6 +155,61 @@ def _check_dangerous(command: str, deps: SessionDeps) -> str | None:
                 return "命令命中危险操作模式，当前会话未开启危险操作授权"
             break
     return None
+
+
+def _decision_extra(decision: PermissionDecision | None) -> dict[str, Any]:
+    if decision is None:
+        return {}
+    extra: dict[str, Any] = {}
+    if decision.grant_id:
+        extra["grant_id"] = decision.grant_id
+    if decision.grant_revoked_mid_turn:
+        extra["grant_revoked_mid_turn"] = True
+    return extra
+
+
+def _permission_decision(
+    deps: SessionDeps,
+    permission: str,
+    *,
+    target: Path | None = None,
+    operation: str = "path",
+) -> PermissionDecision:
+    return resolve_permission_decision(
+        permission_repo=getattr(deps, "permission_repo", None),
+        session_repo=getattr(deps, "session_repo", None),
+        session_id=deps.session_id,
+        permission=permission,
+        session_flag=bool(deps.permissions.get(permission, False)),
+        workspace_root=deps.workspace_root,
+        target=target,
+        operation=operation,
+    )
+
+
+def _patch_header_paths(patch: str) -> list[str]:
+    """Extract file paths from unified-diff headers (---/+++ outside hunks)."""
+    paths: list[str] = []
+    in_hunk = False
+    for raw in (patch or "").splitlines():
+        if raw.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if raw.startswith("@@"):
+            in_hunk = True
+            continue
+        if in_hunk:
+            continue
+        if raw.startswith("--- ") or raw.startswith("+++ "):
+            value = raw[4:].strip()
+            if not value or value.startswith("/dev/null"):
+                continue
+            value = value.split("\t", 1)[0].strip().strip('"')
+            if value.startswith("a/") or value.startswith("b/"):
+                value = value[2:]
+            if value and value not in paths:
+                paths.append(value)
+    return paths
 
 
 def _reused_result(tool: str, decision) -> str:
@@ -259,9 +323,12 @@ async def write_file(ctx: RunContext[SessionDeps], path: str, content: str) -> s
         target = _resolve_inside(deps.workspace_root, path)
     except ValueError as exc:
         return _denied("write_file", str(exc))
+    scope_decision = _permission_decision(deps, "write", target=target)
+    if not scope_decision.allowed:
+        return _denied("write_file", scope_decision.reason, **_decision_extra(scope_decision))
     locked_reason = _locked_baseline_reason(deps, target)
     if locked_reason:
-        return _denied("write_file", locked_reason)
+        return _denied("write_file", locked_reason, **_decision_extra(scope_decision))
     if target.is_dir():
         return _error("write_file", f"目标是目录：{target}")
 
@@ -294,6 +361,8 @@ async def write_file(ctx: RunContext[SessionDeps], path: str, content: str) -> s
         "status": "success", "tool": "write_file", "path": str(target),
         "bytes": len(content.encode("utf-8")),
     }
+    if scope_decision.grant_id:
+        payload["grant_id"] = scope_decision.grant_id
     conflict = _shared_state_warning(deps, target, "write_file")
     if conflict:
         payload["shared_state_conflict"] = conflict
@@ -332,6 +401,16 @@ async def run_command(
         )
         if not verifier_allowed:
             return _denied("run_command", "当前会话未开启终端权限")
+        terminal_decision = None
+    else:
+        terminal_decision = _permission_decision(
+            deps, "terminal", operation="terminal",
+        )
+        if not terminal_decision.allowed:
+            return _denied(
+                "run_command", terminal_decision.reason,
+                **_decision_extra(terminal_decision),
+            )
     dangerous = _check_dangerous(command, deps)
     if dangerous:
         return _denied("run_command", dangerous)
@@ -386,7 +465,7 @@ async def run_command(
     attachment = _save_attachment(deps, "run_command", full)
     stdout, trunc_out = _truncate(stdout_text, deps.max_output_chars // 2)
     stderr, trunc_err = _truncate(stderr_text, deps.max_output_chars // 2)
-    payload = _json({
+    payload_data = {
         "status": "success" if result.exit_code == 0 else "error",
         "tool": "run_command",
         "exit_code": result.exit_code,
@@ -395,7 +474,10 @@ async def run_command(
         "duration_ms": elapsed,
         "truncated": trunc_out or trunc_err,
         "attachment_path": attachment,
-    })
+    }
+    if terminal_decision is not None and terminal_decision.grant_id:
+        payload_data["grant_id"] = terminal_decision.grant_id
+    payload = _json(payload_data)
     _finish_effect(deps, decision, payload, status="succeeded" if result.exit_code == 0 else "failed")
     return payload
 
@@ -444,9 +526,29 @@ async def apply_patch(ctx: RunContext[SessionDeps], path: str, patch: str) -> st
         target = _resolve_inside(deps.workspace_root, path)
     except ValueError as exc:
         return _denied("apply_patch", str(exc))
+    # apply_patch 整包预检：显式目标 + diff 头里声明的每个路径都要在 scope 内，
+    # 任一越界整包拒绝（不进入幂等记录、不写文件）。
+    patch_targets: list[Path] = [target]
+    for header_path in _patch_header_paths(patch):
+        try:
+            resolved = _resolve_inside(deps.workspace_root, header_path)
+        except ValueError as exc:
+            return _denied("apply_patch", str(exc))
+        if resolved not in patch_targets:
+            patch_targets.append(resolved)
+    scope_decision = None
+    for candidate in patch_targets:
+        candidate_decision = _permission_decision(deps, "write", target=candidate)
+        if not candidate_decision.allowed:
+            return _denied(
+                "apply_patch", candidate_decision.reason,
+                **_decision_extra(candidate_decision),
+            )
+        if scope_decision is None:
+            scope_decision = candidate_decision
     locked_reason = _locked_baseline_reason(deps, target)
     if locked_reason:
-        return _denied("apply_patch", locked_reason)
+        return _denied("apply_patch", locked_reason, **_decision_extra(scope_decision))
     if target.is_dir():
         return _error("apply_patch", f"目标是目录：{target}")
 
@@ -504,6 +606,8 @@ async def apply_patch(ctx: RunContext[SessionDeps], path: str, patch: str) -> st
         "post_sha256": _file_sha256(target),
         "duration_ms": elapsed,
     }
+    if scope_decision is not None and scope_decision.grant_id:
+        payload_dict["grant_id"] = scope_decision.grant_id
     conflict = _shared_state_warning(deps, target, "apply_patch")
     if conflict:
         payload_dict["shared_state_conflict"] = conflict

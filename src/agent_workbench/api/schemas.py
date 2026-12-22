@@ -111,7 +111,7 @@ class PermissionPayload(BaseModel):
 
 
 class PermissionRequestPayload(BaseModel):
-    """REST counterpart of request_permission; scope is recorded, not enforced in 1a."""
+    """REST counterpart of request_permission; Phase 1b enforces scope after approval in the tool layer."""
 
     model_config = ConfigDict(extra="forbid")
 

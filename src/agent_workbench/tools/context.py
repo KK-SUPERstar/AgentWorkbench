@@ -79,6 +79,10 @@ class SessionDeps:
     verifier_commit_sha: str | None = None
     # Phase 1a：结构化权限申请服务（PermissionService）；无则 request_permission 不可用。
     permission_service: Any | None = None
+    # Phase 1b：实时授权查询（每次工具调用按 DB 当前 grant/scope/expiry 判定）。
+    permission_repo: Any | None = None
+    session_repo: Any | None = None
+    tool_grant_audit: Callable[[str, dict[str, Any]], None] | None = None
     causal_slice: dict[str, Any] | None = None
     causal_context: str = ""
     # 审计/评审角色（非 bound verifier 流程）同样强制只读：无 write/terminal/git push。

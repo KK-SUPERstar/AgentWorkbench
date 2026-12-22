@@ -158,7 +158,7 @@ def test_approve_schema_forbids_permission_or_scope_override(tmp_path: Path):
     assert resp2.status_code == 422
 
 
-def test_approve_copies_request_exactly_and_scope_not_effective(tmp_path: Path):
+def test_approve_copies_request_exactly_and_scope_is_copied_for_phase1b(tmp_path: Path):
     repo, svc, events, _ = _setup(tmp_path)
     req = svc.request_permission(
         "s_producer", "write", reason="写文档", scope={"paths": ["docs/**"]},
@@ -166,17 +166,18 @@ def test_approve_copies_request_exactly_and_scope_not_effective(tmp_path: Path):
     res = svc.approve_request(req["id"], decided_by="user", reason="批准")
     grant = repo.permissions.get_grant(res["grant_id"])
     assert grant["permission"] == "write"  # 不会变成 terminal
-    assert grant["scope"] is None and grant["legacy_broad_grant"] is False
+    assert grant["scope"] == {"paths": ["docs/**"]} and grant["legacy_broad_grant"] is False
     assert grant["source_request_id"] == req["id"]
     # 人工审批：granted_by 标识人类入口，approver_session_id 留空供 Phase 2 agent 审批区分。
     assert grant["granted_by"] == "user"
     assert grant["approver_session_id"] is None
     assert res["request"]["decided_by_session_id"] is None
-    assert res["request"]["scope"] == {"paths": ["docs/**"]}  # 请求 scope 留存供 Phase 1b
+    assert res["request"]["scope"] == {"paths": ["docs/**"]}
     assert "permission.granted" in _kinds(events)
     granted_ev = [e for e in events if e.kind == "permission.granted"][-1]
     assert granted_ev.data["grant_id"] == grant["id"]
     assert granted_ev.data["grant_event_id"] == grant["grant_event_id"]
+    assert granted_ev.data["scope"] == {"paths": ["docs/**"]}
     assert repo.sessions.get("s_producer").permissions["write"] is True
 
 

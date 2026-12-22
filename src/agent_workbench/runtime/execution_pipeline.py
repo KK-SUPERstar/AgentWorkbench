@@ -559,6 +559,11 @@ class ExecutionPipeline:
             verifier_baseline_commit=(verifier_stage or {}).get("baseline_commit"),
             verifier_commit_sha=str(((causal_slice or {}).get("artifact") or {}).get("commit_sha") or "").strip() or None,
             permission_service=getattr(self.manager, "permission_service", None),
+            permission_repo=self.repo.permissions,
+            session_repo=self.repo.sessions,
+            tool_grant_audit=lambda call_id, meta: host._tool_grant_meta.__setitem__(
+                call_id, dict(meta or {}),
+            ),
             causal_slice=causal_slice,
             causal_context=causal_context,
         )
@@ -1005,6 +1010,19 @@ class ExecutionPipeline:
             duration_ms=duration if isinstance(duration, int) else None,
             attachment_path=payload.get("attachment_path"),
         )
+        grant_meta = host._tool_grant_meta.pop(call_id, {}) if hasattr(host, "_tool_grant_meta") else {}
+        grant_id = payload.get("grant_id") or grant_meta.get("grant_id")
+        grant_revoked_mid_turn = bool(
+            payload.get("grant_revoked_mid_turn")
+            or grant_meta.get("grant_revoked_mid_turn")
+        )
+        if grant_id or grant_revoked_mid_turn:
+            self.repo.tool_calls.record_grant_audit(
+                session_id=self.session_id,
+                call_id=call_id,
+                grant_id=grant_id,
+                grant_revoked_mid_turn=grant_revoked_mid_turn,
+            )
         effect_key = host._tool_effects.pop(call_id, None)
         if effect_key:
             effect_status = "succeeded" if status == ToolCallStatus.SUCCESS.value else (

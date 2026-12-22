@@ -106,6 +106,7 @@ class SessionWorker(GroupOutcomeMixin):
         self._guard: ExecutionGuard | None = None
         self._tool_fingerprints: dict[str, str] = {}
         self._tool_args: dict[str, dict[str, Any]] = {}  # A04：call_id -> args
+        self._tool_grant_meta: dict[str, dict[str, Any]] = {}  # Phase 1b：call_id -> grant audit
         self._guard_repeat_streak = 0
         self._guard_fatal: AgentError | None = None
         self._note_write_failures = 0

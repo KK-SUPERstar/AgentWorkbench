@@ -58,14 +58,18 @@ def _dumps(value: Any) -> str:
 
 def _permission_grant_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    data["scope"] = _loads(data.pop("scope_json", None), None)
+    scope = _loads(data.pop("scope_json", None), None)
+    data["scope"] = scope
+    data["scope_json"] = scope
     data["legacy_broad_grant"] = bool(data.get("legacy_broad_grant"))
     return data
 
 
 def _permission_request_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    data["scope"] = _loads(data.pop("scope_json", None), None)
+    scope = _loads(data.pop("scope_json", None), None)
+    data["scope"] = scope
+    data["scope_json"] = scope
     data["evidence"] = _loads(data.pop("evidence_json", None), {})
     return data
 
@@ -204,6 +208,10 @@ def _tool_call(row: sqlite3.Row) -> ToolCall:
         error=row["error"],
         duration_ms=row["duration_ms"],
         attachment_path=row["attachment_path"],
+        grant_id=row["grant_id"] if "grant_id" in row.keys() else None,
+        grant_revoked_mid_turn=bool(
+            row["grant_revoked_mid_turn"] if "grant_revoked_mid_turn" in row.keys() else 0
+        ),
         created_at=row["created_at"],
         finished_at=row["finished_at"],
     )
@@ -1135,6 +1143,16 @@ class ToolCallRepository:
             """,
             (status, stdout, stderr, exit_code, result_text, error, duration_ms,
              attachment_path, utc_now(), session_id, call_id),
+        )
+
+    def record_grant_audit(
+        self, *, session_id: str, call_id: str, grant_id: str | None,
+        grant_revoked_mid_turn: bool = False,
+    ) -> None:
+        self.db.execute(
+            "UPDATE tool_calls SET grant_id=?, grant_revoked_mid_turn=? "
+            "WHERE session_id=? AND call_id=?",
+            (grant_id, int(bool(grant_revoked_mid_turn)), session_id, call_id),
         )
 
     def list_by_turn(self, turn_id: str) -> list[ToolCall]:

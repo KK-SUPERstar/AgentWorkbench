@@ -258,6 +258,9 @@ class ToolCall:
     error: str | None = None
     duration_ms: int | None = None
     attachment_path: str | None = None
+    # Phase 1b：覆盖本次调用的授权 ID；grant_revoked_mid_turn 记录回合中途撤销。
+    grant_id: str | None = None
+    grant_revoked_mid_turn: bool = False
     created_at: str = field(default_factory=utc_now)
     finished_at: str | None = None
 

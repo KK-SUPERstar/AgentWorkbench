@@ -69,7 +69,7 @@ curl.exe -I http://127.0.0.1:8766/tasks/demo
 
 ## 5. 升级与数据库迁移
 
-当前 schema 版本：**37**。升级流程：
+当前 schema 版本：**38**（Migration 38 为 `tool_calls` 增加 `grant_id` / `grant_revoked_mid_turn` 权限 scope 审计列）。升级流程：
 
 1. 拉取/构建新代码与前端产物，确认测试与门禁通过；
 2. **停服**并备份活库（见 4.1）；

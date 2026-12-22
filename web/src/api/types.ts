@@ -23,11 +23,18 @@ export interface Session {
   [key: string]: unknown
 }
 
+export interface PermissionScope {
+  paths: string[]
+  workspace_path?: string
+  [key: string]: unknown
+}
+
 export interface PermissionRequest {
   id: string
   requester_session_id: string
   permission: string
-  scope_json?: unknown
+  scope?: PermissionScope | null
+  scope_json?: PermissionScope | null
   risk_tier?: string
   reason?: string
   evidence_json?: unknown
@@ -48,7 +55,8 @@ export interface PermissionGrant {
   permission: string
   granted_by?: string | null
   reason?: string | null
-  scope_json?: unknown
+  scope?: PermissionScope | null
+  scope_json?: PermissionScope | null
   risk_tier?: string
   legacy_broad_grant?: boolean | number
   source_request_id?: string | null
@@ -57,6 +65,7 @@ export interface PermissionGrant {
   granted_at?: string
   expires_at?: string | null
   revoked_at?: string | null
+  expired?: boolean
   [key: string]: unknown
 }
 

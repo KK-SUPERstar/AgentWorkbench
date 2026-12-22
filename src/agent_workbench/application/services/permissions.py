@@ -1,7 +1,14 @@
-"""Permission request/approval domain service (Phase 1a, Migration 37).
+"""Permission request/approval domain service (Phase 1b, Migration 37/38).
 
-Phase 1a deliberately has no scope enforcement: every new grant is full-workspace
-and ``risk_tier=high``. The tables/events already reserve ``scope`` for Phase 1b.
+Phase 1a introduced the request queue, grant rows, revoke and event audit.
+Phase 1b makes ``permission_grants.scope_json`` effective in the tool layer:
+- NULL scope stays a full-workspace grant (legacy compatible);
+- non-NULL scope restricts file tools to workspace-relative paths and denies
+  ``run_command`` under any restricted terminal scope;
+- approval copies the requested scope unchanged (never expands), revoke and
+  expiry take effect on the next tool call, and ``tool_calls`` records the
+  covering ``grant_id`` plus ``grant_revoked_mid_turn``.
+New requests remain ``risk_tier=high`` / human approval until Phase 2.
 """
 
 from __future__ import annotations
@@ -11,7 +18,11 @@ from typing import Any
 
 from agent_workbench.application.service_base import ServiceBase
 from agent_workbench.domain.enums import DEFAULT_PERMISSIONS
-from agent_workbench.runtime.permission_expiry import expire_overdue_permission_requests
+from agent_workbench.runtime.permission_expiry import (
+    expire_overdue_permission_grants,
+    expire_overdue_permission_requests,
+)
+from agent_workbench.runtime.permission_scope import grant_is_active, normalize_scope
 from agent_workbench.utils.ids import new_id
 
 REQUEST_TTL_HOURS = 24
@@ -19,7 +30,11 @@ HIGH_RISK_PERMISSIONS = frozenset({"write", "terminal", "dangerous"})
 
 
 def classify_permission_request(permission: str, scope: Any = None) -> dict[str, Any]:
-    """Phase 1a rule engine: no scope model => every new grant is high risk."""
+    """Phase 1b rule engine: scoped grants still require human approval.
+
+    ``scope`` is validated by ``normalize_scope`` before classification; risk
+    tier remains high in Phase 1b (Phase 2 will add low-risk reviewer routing).
+    """
     if permission == "read":
         raise ValueError("read 权限默认开启，无需申请")
     if permission not in DEFAULT_PERMISSIONS:
@@ -30,7 +45,10 @@ def classify_permission_request(permission: str, scope: Any = None) -> dict[str,
         "risk_tier": "high",
         "requires_human": True,
         "approver_kind": "human",
-        "reason": "Phase 1a 无 scope 模型：任何授权均为全 workspace 全量授权，按高风险强制人工审批",
+        "reason": (
+            "Phase 1b 按 scope 执行路径校验（run_command 在受限 scope 下直接拒绝），"
+            "新申请仍按高风险强制人工审批"
+        ),
     }
 
 
@@ -40,7 +58,12 @@ class PermissionService(ServiceBase):
     domain = "permissions"
 
     def _expire_due(self, now: str | None = None) -> list[dict[str, Any]]:
-        return expire_overdue_permission_requests(self.repo, self.event_bus, now=now)
+        expired = expire_overdue_permission_requests(self.repo, self.event_bus, now=now)
+        try:
+            expire_overdue_permission_grants(self.repo, now=now)
+        except Exception:  # noqa: BLE001 - best-effort sweep must not break list/read
+            pass
+        return expired
 
     def approval_policy(self) -> str:
         try:
@@ -67,7 +90,12 @@ class PermissionService(ServiceBase):
         clean_reason = str(reason or "").strip()
         if not clean_reason:
             raise ValueError("申请权限必须提供非空 reason")
-        rule = classify_permission_request(permission, scope)
+        clean_scope = normalize_scope(
+            scope, workspace_root=session.workspace_path or None,
+        )
+        if clean_scope is not None and permission in {"write", "terminal"} and not session.workspace_path:
+            raise ValueError("申请带 scope 的写/终端权限前必须先选择工作目录")
+        rule = classify_permission_request(permission, clean_scope)
         base_now = now or datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         expires_at = (
             datetime.fromisoformat(base_now.replace("Z", "+00:00")) + timedelta(hours=REQUEST_TTL_HOURS)
@@ -76,7 +104,7 @@ class PermissionService(ServiceBase):
         clean_evidence.setdefault("actor_source", actor_source)
         request = self.repo.permissions.create_request(
             requester_session_id=requester_session_id, permission=permission,
-            reason=clean_reason, scope=scope, risk_tier=rule["risk_tier"],
+            reason=clean_reason, scope=clean_scope, risk_tier=rule["risk_tier"],
             evidence=clean_evidence, expires_at=expires_at,
         )
         if self.event_bus is not None:
@@ -84,7 +112,7 @@ class PermissionService(ServiceBase):
                 "permission.requested", requester_session_id,
                 request_id=request["id"],
                 requester_session_id=requester_session_id,
-                permission=permission, scope=scope, risk_tier=rule["risk_tier"],
+                permission=permission, scope=clean_scope, risk_tier=rule["risk_tier"],
                 reason=clean_reason, evidence=clean_evidence,
                 requires_human=True, approval_policy=self.approval_policy(),
                 expires_at=expires_at,
@@ -119,8 +147,16 @@ class PermissionService(ServiceBase):
         policy = approval_policy or self.approval_policy()
         if policy != "human_only" and decided_by != "user":
             raise PermissionError("高风险权限申请强制人工审批，agent_reviewer/auto 不生效")
-        # 批准不扩大：permission 原样复制；Phase 1a 授予全 workspace，scope 不生效。
+        # 批准不扩大：permission 与 scope 原样复制（scope 从 Phase 1b 起由工具层执行）。
         permission = row["permission"]
+        session = self.repo.sessions.get(row["requester_session_id"])
+        try:
+            scope = normalize_scope(
+                row.get("scope"),
+                workspace_root=(session.workspace_path if session else None) or None,
+            )
+        except ValueError as exc:
+            raise ValueError(f"申请 scope 无效：{exc}") from exc
         current = now or datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         # 人工审批（token/REST）不是 agent session：approver_session_id 留空；
         # Phase 2 agent_reviewer 才会填入审批者 session。
@@ -132,7 +168,7 @@ class PermissionService(ServiceBase):
             granted_by=decided_by, grant_reason=reason or row.get("reason"),
             decided_by=decided_by, decided_by_session_id=approver_session_id,
             decision_reason=reason or "", risk_tier=str(row.get("risk_tier") or "high"),
-            now=current, scope=None,
+            now=current, scope=scope,
         )
         if grant is None:
             raise ValueError("申请状态已变化，批准失败")
@@ -142,12 +178,11 @@ class PermissionService(ServiceBase):
                 "permission.granted", row["requester_session_id"],
                 event_id=event_id, grant_id=grant["id"], grant_event_id=event_id,
                 request_id=request_id, requester_session_id=row["requester_session_id"],
-                permission=permission, scope=None, risk_tier=grant.get("risk_tier"),
+                permission=permission, scope=scope, risk_tier=grant.get("risk_tier"),
                 legacy_broad_grant=False, granted_by=decided_by, reason=reason or "",
                 approver_session_id=approver_session_id,
             )
         self.repo.permissions.set_grant_event(grant["id"], event_id)
-        session = self.repo.sessions.get(row["requester_session_id"])
         if session is not None:
             perms = dict(session.permissions or {})
             perms[permission] = True
@@ -206,7 +241,12 @@ class PermissionService(ServiceBase):
 
     # ---- grants -----------------------------------------------------------
     def list_grants(self, session_id: str | None = None) -> list[dict[str, Any]]:
-        return self.repo.permissions.list_grants(session_id)
+        self._expire_due()
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        rows = self.repo.permissions.list_grants(session_id)
+        for row in rows:
+            row["expired"] = bool(row.get("expires_at")) and not grant_is_active(row, now=now)
+        return rows
 
     def revoke_grant(
         self, grant_id: str, *, actor: str = "user", reason: str = "",
@@ -224,12 +264,12 @@ class PermissionService(ServiceBase):
             self.event_bus.emit(
                 "permission.revoked", grant["session_id"],
                 grant_id=grant_id, permission=grant["permission"],
-                actor=actor, reason=reason or "",
+                scope=grant.get("scope"), actor=actor, reason=reason or "",
             )
         session = self.repo.sessions.get(grant["session_id"])
         if session is not None:
             still_active = any(
-                g["permission"] == grant["permission"] and not g.get("revoked_at")
+                g["permission"] == grant["permission"] and grant_is_active(g)
                 for g in self.repo.permissions.list_grants(grant["session_id"])
             )
             if not still_active:
@@ -241,3 +281,6 @@ class PermissionService(ServiceBase):
 
     def sweep_expired_requests(self, *, now: str | None = None) -> list[dict[str, Any]]:
         return self._expire_due(now)
+
+    def sweep_expired_grants(self, *, now: str | None = None) -> list[dict[str, Any]]:
+        return expire_overdue_permission_grants(self.repo, now=now)
