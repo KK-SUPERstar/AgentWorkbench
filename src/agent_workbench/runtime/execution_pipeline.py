@@ -544,6 +544,7 @@ class ExecutionPipeline:
             verifier_stage_id=(verifier_stage or {}).get("stage_id"),
             verifier_revision=(verifier_stage or {}).get("current_revision"),
             verifier_baseline_commit=(verifier_stage or {}).get("baseline_commit"),
+            verifier_commit_sha=str(((causal_slice or {}).get("artifact") or {}).get("commit_sha") or "").strip() or None,
             causal_slice=causal_slice,
             causal_context=causal_context,
         )

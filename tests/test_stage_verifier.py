@@ -43,6 +43,8 @@ def _setup(tmp_path: Path, *, with_workspace: bool = False):
     ws.mkdir()
     (ws / "tests" / "baseline").mkdir(parents=True)
     (ws / "tests" / "baseline" / "test_base.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    _git(ws, "init")
+    _git_commit(ws, {}, "base")
     for sid in ("s1", "s2"):
         repo.sessions.create(Session(
             id=sid, name=f"session {sid}", model_config_id=model.id,
@@ -88,6 +90,10 @@ def _stages(*, max_rework: int = 2, baseline_paths=None):
 
 
 def _deps(tmp_path: Path, svc, workspace: Path, checks: list[dict] | None = None, revision: int = 1) -> SessionDeps:
+    try:
+        head = _git(workspace, "rev-parse", "HEAD")
+    except Exception:  # noqa: BLE001 - non-git fixture
+        head = None
     return SessionDeps(
         session_id="s2", session_name="verifier", workspace_root=workspace,
         permissions={"read": True, "write": False, "terminal": False},
@@ -95,6 +101,7 @@ def _deps(tmp_path: Path, svc, workspace: Path, checks: list[dict] | None = None
         planning=svc, planning_task_id="t1",
         verifier_mode=True, verifier_stage_id="st1", verifier_revision=revision,
         verifier_checks=checks if checks is not None else [],
+        verifier_commit_sha=head,
     )
 
 
@@ -211,9 +218,12 @@ async def test_registry_verifier_toolset_is_read_only_and_whitelisted(tmp_path: 
     assert "set_task_plan_settings" not in normal and "set_plan_settings" not in normal
     assert "report_verification" not in normal and "run_verification" not in normal
 
+    _git(tmp_path, "init")
+    head = _git_commit(tmp_path, {"README.md": "x\n"}, "init")
     deps = SessionDeps(
         session_id="s2", session_name="v", workspace_root=tmp_path,
         permissions={"read": True}, attachments_dir=tmp_path / "a", verifier_mode=True,
+        verifier_commit_sha=head,
     )
     fake = _FakeWorkspace(exit_code=0, stdout="3 passed")
     out = json.loads(await run_verification(
@@ -318,12 +328,14 @@ async def test_pass_unlocks_next_and_baseline_tamper_blocks_pass(tmp_path: Path)
         intent_ref=_trigger_ref(svc, "st2"),
     )
     (ws / "tests" / "baseline" / "test_base.py").write_text("def test_ok():\n    pass  # tampered\n", encoding="utf-8")
+    tampered_commit = _git_commit(ws, {}, "tamper baseline in commit")
     deps2 = SessionDeps(
         session_id="s2", session_name="verifier", workspace_root=ws,
         permissions={"read": True}, attachments_dir=tmp_path / "a",
         planning=svc, planning_task_id="t1",
         verifier_mode=True, verifier_stage_id="st2", verifier_revision=1,
         verifier_checks=[{"name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "passed", "evidence": ""}],
+        verifier_commit_sha=tampered_commit,
     )
     tampered = json.loads(await report_verification(
         SimpleNamespace(deps=deps2), "pass", summary="green but tampered", suggestions=[_suggestion()],
@@ -817,3 +829,117 @@ def test_scan_conflicts_script_detects_legacy_producer_verifier(tmp_path: Path):
     legacy = [i for i in data["items"] if i["kind"] == "producer=verifier_report_actor"][0]
     assert legacy["legacy_passed"] is True
     assert legacy["gate_reason_code"] == "producer_equals_verifier_legacy"
+
+
+def test_baseline_integrity_hashes_reviewed_commit_not_workspace(tmp_path: Path):
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init")
+    base = _git_commit(
+        ws, {"tests/baseline/test_base.py": "def test_ok():\n    assert True\n"}, "base",
+    )
+    locked = {
+        "stage_id": "st1", "paths": ["tests/baseline"],
+        "hashes": hash_baseline_paths(ws, ["tests/baseline"]),
+    }
+    # 工作区被 producer 后续改动污染后，按 commit 校验仍然看被审 commit 的内容。
+    (ws / "tests" / "baseline" / "test_base.py").write_text("def test_ok():\n    assert False\n", encoding="utf-8")
+    assert baseline_integrity_check(locked, ws, commit_sha=base)["exit_code"] == 0
+    assert baseline_integrity_check(locked, ws)["exit_code"] == 1
+    # 如果被审 commit 本身改了基线测试，按 commit 校验必须失败。
+    tampered = _git_commit(
+        ws, {"tests/baseline/test_base.py": "def test_ok():\n    assert False\n"}, "tamper baseline",
+    )
+    check = baseline_integrity_check(locked, ws, commit_sha=tampered)
+    assert check["exit_code"] == 1 and check["hash_source"] == "commit"
+    assert "tests/baseline/test_base.py" in check["changed_files"]
+
+
+@pytest.mark.asyncio
+async def test_run_verification_fail_closed_until_workspace_at_reviewed_commit(tmp_path: Path):
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init")
+    commit = _git_commit(ws, {"app.py": "x = 1\n"}, "impl")
+    fake = _FakeWorkspace(exit_code=0, stdout="1 passed")
+    deps = SessionDeps(
+        session_id="s2", session_name="verifier", workspace_root=ws,
+        permissions={"read": True}, attachments_dir=tmp_path / "a",
+        verifier_mode=True, verifier_commit_sha=commit,
+    )
+    ok = json.loads(await run_verification(
+        SimpleNamespace(deps=deps, workspace=fake), kind="test", command="pytest -q",
+    ))
+    assert ok["status"] == "success" and ok["passed"] is True
+    assert ok["verified_commit"] == commit and ok["workspace_head_at_verify"] == commit
+    assert ok["dirty"] is False and ok["verification_binding"] == "commit"
+
+    # dirty 工作区（跟踪文件被改未提交）必须 fail-closed，不能假装测的是 commit。
+    (ws / "app.py").write_text("x = 2\n", encoding="utf-8")
+    dirty = json.loads(await run_verification(
+        SimpleNamespace(deps=deps, workspace=fake), kind="test", command="pytest -q",
+    ))
+    assert dirty["error_code"] == "VERIFIER_WORKSPACE_NOT_AT_COMMIT" and dirty["dirty"] is True
+    assert len(fake.commands) == 1  # 被拒时不应执行命令
+
+    _git(ws, "add", "-A")
+    _git(ws, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "r2")
+    moved = json.loads(await run_verification(
+        SimpleNamespace(deps=deps, workspace=fake), kind="test", command="pytest -q",
+    ))
+    assert moved["error_code"] == "VERIFIER_WORKSPACE_NOT_AT_COMMIT"
+    assert moved["workspace_head_at_verify"] != commit
+    assert len(fake.commands) == 1
+
+
+@pytest.mark.asyncio
+async def test_report_verification_binds_commit_and_records_workspace_state(tmp_path: Path):
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    _git(ws, "init")
+    base = _git_commit(ws, {}, "base")
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"},
+                            {"id": "pi2", "title": "收尾", "criteria": "可复现"}])
+    await svc.plan_stages("t1", _stages())
+    commit = _git_commit(ws, {"src/app.py": "def ok():\n    return True\n"}, "impl")
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", commit_sha=commit, summary="v1",
+        actor_session_id="s1", request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+    )
+    # 不显式传 verifier_commit_sha：应从 causal slice 的 artifact.commit_sha 解析。
+    deps = _deps(tmp_path, svc, ws, checks=[{
+        "name": "test", "cmd": "python -m pytest -q", "exit_code": 0,
+        "summary": "3 passed", "evidence": "",
+    }])
+    deps.verifier_baseline_commit = base
+    out = json.loads(await report_verification(
+        SimpleNamespace(deps=deps), "pass", summary="green", causal_consistency=_causal(),
+    ))
+    assert out["status"] == "success" and out["decision"] == "pass", out
+    report = out["report"]
+    assert report["replay"]["commit"] == commit
+    assert report["replay"]["baseline_commit"] == base
+    assert report["replay"]["verified_commit"] == commit
+    assert report["replay"]["workspace_head_at_verify"] == commit
+    assert report["replay"]["dirty"] is False
+    assert report["verified_commit"] == commit and report["dirty"] is False
+    baseline_check = next(c for c in report["checks"] if c["name"] == "baseline_tests")
+    assert baseline_check["hash_source"] == "commit" and baseline_check["exit_code"] == 0
+
+    # 检测到 HEAD 不等于被审 commit 时，report 入口 fail-closed。
+    repo2, svc2, _, _, ws2 = _setup(tmp_path / "second")
+    _git(ws2, "init")
+    c1 = _git_commit(ws2, {}, "base")
+    svc2.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"}])
+    await svc2.plan_stages("t1", _stages()[:1])
+    await svc2.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", commit_sha=c1, summary="v1",
+        actor_session_id="s1", request_review=True, intent_ref=_trigger_ref(svc2, "st1"),
+    )
+    deps2 = _deps(tmp_path / "second", svc2, ws2, checks=[{
+        "name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "ok", "evidence": "",
+    }])
+    deps2.verifier_commit_sha = "deadbeef" * 5
+    rejected = json.loads(await report_verification(
+        SimpleNamespace(deps=deps2), "pass", summary="green", causal_consistency=_causal(),
+    ))
+    assert rejected["error_code"] == "VERIFIER_WORKSPACE_NOT_AT_COMMIT"

@@ -86,6 +86,8 @@
 - verifier 是 reviewer 的只读专门化：只暴露 `read_file` + `run_verification` + `report_verification`；命令仅允许 pytest / ruff / mypy / tsc / eslint，禁止 `npm test` / `npm run <script>`。
 - 以退出码为权威：任一 check 失败禁止 pass 并自动降级 rework；rework 必须带可执行建议并投递给 producer。
 - 因果一致性：`within_scope`（系统从 git diff 提取，不信任 producer 自报）、`intent_ref_correct`、`no_decision_conflict` 确定性计算，LLM 只能判断 `responds_to_ask`；无 commit diff/不可解析 diff 默认 fail-closed。
+- verifier commit 绑定（Option B，fail-closed）：被审 artifact 必须带 `commit_sha`；`run_verification` 与 `report_verification` 入口都校验 verifier 工作区 `HEAD == artifact.commit_sha` 且跟踪文件无未提交改动（`git status --porcelain --untracked-files=no` 为空）；缺少 `commit_sha`、非 git 工作区、HEAD 不一致或有跟踪文件改动时一律拒绝并返回 `VERIFIER_WORKSPACE_NOT_AT_COMMIT`。这要求 **verification 期间 producer 保持 idle**（不提交、不改工作区）；隔离 worktree + 依赖挂载是下一步演进，不改变本约束的语义。
+- 基线防篡改改为按**被审 commit 内容**校验（`git show <commit_sha>:<path>`）而非工作区当前文件；`verification_reports` 的 `replay.commit` 固定为被审 artifact 的 `commit_sha`（`baseline_commit` 单独字段），并记录 `verified_commit` / `workspace_head_at_verify` / `dirty` 供审计核对。
 - 确认/审核类阶段可由规划者显式设置 `substantive_change_required=false`（`plan_stages` payload 或 `plan_stages_from_baseline` 的 `no_diff_plan_item_ids`），producer 不可自报。
 - push 门禁：`gate.passed` / `gate.blocked` 进时间线；去重签名只含排序后的稳定 `reason_codes`；`auto_push_on_pass` 默认关闭，失败回落末阶段 rework。
 

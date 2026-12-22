@@ -10,6 +10,7 @@ import fnmatch
 import hashlib
 import json
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -114,15 +115,124 @@ def hash_baseline_paths(workspace_root: Path | None, paths: list[str]) -> dict[s
     return hashes
 
 
+def _safe_git_paths(paths: list[str]) -> list[str]:
+    clean: list[str] = []
+    for raw in paths or []:
+        rel = str(raw).replace("\\", "/").strip().strip("/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if not rel or rel.startswith("../") or "/../" in rel or rel == "..":
+            continue
+        if rel.startswith("/") or (len(rel) > 1 and rel[1] == ":"):
+            continue
+        if rel not in clean:
+            clean.append(rel)
+    return clean
+
+
+def _git_bytes(repo_root: Path, *args: str) -> bytes:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True, check=True,
+    )
+    return proc.stdout
+
+
+def git_workspace_state(workspace_root: Path | None) -> dict[str, Any]:
+    """Describe the current git checkout: HEAD, tracked dirtiness, repo availability.
+
+    ``dirty`` uses ``--untracked-files=no`` so stray build artifacts do not block
+    verification; tracked edits or staged changes do.
+    """
+    if workspace_root is None:
+        return {"is_git": False, "head": None, "dirty": None, "dirty_files": []}
+    root = Path(workspace_root).expanduser().resolve()
+    try:
+        top = _git_bytes(root, "rev-parse", "--show-toplevel").decode("utf-8", "replace").strip()
+        head = _git_bytes(root, "rev-parse", "HEAD").decode("utf-8", "replace").strip()
+        status_raw = _git_bytes(root, "status", "--porcelain", "--untracked-files=no")
+    except Exception:  # noqa: BLE001 - non-git workspace (legacy/unit fixtures)
+        return {"is_git": False, "head": None, "dirty": None, "dirty_files": []}
+    dirty_files = []
+    for line in status_raw.decode("utf-8", "replace").splitlines():
+        if line.strip():
+            dirty_files.append(line[3:].strip() if len(line) > 3 else line.strip())
+    return {
+        "is_git": True,
+        "top_level": str(Path(top).resolve()),
+        "head": head or None,
+        "dirty": bool(dirty_files),
+        "dirty_files": dirty_files[:50],
+    }
+
+
+def hash_baseline_paths_at_commit(
+    repo_root: Path | None, commit_sha: str | None, paths: list[str],
+    *, locked: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Hash locked baseline paths from the committed tree (not the working tree).
+
+    Git blobs always store LF; on Windows a checkout with autocrlf can produce CRLF
+    working files, so the locked snapshot hash may be over the CRLF form. When the
+    blob's raw hash does not match the locked value we also try the CRLF-equivalent
+    hash (only to bridge line-ending conversion, not to ignore content changes).
+    """
+    hashes: dict[str, str] = {}
+    if repo_root is None or not str(commit_sha or "").strip():
+        return hashes
+    root = Path(repo_root).expanduser().resolve()
+    sha = str(commit_sha).strip()
+    for rel in _safe_git_paths([str(p or "") for p in paths or []]):
+        try:
+            listing = _git_bytes(
+                root, "ls-tree", "-r", "-z", "--name-only", sha, "--", rel,
+            )
+        except Exception:  # noqa: BLE001
+            hashes[rel] = "missing"
+            continue
+        names = [n for n in listing.decode("utf-8", "replace").split("\0") if n]
+        if not names:
+            hashes[rel] = "missing"
+            continue
+        for name in names:
+            try:
+                blob = _git_bytes(root, "show", f"{sha}:{name}")
+            except Exception:  # noqa: BLE001
+                hashes[name] = "missing"
+                continue
+            digest = hashlib.sha256(blob).hexdigest()
+            expected = (locked or {}).get(name)
+            if expected and expected != digest and b"\n" in blob:
+                crlf_digest = hashlib.sha256(blob.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")).hexdigest()
+                if crlf_digest == expected:
+                    digest = crlf_digest
+            hashes[name] = digest
+    return hashes
+
+
 def baseline_integrity_check(
-    baseline: dict[str, Any] | None, workspace_root: Path | None,
+    baseline: dict[str, Any] | None,
+    workspace_root: Path | None,
+    *,
+    commit_sha: str | None = None,
 ) -> dict[str, Any] | None:
-    """Compare current baseline hashes with the locked snapshot; None if no lock."""
+    """Compare locked baseline hashes with the reviewed commit (or legacy workspace).
+
+    When ``commit_sha`` is supplied the comparison is against ``git show
+    <commit_sha>:<path>``; workspace edits after the producer commit therefore
+    cannot mask or fake baseline tampering inside the reviewed commit.
+    """
     if not baseline:
         return None
     locked = dict(baseline.get("hashes") or {})
     paths = list(baseline.get("paths") or [])
-    current = hash_baseline_paths(workspace_root, paths)
+    sha = str(commit_sha or "").strip() or None
+    if sha:
+        current = hash_baseline_paths_at_commit(workspace_root, sha, paths, locked=locked)
+        source = "commit"
+    else:
+        current = hash_baseline_paths(workspace_root, paths)
+        source = "workspace"
     changed = sorted(
         key for key in set(locked) | set(current)
         if locked.get(key) != current.get(key)
@@ -136,6 +246,8 @@ def baseline_integrity_check(
         "summary": summary,
         "evidence": "stage_baseline:" + str(baseline.get("stage_id") or ""),
         "changed_files": changed,
+        "hash_source": source,
+        "baseline_commit": sha,
     }
 
 

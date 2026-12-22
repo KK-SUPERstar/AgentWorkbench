@@ -15,6 +15,7 @@ from pydantic_ai import RunContext
 
 from agent_workbench.runtime.verification import (
     baseline_integrity_check,
+    git_workspace_state,
     validate_verifier_command,
 )
 from agent_workbench.tools.context import SessionDeps
@@ -23,6 +24,80 @@ from agent_workbench.tools.workspace_tools import run_command
 
 def _json(data: dict[str, Any]) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _resolve_verifier_commit_sha(deps: SessionDeps) -> str | None:
+    """Reviewed commit bound to this verifier turn (artifact.commit_sha)."""
+    raw = str(getattr(deps, "verifier_commit_sha", None) or "").strip()
+    if raw:
+        return raw
+    planning = getattr(deps, "planning", None)
+    task_id = getattr(deps, "planning_task_id", None)
+    stage_id = getattr(deps, "verifier_stage_id", None)
+    revision = getattr(deps, "verifier_revision", None)
+    if planning is None or not task_id or not stage_id or revision is None:
+        return None
+    try:
+        cslice = planning.build_causal_slice(str(task_id), str(stage_id), int(revision))
+        return str(((cslice or {}).get("artifact") or {}).get("commit_sha") or "").strip() or None
+    except Exception:  # noqa: BLE001 - resolution failure handled as unbound/legacy
+        return None
+
+
+def _verifier_commit_guard(
+    deps: SessionDeps, root: Path | None,
+) -> tuple[str | None, dict[str, Any], dict[str, Any] | None]:
+    """Fail-closed: verifier must run on the reviewed artifact.commit_sha, clean.
+
+    Returns ``(expected_commit, workspace_state, error_payload)``. Missing
+    commit_sha, non-git workspace, HEAD mismatch, or tracked dirty files all refuse
+    verification with ``VERIFIER_WORKSPACE_NOT_AT_COMMIT``.
+    """
+    expected = _resolve_verifier_commit_sha(deps)
+    state = git_workspace_state(root)
+    if not expected:
+        return None, state, {
+            "status": "error", "error_code": "VERIFIER_WORKSPACE_NOT_AT_COMMIT",
+            "error": (
+                "VERIFIER_WORKSPACE_NOT_AT_COMMIT: 被审 artifact 缺少 commit_sha，"
+                "无法把验证绑定到明确 commit；请 producer 带 commit_sha 重新提交"
+            ),
+            "expected_commit": None,
+            "workspace_head_at_verify": state.get("head"),
+            "dirty": state.get("dirty"),
+        }
+    if not state.get("is_git"):
+        return expected, state, {
+            "status": "error", "error_code": "VERIFIER_WORKSPACE_NOT_AT_COMMIT",
+            "error": "VERIFIER_WORKSPACE_NOT_AT_COMMIT: 验证工作区不是 git 仓库，无法绑定被审 commit",
+            "expected_commit": expected, "workspace_head_at_verify": None, "dirty": None,
+        }
+    if str(state.get("head") or "") != expected:
+        return expected, state, {
+            "status": "error", "error_code": "VERIFIER_WORKSPACE_NOT_AT_COMMIT",
+            "error": (
+                "VERIFIER_WORKSPACE_NOT_AT_COMMIT: 工作区 HEAD="
+                f"{state.get('head')} 与被审 commit_sha={expected} 不一致；"
+                "审的是 commit，必须先把验证工作区对齐到被审 commit"
+            ),
+            "expected_commit": expected,
+            "workspace_head_at_verify": state.get("head"),
+            "dirty": state.get("dirty"),
+        }
+    if state.get("dirty"):
+        return expected, state, {
+            "status": "error", "error_code": "VERIFIER_WORKSPACE_NOT_AT_COMMIT",
+            "error": (
+                "VERIFIER_WORKSPACE_NOT_AT_COMMIT: 工作区存在未提交的跟踪文件改动 "
+                f"({', '.join((state.get('dirty_files') or [])[:5])})；"
+                "无法证明测试针对被审 commit，需等待 producer idle 或使用隔离 worktree"
+            ),
+            "expected_commit": expected,
+            "workspace_head_at_verify": state.get("head"),
+            "dirty": True,
+            "dirty_files": state.get("dirty_files") or [],
+        }
+    return expected, state, None
 
 
 async def ask_user(
@@ -187,6 +262,17 @@ async def run_verification(
             "stdout": "", "stderr": "", "duration_ms": 0,
         })
     root = deps.workspace_root.resolve()
+    expected_commit: str | None = None
+    workspace_state: dict[str, Any] = {}
+    if verifier_mode:
+        root_for_guard = deps.workspace_root.resolve() if deps.workspace_root else None
+        expected_commit, workspace_state, guard_error = _verifier_commit_guard(deps, root_for_guard)
+        if guard_error is not None:
+            guard_error.update({
+                "tool": "run_verification", "kind": kind,
+                "exit_code": None, "stdout": "", "stderr": "", "duration_ms": 0,
+            })
+            return _json(guard_error)
     detect_root = root
     if cwd:
         try:
@@ -247,6 +333,11 @@ async def run_verification(
     result["detected_by"] = detected_by
     result["passed"] = result.get("exit_code") == 0
     if verifier_mode:
+        result["verified_commit"] = expected_commit
+        result["workspace_head_at_verify"] = workspace_state.get("head")
+        result["dirty"] = workspace_state.get("dirty")
+        result["verification_binding"] = "commit" if expected_commit else "unbound"
+    if verifier_mode:
         checks = getattr(deps, "verifier_checks", None)
         if checks is not None:
             exit_code = result.get("exit_code")
@@ -290,14 +381,22 @@ async def report_verification(
     revision = getattr(deps, "verifier_revision", None)
     if not stage_id or revision is None:
         return _json({"status": "denied", "tool": "report_verification", "error": "当前会话没有可评审的 verifier 阶段"})
+    root = deps.workspace_root.resolve() if deps.workspace_root else None
+    expected_commit, workspace_state, guard_error = _verifier_commit_guard(deps, root)
+    if guard_error is not None:
+        guard_error["tool"] = "report_verification"
+        return _json(guard_error)
     checks = list(getattr(deps, "verifier_checks", None) or [])
     # 基线防篡改：每次报告前校验锁定哈希，并把基线 check 作为硬性检查加入。
+    # 有被审 commit 时按 commit 内容校验（不是工作区当前状态）。
     baseline_row = None
     try:
         baseline_row = deps.planning.repo.planning.get_stage_baseline(str(stage_id))
     except Exception:  # noqa: BLE001
         baseline_row = None
-    baseline_check = baseline_integrity_check(baseline_row, deps.workspace_root)
+    baseline_check = baseline_integrity_check(
+        baseline_row, deps.workspace_root, commit_sha=expected_commit,
+    )
     if baseline_check is not None:
         checks = [c for c in checks if c.get("name") != "baseline_tests"] + [baseline_check]
     if not checks:
@@ -308,14 +407,23 @@ async def report_verification(
     from agent_workbench.domain.entities import utc_now
 
     replay = {
-        "commit": (baseline_row or {}).get("commit_sha"),
+        # replay.commit = 被审 artifact 的 commit_sha（不是阶段基线 commit）。
+        "commit": expected_commit,
         "env": {
             "workspace_root": str(deps.workspace_root) if deps.workspace_root else None,
             "session_id": deps.session_id,
             "verified_at": utc_now(),
+            "verified_commit": expected_commit,
+            "workspace_head_at_verify": workspace_state.get("head"),
+            "dirty": workspace_state.get("dirty"),
+            "verification_binding": "commit" if expected_commit else "unbound",
         },
         "commands": [c.get("cmd") for c in checks if c.get("cmd")],
         "baseline_commit": getattr(deps, "verifier_baseline_commit", None),
+        "verified_commit": expected_commit,
+        "workspace_head_at_verify": workspace_state.get("head"),
+        "dirty": workspace_state.get("dirty"),
+        "verification_binding": "commit" if expected_commit else "unbound",
     }
     try:
         result = await deps.planning.report_verification_async(

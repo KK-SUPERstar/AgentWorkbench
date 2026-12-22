@@ -2717,6 +2717,8 @@ class TaskPlanningService:
                 "exit_code": int(raw.get("exit_code", 1)),
                 "summary": str(raw.get("summary") or "")[:1000],
                 "evidence": str(raw.get("evidence") or "")[:500],
+                **({"hash_source": str(raw.get("hash_source") or "")[:40]}
+                   if raw.get("hash_source") else {}),
             })
         if not clean_checks:
             raise PlanningError("verification_report 需要至少一条真实 check（先调用 run_verification）")
@@ -2788,8 +2790,15 @@ class TaskPlanningService:
         if causal_note:
             summary = (summary + " " if summary else "") + f"[causal override] {causal_note}"
         clean_replay = dict(replay or {})
+        artifact_commit = str(((causal_slice or {}).get("artifact") or {}).get("commit_sha") or "").strip()
+        if artifact_commit:
+            # replay.commit 语义固定为“被审 artifact 的 commit”，不能被 baseline_commit 混淆。
+            clean_replay["commit"] = artifact_commit
         clean_replay.setdefault("commands", [c["cmd"] for c in clean_checks if c.get("cmd")])
         clean_replay.setdefault("baseline_commit", proj.get("baseline_commit"))
+        verified_commit = clean_replay.get("verified_commit")
+        workspace_head_at_verify = clean_replay.get("workspace_head_at_verify")
+        dirty = clean_replay.get("dirty")
         report_id = new_id("vrep")
         created_at = utc_now()
         report_core = {
@@ -2800,6 +2809,10 @@ class TaskPlanningService:
             "causal_consistency": causal,
             "suggestions": clean_suggestions,
             "summary": summary, "replay": clean_replay,
+            "verified_commit": verified_commit,
+            "workspace_head_at_verify": workspace_head_at_verify,
+            "dirty": dirty,
+            "verification_binding": clean_replay.get("verification_binding"),
         }
         report = {
             "id": report_id, "task_id": task_id, **report_core,
