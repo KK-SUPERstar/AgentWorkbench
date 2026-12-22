@@ -1,101 +1,93 @@
 # AgentWorkbench
 
-Windows 11 本地优先的多会话智能 Agent 工作台。一个桌面进程内运行多个独立会话：每个会话绑定自己的模型、工作目录、系统提示词与工具权限；会话之间可通过持久化内部消息总线自动接力或主动通信；所有工具调用有真实审计记录。
+Windows 本地优先的多会话智能 Agent 工作台：多模型会话、群组协作、双层任务规划、阶段门禁、只读 Agent 审批者、上下文/记忆与完整审计。一个后端进程（FastAPI + asyncio）管理所有 Session；主要交互界面为 React Web UI，仓库同时保留 Flutter 桌面外壳。
 
-> 当前状态：P0（API Agent 主链路）通过；P1/P2 基本完成；P3/P4 真实验收通过；可靠性 P0/P1 完成（有明确边界）；P5 安装包通过；P6 产品体验通过；P7 Web Agent 独立验证闭环通过；P8 Native Agent（官方 Codex App Server）已接入；P9 Web Agent 已作为普通 Agent 接入 Runtime；Session-Centric 增量（AgentProfile、会话订阅、多协作图、会话中心 UI、Migration 8）已完成 R0–R6 真实验收，五项已知边界未验收。产品基线见 `Agent工作台_产品开发文档_V1.0.docx`；阶段进度与真实证据见 `PROGRESS.md`、`docs/ADR-SESSION-CENTRIC.md`、`docs/CODEX-NATIVE.md`、`docs/RELIABILITY-P0.md`、`docs/RELIABILITY-P1.md`、`docs/MEMORY-AUDIT.md`。
+> 当前版本 `0.1.0`，数据库 schema **36**（2026-12-22）。  
+> 已有能力与边界见 [产品说明](docs/guide/PRODUCT.md)；操作见 [使用说明](docs/guide/USER-GUIDE.md)；开发见 [开发说明](docs/guide/DEVELOPER-GUIDE.md)；运维见 [运维说明](docs/guide/OPERATIONS.md)。
 
-## 核心能力（V1.0）
+## 核心能力
 
-- 模型配置持久化；API Key 经 Windows DPAPI 加密，不进入普通数据库、日志或导出配置。
-- 多会话独立上下文；支持同模型多会话与异构模型。
-- 流式输出、工具调用表、停止、后台执行。
-- 本地工具：`list_files`、`read_file`、`search_files`、`write_file`、`apply_patch`、`run_command`、`git_status`。
-- 会话级权限：默认只读；显式开启写入与终端。
-- 会话通信：relay 自动接力 / active 主动通信；用户可配置有向通信边，支持双向、顺序、循环、广播；持久化投递、去重、预算与异常状态。
-- 执行事件审计：`execution_events` 持久化 turn、工具、命令、文件变更、测试结果、模型输出与 usage，供后续 Supervisor 消费。
-- 断线恢复：SQLite WAL + 待处理投递扫描 + 180 秒空闲 watchdog；结果未知的外部操作标记 `uncertain`，不自动重放。
-- 强杀恢复：运行中进程被强制结束后，turn 标记 `interrupted`，工具/外部副作用/在途投递标记 `uncertain`；提供人工核验、接受、放弃、强制重新排队。
-- Task/Turn/Delivery 分离：Task 有独立生命周期、参与会话、目标、预算、进度与验收；一个 Task 可包含多个 Agent、多个 Turn 和多次 Delivery。
-- 本地记忆：项目记忆、共享任务记忆、会话记忆；每轮注入项目/任务背景，任务轮次自动写交接摘要；支持记忆查看、编辑、删除。
-- 跨模型上下文：同一会话切换供应商/模型后保留对话历史与项目/任务记忆。
-- 外部副作用幂等：稳定键 `v2:<scope>:<tool>:<args_hash>`；`write_file`/`apply_patch` 与只读命令可缓存复用，非只读命令一律 `uncertain_only`，不确定结果不自动重放。
-- Task 预算：Token、模型调用、工具调用、墙钟四类硬上限；超限自动暂停，非强制恢复被拒绝，人工确认后可 override 并留审计事件。
-- 外部副作用审计：`write_file`、`apply_patch`、`run_command` 记录幂等键、参数哈希、执行状态、策略、尝试次数与人工处置结果。
-- 关闭主窗口隐藏到托盘，后台 worker 继续运行。
-- 四类 Agent 路线：API Agent（`pydantic_ai`）、Web Agent（`web_playwright`，浏览器账号 + 本地工具，已接入 Runtime）、Native Agent（`codex`，官方 app-server + ChatGPT 账号）、A2A Agent（仅保留路线）。
-- Native Agent 与 API Agent 平权：同一套 Runtime/消息总线/Task/预算/Supervisor；Codex 自带 shell、apply_patch、MCP 与沙箱；审批按会话权限自动裁决并逐条留痕；线程 id 持久化，支持关掉重开续聊。
+- **多会话与模型**：每个 Session 独立模型、工作区、提示词、上下文与工具权限；支持 API Agent（Pydantic AI）、Web Agent（Playwright）、Native Agent（Codex app-server）；API Key 经 Windows DPAPI 加密。
+- **本地工具与权限**：文件读写/搜索、`apply_patch`、终端、Git、验证执行等；默认只读，写/终端/危险权限需显式开启；工具调用有 `tool_calls` / `execution_events` 审计。
+- **群组与协作**：有向协作拓扑、relay 自动接力 / active 主动通信、@成员、暂停/继续/停止、预算；群组是薄控制器，复用同一 Runtime 与消息总线；成员支持结构化意图与业务角色 `role`。
+- **双层任务规划**：不可变基线版本 + 稳定 `plan_item_id` 的 stage 执行；Agent 可提案但不能直接改写人类基线；阶段生成手动且幂等。
+- **审批策略与只读审批者**：任务级 `approval_policy`（`human_only` 默认 / `agent_reviewer` / `auto`）、`requires_human_approval=["baseline"]` 人工 veto；只读审批者只能调用只读审计工具 + `decide_task_baseline`（accept / reject / escalate），不能自批、不能改规则。
+- **阶段门禁与验证**：独立 verifier 只读隔离，以退出码为权威，强制 producer ≠ reviewer；因果一致性校验；push 门禁可审计；`auto_push_on_pass` 默认关闭；人工可 revert。
+- **上下文与记忆**：项目/任务/会话记忆；ContextManager 分层压缩、pinned facts、90% 保护与阻断冷却。
+- **可靠性与恢复**：SQLite WAL、持久化投递去重、Task 四类预算硬上限、外部副作用幂等键、强杀恢复、`uncertain` 不自动重放、人工处置留痕。
+- **可观测**：`plan_events` / `stage_events` / `execution_events` / `verification_reports`；健康检查与指标接口。
 
-## 技术基线
+> **边界**：通用权限申请 / 按 scope 的写授权 / 权限审批队列（以及“大老板 Agent”设想）目前只是设计讨论，尚未实现；当前已实现的是 task 级基线 `approval_policy` 与只读基线审批者。详见 [规划与审批](docs/guide/PLANNING-APPROVAL.md)。
 
-- Python 3.12
-- Flutter 3.50（Windows 桌面外壳）+ FastAPI/asyncio 后端（独立进程，`agent_workbench.api.server`）
-- SQLite（WAL）
-- Pydantic AI 2.77.0（仅作为 API Agent 适配器内部执行引擎）
-- Pydantic AI Harness 0.77.0（官方 FileSystem/Workspace/Compaction/Memory/ConversationStore 能力库）
-- 统一 `AgentAdapter`：API Agent、Web Agent、Native Agent（Codex app-server）均已实现；A2A 仅保留路线。
+## 快速开始
 
-## 快速开始（开发）
+要求：Windows、Python 3.12、Node.js/npm（构建 Web 前端）。
 
 ```powershell
-# 1) 创建虚拟环境（Python 3.12）
+# 1) 安装后端（已有 venv 可跳过）
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# 2) 运行测试
-.\.venv\Scripts\python.exe -m pytest
+# 2) 构建 Web 前端
+cd web
+npm install
+npm test -- --run
+npm run build          # 产物位于 web/dist
+cd ..
 
-# 3) 启动桌面应用
-.\.venv\Scripts\python.exe -m agent_workbench
+# 3) 启动后端并托管 Web UI（token 自定，仅本机使用）
+.\.venv\Scripts\python.exe -m agent_workbench.api.server `
+  --host 127.0.0.1 --port 8766 `
+  --token <local-token> `
+  --web-dist .\web\dist
 ```
 
-运行数据默认位于 `%LOCALAPPDATA%\AgentWorkbench`，与源码、用户工程分离。
+浏览器打开 `http://127.0.0.1:8766/`。健康检查：`GET /system/health`（携带 `Authorization: Bearer <local-token>`）。
 
-Web Agent（已接入 GUI，Open WebUI 预设）：
+前端开发模式：`cd web; npm run dev`，`/api` 代理到 `AW_BACKEND_URL`（默认 `http://127.0.0.1:8765`）。
+
+运行数据默认位于 `%LOCALAPPDATA%\AgentWorkbench`（可用 `AGENT_WORKBENCH_DATA_DIR` 或 `--data-dir` 重定向），与源码和用户工程隔离。Flutter 桌面外壳仍可通过 `start-gui.cmd` 启动打包产物（需先 `cd frontend; flutter build windows --release`）。
+
+## 验证与门禁
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-web-p0.lock
-.\.venv\Scripts\python.exe -m playwright install chromium
-.\.venv\Scripts\python.exe scripts\p0_web_adapter.py
+# 后端测试（务必使用独立数据目录，勿碰活库）
+$env:AGENT_WORKBENCH_DATA_DIR="$env:TEMP\aw-dev"
+.\.venv\Scripts\python.exe -m pytest -q
+
+# 前端
+cd web
+npm test -- --run
+npm run build
+cd ..
+
+# 仓库门禁
+.\.venv\Scripts\python.exe scripts\check_boundaries.py --strict-size
+.\.venv\Scripts\python.exe scripts\check_feature_parity.py --root .
+.\.venv\Scripts\python.exe scripts\scan_producer_reviewer_conflicts.py --db <db-path>
 ```
 
-该适配器只验证本地 fixture，不登录 ChatGPT/Claude，不代表真实平台可用。
+## 文档导航
+
+| 文档 | 内容 |
+|---|---|
+| [docs/README.md](docs/README.md) | 文档总入口与现有设计/契约/历史审计索引 |
+| [产品说明](docs/guide/PRODUCT.md) | 定位、核心概念、能力地图与边界 |
+| [使用说明](docs/guide/USER-GUIDE.md) | 启动、会话、群组、规划、审批、角色、记忆、FAQ |
+| [规划与审批](docs/guide/PLANNING-APPROVAL.md) | 基线/阶段、事件流、`approval_policy`、只读审批者、权限审批设计边界 |
+| [开发说明](docs/guide/DEVELOPER-GUIDE.md) | 架构分层、模块职责、数据流、迁移、测试、门禁、提交流程 |
+| [运维说明](docs/guide/OPERATIONS.md) | 启动与健康检查、备份恢复、升级迁移、发布与安全清单 |
+| [AGENTS.md](AGENTS.md) | 开发纪律、不可违反的边界、最新变更记录 |
+| [docs/audit/V0.1.0-FOLLOWUPS-2026-12-21.md](docs/audit/V0.1.0-FOLLOWUPS-2026-12-21.md) | 阶段验收与真实测试/迁移记录（含 Migration 36） |
 
 ## 目录
 
+```text
+src/agent_workbench/   后端：api / application / runtime / adapters / providers / tools /
+                       messaging / storage / events / security / codegraph
+web/                   React + TypeScript + Vite Web UI（主界面）
+frontend/              Flutter 桌面外壳（保留/打包）
+tests/                 后端 pytest 套件
+scripts/               门禁、迁移验证、验收脚本
+docs/                  说明文档（guide/）与架构/契约/历史审计
 ```
-src/agent_workbench/
-  api/           FastAPI 后端（桌面端为 frontend/ 的 Flutter 外壳）
-  application/   统一用例
-  runtime/       事件驱动多会话调度、取消、会话 worker
-  adapters/      统一 AgentAdapter；Pydantic AI / Web 占位
-  providers/     模型适配与真实连接探测
-  tools/         工具注册、权限、路径守卫、补丁
-  messaging/     持久化投递与唤醒
-  storage/       迁移与仓储
-  security/      DPAPI 凭据
-tests/           单元、集成、真实验收
-docs/            P0 验证、架构、V1.1 设计
-scripts/         P0 验证、Web 机制探测
-artifacts/p0/    P0 真实证据 JSON
-```
-
-## 文档
-
-- `PROGRESS.md`：阶段门禁、当前进度、恢复指引
-- `AGENTS.md`：开发纪律与接手说明
-- `docs/P0-VERIFICATION.md`：P0 真实技术验证报告
-- `docs/ARCHITECTURE-V2.md`：统一 Adapter、事件驱动 Runtime、有向拓扑决策
-- `docs/RELIABILITY-P0.md`：强杀、uncertain 恢复、DNS/TLS/响应丢失、Task 实体
-- `docs/RELIABILITY-P1.md`：外部副作用幂等边界、Task 预算、多 Agent 聚合与 Migration 5
-- `docs/ADR-SESSION-CENTRIC.md`：Session-Centric、AgentProfile、订阅、协作图与验收门禁
-- `docs/DATA-MODEL-SESSION-CENTRIC.md`：Migration 8、事件日志、收件箱、唤醒与恢复
-- `docs/MEMORY-AUDIT.md`：项目/共享/会话记忆与跨模型上下文
-- `docs/WEB-AGENT.md`：Web Agent 接入、账号、恢复、权限与验收
-- `docs/V1.1-WEB-SESSION-AGENT.md`：Web 登录 Agent 的早期设计提案
-
-## 安全说明
-
-- 默认只读；写入与终端权限必须由用户显式开启。
-- 终端权限属于高风险能力；路径守卫不能约束任意 shell 命令。
-- 不承诺进程级安全沙箱；不要在工作区放置无关敏感凭据。
-- API Key 仅以 DPAPI 密文落盘，运行时解密到内存，日志统一脱敏。

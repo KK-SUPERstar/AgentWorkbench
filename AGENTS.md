@@ -16,7 +16,8 @@
 2. `PROGRESS.md`（阶段状态、已完成、下一步）
 3. `docs/audit/R2.6-ACCEPTANCE.md`、`docs/audit/R3-GROUP-FRONTEND-VERIFY.md`（最近两次验收的真实数字与边界）
 4. `docs/audit/FEATURE-PARITY-GATE.md`（能力对齐门禁怎么判）
-5. 本文件
+5. `docs/README.md` 与 `docs/guide/`（当前说明文档：产品、使用、规划审批、开发、运维）
+6. 本文件
 
 ## 1. 不可违反的纪律
 
