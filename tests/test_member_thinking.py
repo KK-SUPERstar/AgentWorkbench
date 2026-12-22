@@ -589,3 +589,45 @@ def test_supported_thinking_capability_reaches_pydantic_request() -> None:
         ModelSettings(thinking="high"), ModelRequestParameters()
     )
     assert params.thinking is None
+
+
+def test_thinking_profile_is_partial_merge_and_openai_only() -> None:
+    from agent_workbench.providers.factory import build_model
+
+    def _cfg(provider: str, model_id: str, base_url: str, capabilities: dict) -> ModelConfig:
+        return ModelConfig(
+            id="m_merge",
+            display_name="m_merge",
+            provider=provider,
+            model_id=model_id,
+            base_url=base_url,
+            timeout_s=30,
+            max_output=1024,
+            capabilities=capabilities,
+        )
+
+    # Partial dict profile is merged on top of Pydantic AI's provider profile:
+    # known-model fields such as context_window must be preserved.
+    baseline = build_model(
+        _cfg("openai", "gpt-5.2", "https://api.openai.com/v1", {}), "sk-test"
+    )
+    marked = build_model(
+        _cfg("openai", "gpt-5.2", "https://api.openai.com/v1", {"supports_thinking": True}),
+        "sk-test",
+    )
+    assert baseline.profile.get("context_window") == 400000
+    assert marked.profile.get("context_window") == baseline.profile.get("context_window")
+    assert marked.profile.get("openai_supports_reasoning") == baseline.profile.get(
+        "openai_supports_reasoning"
+    )
+    assert marked.profile.get("supports_thinking") is True
+
+    # Anthropic branch never receives OpenAI profile keys; its default profile
+    # already supports unified thinking via its own adapter semantics.
+    anthropic = build_model(
+        _cfg("anthropic", "claude-opus-5-5", "https://api.anthropic.com", {"supports_thinking": True}),
+        "sk-test",
+    )
+    assert anthropic.__class__.__name__ == "AnthropicModel"
+    assert anthropic.profile.get("supports_thinking") is True
+    assert not [key for key in anthropic.profile if str(key).startswith("openai_")]

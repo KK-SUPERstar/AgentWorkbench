@@ -8,7 +8,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
 from agent_workbench.domain.entities import ModelConfig
-from agent_workbench.providers.specs import spec_for
+from agent_workbench.providers.specs import ProviderSpec, spec_for
 
 
 class ProviderConfigError(ValueError):
@@ -48,17 +48,20 @@ def build_http_client(config: ModelConfig) -> httpx2.AsyncClient:
     return create_async_httpx2_client(timeout=timeout)
 
 
-def _thinking_profile(config: ModelConfig) -> dict[str, Any] | None:
-    """Tell Pydantic AI that an explicitly marked model accepts unified ``thinking``.
+def _thinking_profile(config: ModelConfig, spec: ProviderSpec) -> dict[str, Any] | None:
+    """Return an OpenAI-compatible profile override for capability-marked models.
 
-    ``OpenAIChatModel`` otherwise derives ``supports_thinking`` from its built-in
-    model-name profiles (GPT/o-series/DeepSeek). Unknown OpenAI-compatible model
-    ids (``doubao-*``, ``fake-think``, custom gateways) resolve to
-    ``supports_thinking=False`` and ``Model.prepare_request`` silently strips
-    ``ModelSettings.thinking``. AW's ``capabilities.supports_thinking`` is the
-    authoritative opt-in, so pass a profile override when it is true; otherwise
-    keep Pydantic AI's default profile unchanged.
+    Only ``openai`` / ``openai_compatible`` providers use the OpenAI
+    ``reasoning_effort`` mapping. Anthropic (and any future non-OpenAI kind)
+    keeps its own provider profile and is never given OpenAI profile keys.
+
+    Pydantic AI merges a partial profile dict on top of its provider/profile
+    defaults (``Model.profile`` uses ``merge_profile``), so returning only
+    ``supports_thinking`` preserves known-model fields such as
+    ``context_window`` and ``openai_supports_reasoning``.
     """
+    if spec.kind not in {"openai", "openai_compatible"}:
+        return None
     capabilities = config.capabilities if isinstance(config.capabilities, dict) else {}
     if capabilities.get("supports_thinking") is True:
         return {"supports_thinking": True}
@@ -100,7 +103,9 @@ def build_model(config: ModelConfig, api_key: str | None) -> Model:
         api_key=api_key,
         http_client=http_client,
     )
-    return OpenAIChatModel(model_id, provider=provider, profile=_thinking_profile(config))
+    return OpenAIChatModel(
+        model_id, provider=provider, profile=_thinking_profile(config, spec)
+    )
 
 
 def model_settings(config: ModelConfig, *, thinking: str | None = None) -> ModelSettings:

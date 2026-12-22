@@ -182,7 +182,14 @@ def audit_injection(
     effective_thinking: str | None = None,
     downgraded_reason: str | None = None,
 ) -> dict[str, Any]:
-    """生成可落库的注入审计：总目标是否存在、成员意图是否结构化、本轮 ask 是否成立。"""
+    """生成可落库的注入审计：总目标是否存在、成员意图是否结构化、本轮 ask 是否成立。
+
+    ``effective_thinking`` 是 AW 解析降级后、准备交给模型适配器的生效档位，
+    不是仅配置意图；在标准 Pydantic AI OpenAI-compatible 路径，工厂 profile
+    保证 ``high`` 实际以 ``reasoning_effort="high"`` 下发，审计应与出站一致。
+    若适配器/供应商不使用该字段（如 Codex 原生、非 OpenAI 思考协议），以实际
+    出站参数为准，不能仅凭本字段判断模型内部是否思考。
+    """
     fields = intent_fields(raw_intent)
     normalized = normalize_intent(raw_intent)
     configured_thinking = (
