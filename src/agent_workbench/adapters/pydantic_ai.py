@@ -320,6 +320,7 @@ class PydanticAIAdapter(AgentAdapter):
         return {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
+            "reasoning_tokens": int(getattr(usage, "output_reasoning_tokens", 0) or 0),
             "requests": usage.requests,
             "tool_calls": usage.tool_calls,
             "cost": str(usage.cost) if usage.cost is not None else None,

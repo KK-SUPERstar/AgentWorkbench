@@ -10,6 +10,7 @@ from typing import Any
 
 from agent_workbench.domain.entities import AgentGroup
 from agent_workbench.messaging.conversations import ConversationMessage
+from agent_workbench.providers.specs import model_supports_thinking
 
 
 class GroupReadMixin:
@@ -58,6 +59,10 @@ class GroupReadMixin:
         members = []
         for member in self.repo.groups.members(group_id):
             session = self.repo.sessions.get(member.session_id)
+            model_config = None
+            models = getattr(self.repo, "models", None)
+            if session is not None and models is not None:
+                model_config = models.get(getattr(session, "model_config_id", "") or "")
             members.append({
                 "session_id": member.session_id,
                 "agent_id": member.agent_id,
@@ -67,7 +72,12 @@ class GroupReadMixin:
                 "name": session.name if session else "（会话已删除）",
                 "status": session.status if session else "deleted",
                 "connection_state": session.connection_state if session else "offline",
+                "model_config_id": (
+                    (getattr(session, "model_config_id", "") or None) if session else None
+                ),
                 "model_display_name": session.model_display_name if session else "",
+                # 三值：True=明确支持，False=明确不支持/未标记，None=成员尚未绑定可用模型。
+                "model_supports_thinking": model_supports_thinking(model_config),
                 "workspace_path": session.workspace_path if session else None,
                 # 人工定义的成员分工 + 群组范围内可用的工具执行能力。
                 "member_intent": member_intents.get(member.session_id, ""),

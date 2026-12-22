@@ -86,13 +86,25 @@ def build_model(config: ModelConfig, api_key: str | None) -> Model:
     return OpenAIChatModel(model_id, provider=provider)
 
 
-def model_settings(config: ModelConfig) -> ModelSettings:
+def model_settings(config: ModelConfig, *, thinking: str | None = None) -> ModelSettings:
+    """Build Pydantic AI model settings.
+
+    ``thinking`` is the group member's resolved effective level (``off`` /
+    ``high``); when provided it overrides the model-level default in
+    ``config.params["thinking"]``. Group members always pass an explicit
+    value so their checkbox is authoritative; non-group sessions keep the
+    model default by passing ``None``.
+    """
     params: dict[str, Any] = dict(config.params or {})
     settings: dict[str, Any] = {}
     for key in ("temperature", "top_p", "top_k", "max_tokens", "seed", "parallel_tool_calls"):
         if key in params and params[key] is not None:
             settings[key] = params[key]
-    if "thinking" in params and params["thinking"]:
+    if thinking == "high":
+        settings["thinking"] = "high"
+    elif thinking == "off":
+        settings["thinking"] = False
+    elif "thinking" in params and params["thinking"]:
         settings["thinking"] = params["thinking"]
     if "extra_body" in params and isinstance(params["extra_body"], dict):
         settings["extra_body"] = params["extra_body"]

@@ -25,4 +25,32 @@ describe('GroupMemberStatusRail', () => {
     expect(screen.getByTestId('group-member-status-online')).toHaveTextContent('Gamma')
     expect(screen.getByTestId('group-member-handoff-arrow')).toBeInTheDocument()
   })
+
+  it('shows a thinking badge and flags a downgraded member when model support is false', () => {
+    const thinkingMembers: GroupMember[] = [
+      {
+        ...members[0],
+        member_intent: { goal: 'g', done_criteria: 'd', thinking: 'high' },
+        model_supports_thinking: true,
+      },
+      {
+        ...members[1],
+        member_intent: { goal: 'g', done_criteria: 'd', thinking: 'high' },
+        model_supports_thinking: false,
+      },
+      members[2],
+    ]
+    render(
+      <GroupMemberStatusRail
+        members={thinkingMembers}
+        currentSpeakerId="a"
+        nextSpeakerId="b"
+        groupStatus="active"
+      />,
+    )
+    expect(screen.getByTestId('member-thinking-badge-a')).toBeInTheDocument()
+    const downgraded = screen.getByTestId('member-thinking-badge-b')
+    expect(downgraded).toHaveAttribute('title')
+    expect(screen.queryByTestId('member-thinking-badge-c')).not.toBeInTheDocument()
+  })
 })

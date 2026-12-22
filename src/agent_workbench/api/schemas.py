@@ -7,7 +7,7 @@ in the service so both Qt UI and REST clients get identical errors.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,8 +22,10 @@ class ModelPayload(BaseModel):
     context_limit: int = Field(default=128_000, ge=1_000, le=10_000_000)
     max_output: int = Field(default=8_192, ge=1, le=1_000_000)
     timeout_s: float = Field(default=180.0, gt=0, le=3_600)
-    params: dict[str, Any] = Field(default_factory=dict)
-    capabilities: dict[str, Any] = Field(default_factory=dict)
+    # PUT /models/{id}: None/omitted preserves the existing JSON object;
+    # an explicit {} clears it. POST creates use None as an empty object.
+    params: dict[str, Any] | None = Field(default=None, description="模型参数；更新时 None 保留原值，{} 显式清空")
+    capabilities: dict[str, Any] | None = Field(default=None, description="模型能力标记；更新时 None 保留原值，{} 显式清空")
     enabled: bool = True
     api_key: str | None = None
 
@@ -214,6 +216,9 @@ class StructuredMemberIntent(BaseModel):
     done_criteria: str = Field(..., max_length=2000)
     handoff_rule: str = Field(default="", max_length=2000)
     text: str = Field(default="", max_length=4000)
+    # 群组成员级深度思考：二态显式覆盖（off=关闭，high=开启）。
+    # 不在群组内继承 model_configs.params["thinking"]；该默认只用于非群组会话。
+    thinking: Literal["off", "high"] = "off"
 
     @model_validator(mode="after")
     def _require_goal_and_done_criteria(self):

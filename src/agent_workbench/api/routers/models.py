@@ -57,7 +57,17 @@ async def save_model(payload: ModelPayload, service: AppService = Depends(get_se
 @router.put("/{model_id}")
 async def update_model(model_id: str, payload: ModelPayload, service: AppService = Depends(get_service), log=Depends(get_log)) -> dict:
     payload.id = model_id
-    config = service.save_model(_to_config(payload), api_key=payload.api_key)
+    existing = service.get_model(model_id)
+    config = _to_config(payload)
+    if existing is not None:
+        # None / omitted => preserve stored JSON object; explicit {} => clear.
+        if "params" not in payload.model_fields_set or payload.params is None:
+            config.params = dict(existing.params or {})
+        if "capabilities" not in payload.model_fields_set or payload.capabilities is None:
+            config.capabilities = dict(existing.capabilities or {})
+        if payload.api_key is None:
+            config.credential_ref = existing.credential_ref
+    config = service.save_model(config, api_key=payload.api_key)
     log.write("audit", "model_updated", model_id=config.id)
     return to_jsonable(config)
 

@@ -2,7 +2,12 @@ import { ArrowRight, Bot } from 'lucide-react'
 import type { GroupMember } from '../../api/types'
 import { useT } from '../../lib/i18n'
 import { cn } from '../../lib/utils'
-import { groupMemberActivities, type GroupMemberActivity } from './group-utils'
+import { Badge } from '../../components/ui/badge'
+import {
+  groupMemberActivities,
+  memberThinkingEnabled,
+  type GroupMemberActivity,
+} from './group-utils'
 
 const activityTone: Record<GroupMemberActivity, string> = {
   speaking: 'border-success/45 bg-success-dim text-success',
@@ -77,6 +82,20 @@ export function GroupMemberStatusRail({
                       <span className="max-w-[100px] truncate font-normal text-fg-subtle">
                         · {member.model_display_name}
                       </span>
+                    ) : null}
+                    {memberThinkingEnabled(member) ? (
+                      <Badge
+                        variant={member.model_supports_thinking === false ? 'warning' : 'accent'}
+                        className="px-1 py-0 text-[9px]"
+                        title={
+                          member.model_supports_thinking === false
+                            ? t('group.dialog.member.thinking.unsupported')
+                            : undefined
+                        }
+                        data-testid={`member-thinking-badge-${member.session_id}`}
+                      >
+                        {t('group.member.thinkingBadge')}
+                      </Badge>
                     ) : null}
                   </div>
                 </div>

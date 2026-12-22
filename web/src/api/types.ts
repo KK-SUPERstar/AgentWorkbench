@@ -166,6 +166,8 @@ export interface MemberIntent {
   done_criteria?: string
   handoff_rule?: string
   text?: string
+  /** 群组成员级深度思考：off=关闭，high=开启；未设置按 off。 */
+  thinking?: 'off' | 'high'
   [key: string]: unknown
 }
 
@@ -205,6 +207,9 @@ export interface GroupMember {
   status?: string
   connection_state?: string
   model_display_name?: string
+  model_config_id?: string | null
+  /** 三值：true=支持，false=不支持/未标记，null=尚未绑定可用模型。 */
+  model_supports_thinking?: boolean | null
   workspace_path?: string | null
   /** 26 + 结构化意图：legacy 字符串或 {role, goal, scope, done_criteria, handoff_rule} */
   member_intent?: string | MemberIntent

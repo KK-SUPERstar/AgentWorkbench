@@ -9,6 +9,8 @@ import type {
 } from '../../api/types'
 import type { Tone } from '../../components/ui/badge'
 
+export type MemberThinking = 'off' | 'high'
+
 export interface NormalizedMemberIntent {
   role: string
   goal: string
@@ -16,13 +18,16 @@ export interface NormalizedMemberIntent {
   done_criteria: string
   handoff_rule: string
   text: string
+  thinking: MemberThinking
 }
 
-/** 结构化意图：把 legacy 字符串或 {role, goal, scope, done_criteria, handoff_rule} 归一为字段。 */
+/** 结构化意图：把 legacy 字符串或结构化对象归一为字段；thinking 缺省按 off。 */
 export function normalizeMemberIntent(raw: string | MemberIntent | null | undefined): NormalizedMemberIntent {
-  if (!raw) return { role: '', goal: '', scope: '', done_criteria: '', handoff_rule: '', text: '' }
+  if (!raw) {
+    return { role: '', goal: '', scope: '', done_criteria: '', handoff_rule: '', text: '', thinking: 'off' }
+  }
   if (typeof raw === 'string') {
-    return { role: '', goal: raw, scope: '', done_criteria: '', handoff_rule: '', text: '' }
+    return { role: '', goal: raw, scope: '', done_criteria: '', handoff_rule: '', text: '', thinking: 'off' }
   }
   return {
     role: String(raw.role ?? ''),
@@ -31,6 +36,7 @@ export function normalizeMemberIntent(raw: string | MemberIntent | null | undefi
     done_criteria: String(raw.done_criteria ?? ''),
     handoff_rule: String(raw.handoff_rule ?? ''),
     text: String(raw.text ?? ''),
+    thinking: raw.thinking === 'high' ? 'high' : 'off',
   }
 }
 
@@ -41,7 +47,8 @@ export function serializeMemberIntent(intent: NormalizedMemberIntent): string | 
     Boolean(intent.scope.trim()) ||
     Boolean(intent.done_criteria.trim()) ||
     Boolean(intent.handoff_rule.trim()) ||
-    Boolean(intent.text.trim())
+    Boolean(intent.text.trim()) ||
+    intent.thinking === 'high'
   if (!intent.goal.trim() && !hasStructured) return null
   if (!hasStructured) return intent.goal.trim()
   return {
@@ -51,6 +58,7 @@ export function serializeMemberIntent(intent: NormalizedMemberIntent): string | 
     done_criteria: intent.done_criteria.trim(),
     handoff_rule: intent.handoff_rule.trim(),
     text: intent.text.trim(),
+    thinking: intent.thinking,
   }
 }
 
@@ -60,12 +68,17 @@ export function validateMemberIntent(intent: NormalizedMemberIntent): 'goal' | '
     Boolean(intent.scope.trim()) ||
     Boolean(intent.done_criteria.trim()) ||
     Boolean(intent.handoff_rule.trim()) ||
-    Boolean(intent.text.trim())
+    Boolean(intent.text.trim()) ||
+    intent.thinking === 'high'
   // 空意图或只有 goal（回退 legacy 字符串）不强制对象 schema。
   if (!hasStructured) return null
   if (!intent.goal.trim()) return 'goal'
   if (!intent.done_criteria.trim()) return 'done_criteria'
   return null
+}
+
+export function memberThinkingEnabled(member: GroupMember): boolean {
+  return normalizeMemberIntent(member.member_intent).thinking === 'high'
 }
 
 export function intentAskOf(message: GroupMessage): IntentAsk | null {

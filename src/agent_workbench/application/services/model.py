@@ -83,11 +83,21 @@ class ModelService(ServiceBase):
         self.validate_model_config(config)
         if config.id is None or not config.id:
             config.id = new_id("model")
+        existing = self.repo.models.get(config.id)
         if api_key:
-            secret_id = config.credential_ref or new_id("cred")
+            # Reuse the existing credential slot on edit so old secrets do not
+            # become orphaned; only allocate a new ref for a new model/key.
+            secret_id = (
+                config.credential_ref
+                or (existing.credential_ref if existing is not None else None)
+                or new_id("cred")
+            )
             self.credentials.save(secret_id, api_key)
             config.credential_ref = secret_id
-        existing = self.repo.models.get(config.id)
+        elif existing is not None and not config.credential_ref:
+            # Editing other fields without re-entering the API key must keep
+            # the stored credential reference.
+            config.credential_ref = existing.credential_ref
         if existing is None:
             return self.repo.models.create(config)
         return self.repo.models.update(config)

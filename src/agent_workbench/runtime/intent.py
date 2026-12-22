@@ -24,6 +24,7 @@ INTENT_FIELDS = ("role", "goal", "scope", "done_criteria", "handoff_rule")
 INTENT_FIELD_LIMIT = 2000
 INTENT_TEXT_LIMIT = 4000
 INTENT_SIGNAL_KINDS = ("blocked", "need_info", "handoff")
+INTENT_THINKING_VALUES = ("off", "high")
 INTENT_PAUSING_SIGNALS = ("blocked", "need_info")
 SIGNAL_LABELS = {
     "blocked": "受阻（blocked）",
@@ -47,11 +48,17 @@ def is_structured_intent(raw: Any) -> bool:
     """是否携带任一结构化字段（纯字符串 / 空对象不算）。"""
     if not isinstance(raw, dict):
         return False
+    if _clean(raw.get("thinking"), 16).lower() == "high":
+        return True
     return any(_clean(raw.get(key), 1) for key in INTENT_FIELDS)
 
 
-def normalize_intent(raw: Any) -> str | dict[str, str] | None:
-    """归一化成员意图：legacy 字符串保持字符串，结构化对象归一为字段字典。"""
+def normalize_intent(raw: Any) -> str | dict[str, Any] | None:
+    """归一化成员意图：legacy 字符串保持字符串，结构化对象归一为字段字典。
+
+    ``thinking`` 是群组成员级二态开关：只保留 ``high``，``off`` / 缺省省略，
+    以保持未启用 thinking 的旧意图 ``intent_ref`` 哈希不变。
+    """
     if raw is None:
         return None
     if isinstance(raw, str):
@@ -60,10 +67,14 @@ def normalize_intent(raw: Any) -> str | dict[str, str] | None:
     if isinstance(raw, dict):
         fields = {key: _clean(raw.get(key), INTENT_FIELD_LIMIT) for key in INTENT_FIELDS}
         text = _clean(raw.get("text"), INTENT_TEXT_LIMIT)
-        if any(fields.values()):
-            result: dict[str, str] = {key: value for key, value in fields.items() if value}
+        thinking = _clean(raw.get("thinking"), 16).lower()
+        high = thinking == "high"
+        if any(fields.values()) or high:
+            result: dict[str, Any] = {key: value for key, value in fields.items() if value}
             if text:
                 result["text"] = text
+            if high:
+                result["thinking"] = "high"
             return result
         return text or None
     text = _clean(raw, INTENT_TEXT_LIMIT)
@@ -168,9 +179,18 @@ def audit_injection(
     group_objective: str = "",
     handoff: str = "",
     round_no: int = 0,
+    effective_thinking: str | None = None,
+    downgraded_reason: str | None = None,
 ) -> dict[str, Any]:
     """生成可落库的注入审计：总目标是否存在、成员意图是否结构化、本轮 ask 是否成立。"""
     fields = intent_fields(raw_intent)
+    normalized = normalize_intent(raw_intent)
+    configured_thinking = (
+        "high"
+        if isinstance(normalized, dict) and normalized.get("thinking") == "high"
+        else "off"
+    )
+    effective = effective_thinking if effective_thinking is not None else configured_thinking
     structured = is_structured_intent(raw_intent)
     has_intent = bool(render_member_intent(raw_intent))
     legacy = has_intent and not structured
@@ -195,6 +215,9 @@ def audit_injection(
         "fields": {key: bool(fields.get(key)) for key in INTENT_FIELDS},
         "ask": ask or {},
         "handoff": handoff or "",
+        "thinking": configured_thinking,
+        "effective_thinking": effective,
+        "downgraded_reason": downgraded_reason,
         "missing": missing,
         "passed": passed,
     }

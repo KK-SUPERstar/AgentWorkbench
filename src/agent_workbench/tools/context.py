@@ -50,6 +50,8 @@ class SessionDeps:
     member_intent: str = ""
     # 结构化意图：群组总目标（Task.goal / group.objective），注入在成员意图之前。
     group_objective: str = ""
+    # 群组成员级深度思考（二态显式覆盖）：off / high；非群组会话为 None。
+    member_thinking: str | None = None
     # 结构化意图：成员显式上报意图状态 blocked / need_info / handoff 的回调。
     # 群组 relay（handoff != message）与独立 relay 协作都会注入该回调。
     group_intent_signal: Callable[[str, str, Any], Awaitable[dict[str, Any]]] | None = None

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 from pathlib import Path
 from typing import Any
 
@@ -28,10 +29,11 @@ from agent_workbench.config import (
 )
 from agent_workbench.domain.entities import Session, Turn
 from agent_workbench.domain.enums import MessageKind, MessageRole, SessionStatus
+from agent_workbench.providers.specs import resolve_member_thinking
 from agent_workbench.runtime.context_budget import trim_injected_context
 from agent_workbench.runtime.context_engine import record_group_intent_audit
 from agent_workbench.runtime.guard import ExecutionGuard, GuardConfig
-from agent_workbench.runtime.intent import audit_injection, render_member_intent
+from agent_workbench.runtime.intent import audit_injection, normalize_intent, render_member_intent
 from agent_workbench.runtime.turn_errors import GuardBlockedError
 from agent_workbench.runtime.turn_lifecycle import TurnLifecycle
 from agent_workbench.tools.context import ActiveCollaboration, SessionDeps
@@ -355,13 +357,23 @@ class ExecutionPipeline:
         group_tool_policy = None
         member_intent = ""
         member_intent_raw: Any = None
+        member_thinking: str | None = None
+        member_thinking_configured = "off"
+        thinking_downgrade_reason: str | None = None
         group_objective = ""
         group_intent_signal = None
         relay_collaboration_id = None
         if group is not None:
             group_tool_policy = self.repo.groups.get_member_policy(group.id, session.id)
             member_intent_raw = self.repo.groups.member_intents(group.id).get(session.id)
+            normalized_intent = normalize_intent(member_intent_raw)
             member_intent = render_member_intent(member_intent_raw)
+            if isinstance(normalized_intent, dict) and normalized_intent.get("thinking") == "high":
+                member_thinking_configured = "high"
+            # 成员级二态显式覆盖：群组成员永远传 off/high，不继承模型 params.thinking。
+            member_thinking, thinking_downgrade_reason = resolve_member_thinking(
+                member_thinking_configured, model_config,
+            )
             group_objective = group.objective or ""
             if group.handoff != "message":
                 async def _signal(kind: str, reason: str = "", details: Any = None) -> dict[str, Any]:
@@ -529,6 +541,7 @@ class ExecutionPipeline:
             budget_snapshot=_budget_snapshot,
             member_intent=member_intent,
             group_objective=group_objective,
+            member_thinking=member_thinking,
             group_intent_signal=group_intent_signal,
             relay_collaboration_id=relay_collaboration_id,
             group_tool_policy=group_tool_policy,
@@ -559,6 +572,8 @@ class ExecutionPipeline:
                     group_objective=group_objective,
                     handoff=group.handoff,
                     round_no=int(group.round_no or 0),
+                    effective_thinking=member_thinking,
+                    downgraded_reason=thinking_downgrade_reason,
                 )
                 record_group_intent_audit(
                     self.repo, turn_id=turn.id, session_id=session.id, audit=audit,
@@ -575,6 +590,41 @@ class ExecutionPipeline:
                     "error", self.session_id,
                     message=f"意图注入审计失败：{redact(str(exc))}",
                 )
+            # 运行期降级警告按「成员 + 配置/模型变化签名」去重，避免长对话每轮刷屏；
+            # 配置或模型恢复/变化后清除签名，下一次降级可再次提示。
+            signatures = getattr(self.manager, "_thinking_downgrade_signatures", None)
+            if not isinstance(signatures, dict):
+                signatures = {}
+                try:
+                    setattr(self.manager, "_thinking_downgrade_signatures", signatures)
+                except Exception:  # noqa: BLE001
+                    signatures = {}
+            key = (group.id, session.id)
+            if thinking_downgrade_reason:
+                caps_sig = json.dumps(
+                    model_config.capabilities or {}, sort_keys=True, ensure_ascii=False, default=str,
+                )
+                signature = "|".join((
+                    str(getattr(model_config, "id", "") or ""),
+                    str(getattr(model_config, "provider", "") or ""),
+                    str(getattr(model_config, "model_id", "") or ""),
+                    member_thinking_configured,
+                    caps_sig,
+                ))
+                if signatures.get(key) != signature:
+                    signatures[key] = signature
+                    self.event_bus.emit(
+                        "group", None, status="thinking_downgraded",
+                        group_id=group.id, member_session_id=session.id, turn_id=turn.id,
+                        model_config_id=getattr(model_config, "id", None),
+                        provider=getattr(model_config, "provider", None),
+                        model_id=getattr(model_config, "model_id", None),
+                        configured_thinking=member_thinking_configured,
+                        effective_thinking=member_thinking,
+                        downgraded_reason=thinking_downgrade_reason,
+                    )
+            else:
+                signatures.pop(key, None)
         host._read_advice_seen = set()
         conversation = (
             None

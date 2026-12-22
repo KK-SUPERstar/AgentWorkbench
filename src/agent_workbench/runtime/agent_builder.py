@@ -418,5 +418,5 @@ def build_agent(
         capabilities=capabilities,
         tools=tools,
         instructions=instructions,
-        model_settings=model_settings(model_config),
+        model_settings=model_settings(model_config, thinking=deps.member_thinking),
     )

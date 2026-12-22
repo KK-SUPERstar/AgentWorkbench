@@ -13,6 +13,7 @@ import {
   intentSignalTone,
   isDivider,
   memberName,
+  memberThinkingEnabled,
   messageAuthor,
   normalizeMemberIntent,
   openIntentSignals,
@@ -172,6 +173,7 @@ describe('structured intent helpers', () => {
       done_criteria: '',
       handoff_rule: '',
       text: '',
+      thinking: 'off',
     })
     expect(normalizeMemberIntent(undefined).goal).toBe('')
     const parsed = normalizeMemberIntent({
@@ -180,6 +182,26 @@ describe('structured intent helpers', () => {
     expect(parsed.role).toBe('审查者')
     expect(parsed.done_criteria).toBe('列缺陷')
     expect(parsed.handoff_rule).toBe('交给实现者')
+  })
+
+  it('keeps thinking high through normalize/serialize/validate and legacy off unchanged', () => {
+    const high = normalizeMemberIntent({
+      goal: '审查实现', done_criteria: '列缺陷', thinking: 'high',
+    })
+    expect(high.thinking).toBe('high')
+    expect(validateMemberIntent(high)).toBeNull()
+    expect(serializeMemberIntent(high)).toMatchObject({ thinking: 'high' })
+    expect(serializeMemberIntent(normalizeMemberIntent('只写目标'))).toBe('只写目标')
+    expect(memberThinkingEnabled({
+      session_id: 's1', role: 'speaker', speak_order: 0, name: 'A',
+      member_intent: { goal: 'g', done_criteria: 'd', thinking: 'high' },
+    })).toBe(true)
+    expect(memberThinkingEnabled({
+      session_id: 's2', role: 'speaker', speak_order: 1, name: 'B',
+      member_intent: { goal: 'g', done_criteria: 'd' },
+    })).toBe(false)
+    // thinking=high alone is structured: goal is still required.
+    expect(validateMemberIntent(normalizeMemberIntent({ thinking: 'high' }))).toBe('goal')
   })
 
   it('serializes goal-only intents as legacy strings and structured ones as objects', () => {

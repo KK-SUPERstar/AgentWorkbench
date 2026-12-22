@@ -27,6 +27,7 @@ import {
   DialogTitle,
 } from '../../components/ui/dialog'
 import { Field, Input, Textarea } from '../../components/ui/input'
+import { Switch } from '../../components/ui/switch'
 import {
   Select,
   SelectContent,
@@ -225,7 +226,13 @@ function ModelsTab() {
   )
 }
 
-function ModelDialog({
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? { ...(value as Record<string, unknown>) }
+    : {}
+}
+
+export function ModelDialog({
   open,
   model,
   onOpenChange,
@@ -238,6 +245,11 @@ function ModelDialog({
 }) {
   const t = useT()
   const isEdit = model !== null
+  const baseParams = asObject(model?.params)
+  const baseCapabilities = asObject(model?.capabilities)
+  const [supportsThinking, setSupportsThinking] = useState(
+    baseCapabilities.supports_thinking === true,
+  )
   const [displayName, setDisplayName] = useState(model?.display_name ?? '')
   const [provider, setProvider] = useState(model?.provider ?? 'openai')
   const [baseUrl, setBaseUrl] = useState(model?.base_url ?? '')
@@ -259,6 +271,8 @@ function ModelDialog({
     setBusy(true)
     setError(null)
     try {
+      const params = { ...baseParams }
+      const capabilities = { ...baseCapabilities, supports_thinking: supportsThinking }
       const body: Record<string, unknown> = {
         display_name: displayName.trim(),
         provider,
@@ -267,11 +281,13 @@ function ModelDialog({
         context_limit: Number(contextLimit) || undefined,
         max_output: Number(maxOutput) || undefined,
         timeout_s: Number(timeoutS) || undefined,
+        params,
+        capabilities,
         api_key: apiKey.trim() || undefined,
         enabled: model?.enabled ?? true,
       }
       if (isEdit && model) {
-        // api_key 留空表示不修改；其余字段原样提交。
+        // api_key 留空表示不修改；params/capabilities 展开已有键再提交，避免丢未知项。
         await api.updateModel(model.id, {
           display_name: displayName.trim(),
           provider,
@@ -280,6 +296,8 @@ function ModelDialog({
           context_limit: Number(contextLimit) || undefined,
           max_output: Number(maxOutput) || undefined,
           timeout_s: Number(timeoutS) || undefined,
+          params,
+          capabilities,
           enabled: model.enabled,
           ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
         })
@@ -369,6 +387,20 @@ function ModelDialog({
               onChange={(e) => setTimeoutS(e.target.value)}
             />
           </Field>
+          <div className="flex flex-col gap-1">
+            <label className="flex items-center gap-2 text-sm text-fg">
+              <Switch
+                checked={supportsThinking}
+                onCheckedChange={setSupportsThinking}
+                aria-label={t('settings.models.supportsThinking')}
+                data-testid="model-supports-thinking"
+              />
+              <span>{t('settings.models.supportsThinking')}</span>
+            </label>
+            <p className="text-xs text-fg-subtle">
+              {t('settings.models.supportsThinkingHint')}
+            </p>
+          </div>
           <Field
             label={t('settings.models.apiKey')}
             hint={isEdit ? t('settings.models.apiKeyHintEdit') : t('settings.models.apiKeyHintCreate')}

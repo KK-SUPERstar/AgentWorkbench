@@ -86,4 +86,31 @@ describe('EditGroupDialog structured member intent role', () => {
       handoff_rule: '交给实现者',
     })
   })
+
+  it('toggles member thinking only when the model declares support', async () => {
+    const capable: Group = {
+      ...group,
+      members: (group.members ?? []).map((m) => (
+        m.session_id === 's1' ? { ...m, model_supports_thinking: true } : m
+      )),
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <EditGroupDialog group={capable} running={false} onOpenChange={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    const toggle = screen.getByTestId('member-thinking-s1')
+    expect(toggle).not.toBeDisabled()
+    fireEvent.click(toggle)
+    fireEvent.click(
+      screen
+        .getAllByRole('button', { name: /^(Save|保存)$/ })
+        .at(-1)!,
+    )
+
+    await waitFor(() => expect(mocks.api.setMemberIntents).toHaveBeenCalledTimes(1))
+    const payload = mocks.api.setMemberIntents.mock.calls[0][1]
+    expect(payload.s1).toMatchObject({ thinking: 'high' })
+  })
 })

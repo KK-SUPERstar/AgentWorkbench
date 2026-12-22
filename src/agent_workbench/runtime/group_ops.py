@@ -29,6 +29,7 @@ from agent_workbench.domain.enums import (
 )
 from agent_workbench.messaging.conversations import ConversationMessage, ConversationStore
 from agent_workbench.providers.errors import is_cancellation
+from agent_workbench.providers.specs import model_supports_thinking
 from agent_workbench.runtime.retry_context import (
     DEFAULT_BATON_RETRY_LIMIT,
     RetryContextBuilder,
@@ -38,6 +39,7 @@ from agent_workbench.runtime.group_read import GroupReadMixin
 from agent_workbench.runtime.intent import (
     INTENT_PAUSING_SIGNALS,
     INTENT_SIGNAL_KINDS,
+    INTENT_THINKING_VALUES,
     SIGNAL_LABELS,
     build_intent_ask,
     normalize_intent,
@@ -397,8 +399,10 @@ class GroupOpsMixin(GroupReadMixin):
         """26：群组人工定义的成员分工（群组目标之外，每成员各自的职责/交付物）。
 
         结构化意图（Structured Intent）：值可以是 legacy 纯字符串，也可以是对象
-        ``{role, goal, scope, done_criteria, handoff_rule}``；纯字符串原样保留
-        （向后兼容既有数据与读模型），结构化对象归一化后落库。
+        ``{role, goal, scope, done_criteria, handoff_rule, thinking}``；纯字符串
+        原样保留（向后兼容既有数据与读模型），结构化对象归一化后落库。
+        ``thinking=high`` 仅在成员已绑定模型且该模型明确不支持时拒绝；模型尚未
+        绑定/无法判定（None）时允许先保存，运行期按能力兜底降级。
         """
         group = self.repo.groups.get(group_id)
         if group is None:
@@ -420,7 +424,22 @@ class GroupOpsMixin(GroupReadMixin):
                     "成员意图必须提交结构化对象（goal + done_criteria）；"
                     "legacy 字符串已被 AGENT_WORKBENCH_INTENT_REQUIRE_STRUCTURED 禁用"
                 )
+            if isinstance(raw, dict) and "thinking" in raw:
+                requested = str(raw.get("thinking") or "").strip().lower() or "off"
+                if requested not in INTENT_THINKING_VALUES:
+                    raise ValueError("成员意图 thinking 只能是 off 或 high")
             normalized = normalize_intent(raw)
+            if (
+                isinstance(normalized, dict)
+                and normalized.get("thinking") == "high"
+                and not self._member_model_can_think_deeply(sid)
+            ):
+                session = self.repo.sessions.get(sid) if getattr(self.repo, "sessions", None) else None
+                label = session.name if session else sid
+                raise ValueError(
+                    f"成员「{label}」当前绑定的模型不支持深度思考，不能设置 thinking=high；"
+                    "请关闭深度思考或更换为支持该能力的模型"
+                )
             if normalized:
                 cleaned[sid] = normalized
         self.repo.groups.set_member_intents(group_id, cleaned)
@@ -429,6 +448,24 @@ class GroupOpsMixin(GroupReadMixin):
             count=len(cleaned),
         )
         return cleaned
+
+    def _member_model_can_think_deeply(self, session_id: str) -> bool:
+        """保存校验：只有「已绑模型且明确不支持」才拒绝，未知/未绑不阻断。
+
+        Returns True when the member may save ``thinking=high`` (supported or
+        unknown/unbound), False only when a bound model explicitly cannot think.
+        """
+        sessions = getattr(self.repo, "sessions", None)
+        models = getattr(self.repo, "models", None)
+        if sessions is None or models is None:
+            return True
+        session = sessions.get(session_id)
+        if session is None:
+            return True
+        model = models.get(getattr(session, "model_config_id", "") or "")
+        if model is None:
+            return True
+        return model_supports_thinking(model) is not False
 
     # ---- 结构化意图信号（blocked / need_info / handoff） -----------------
     def record_intent_signal(

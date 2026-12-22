@@ -34,6 +34,7 @@ type MemberRow = {
   terminal: boolean
   dangerous: boolean
   stageRole: string
+  modelSupportsThinking: boolean | null
 }
 
 type IntentFieldKey = 'role' | 'goal' | 'scope' | 'done_criteria' | 'handoff_rule'
@@ -68,6 +69,12 @@ function memberRows(group: Group): MemberRow[] {
         terminal: Boolean(permissions.terminal),
         dangerous: Boolean(permissions.dangerous),
         stageRole,
+        modelSupportsThinking:
+          member.model_supports_thinking === true
+            ? true
+            : member.model_supports_thinking === false
+              ? false
+              : null,
       }
     })
 }
@@ -187,6 +194,16 @@ export function EditGroupDialog({
       prev.map((item) =>
         item.session_id === sessionId
           ? { ...item, intent: { ...item.intent, [key]: value } }
+          : item,
+      ),
+    )
+  }
+
+  const updateThinking = (sessionId: string, checked: boolean) => {
+    setRows((prev) =>
+      prev.map((item) =>
+        item.session_id === sessionId
+          ? { ...item, intent: { ...item.intent, thinking: checked ? 'high' : 'off' } }
           : item,
       ),
     )
@@ -365,6 +382,33 @@ export function EditGroupDialog({
                         aria-label={t('group.dialog.member.intent.role')}
                         data-testid={`member-intent-role-${row.session_id}`}
                       />
+                    </label>
+                    <label
+                      className="flex items-center gap-2 text-[10px] text-fg-muted"
+                      title={
+                        row.modelSupportsThinking === null
+                          ? t('group.dialog.member.thinking.unavailable')
+                          : row.modelSupportsThinking === false
+                            ? t('group.dialog.member.thinking.unsupported')
+                            : undefined
+                      }
+                    >
+                      <Switch
+                        checked={row.intent.thinking === 'high'}
+                        disabled={row.modelSupportsThinking !== true}
+                        onCheckedChange={(checked) => updateThinking(row.session_id, checked)}
+                        aria-label={t('group.dialog.member.thinking.label')}
+                        data-testid={`member-thinking-${row.session_id}`}
+                      />
+                      <span>{t('group.dialog.member.thinking.label')}</span>
+                      {row.modelSupportsThinking !== true ? (
+                        <span className="text-fg-subtle">
+                          ·{' '}
+                          {row.modelSupportsThinking === null
+                            ? t('group.dialog.member.thinking.unavailable')
+                            : t('group.dialog.member.thinking.unsupported')}
+                        </span>
+                      ) : null}
                     </label>
                     <label className="flex flex-col gap-1">
                       <span className="text-[10px] font-medium text-fg-subtle">
