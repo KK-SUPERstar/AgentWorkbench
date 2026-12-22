@@ -29,6 +29,7 @@ from agent_workbench.runtime.turn_policy import (
     gate_capable,
     immutable_permissions,
     policy_hash,
+    resolve_turn_authorization,
     turn_permissions,
 )
 from agent_workbench.runtime.verification import (
@@ -157,6 +158,48 @@ def test_effective_turn_policy_overrides_original_session_permissions():
     h2 = policy_hash({"read": True, "write": False}, gate_role="reviewer")
     h3 = policy_hash({"read": True, "write": True}, gate_role="reviewer")
     assert h1 == h2 and h1 != h3 and len(h1) == 20
+
+
+def test_authorization_layers_keep_group_grants_but_gate_deny_wins():
+    permissions, policy, audit_readonly = resolve_turn_authorization(
+        base_permissions={"read": True, "write": False},
+        group_tool_policy={"permissions": {"write": True}, "deny": ["dangerous_tool"]},
+        gate_role=None,
+        plan_approver_mode=False,
+        audit_readonly_member=False,
+        security_unavailable=False,
+    )
+    assert permissions["write"] is True
+    assert audit_readonly is False
+    assert policy["deny"] == ["dangerous_tool"]
+
+    gated, gate_policy, gate_audit = resolve_turn_authorization(
+        base_permissions={"read": True, "write": True, "terminal": True},
+        group_tool_policy={"permissions": {"write": True}, "deny": ["custom_deny"]},
+        gate_role="reviewer",
+        plan_approver_mode=False,
+        audit_readonly_member=False,
+        security_unavailable=False,
+    )
+    assert gated == {
+        "read": True, "write": False, "terminal": False, "dangerous": False,
+    }
+    assert gate_audit is False
+    assert gate_policy["allow"] == []
+    assert gate_policy["deny"] == ["write_file", "apply_patch", "run_command"]
+
+    failed, failed_policy, _ = resolve_turn_authorization(
+        base_permissions={"read": True, "write": True, "terminal": True},
+        group_tool_policy={"deny": ["custom_deny"]},
+        gate_role=None,
+        plan_approver_mode=False,
+        audit_readonly_member=False,
+        security_unavailable=True,
+    )
+    assert failed["write"] is False and failed["terminal"] is False
+    assert failed_policy["security_fail_closed"] is True
+    assert "custom_deny" in failed_policy["deny"]
+    assert "execute_shell" in failed_policy["deny"]
 
 
 def test_non_gate_adapters_cannot_accept_review_or_verifier_roles():

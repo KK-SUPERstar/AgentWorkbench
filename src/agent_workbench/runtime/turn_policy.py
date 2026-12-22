@@ -42,6 +42,14 @@ READ_ONLY_DENIED_TOOLS = (
     "execute_shell",
 )
 
+# Gate/approval sessions receive the narrower historical tool deny set.  The
+# broader fail-closed set is reserved for undecidable security state.
+GATE_READ_ONLY_DENIED_TOOLS = (
+    "write_file",
+    "apply_patch",
+    "run_command",
+)
+
 
 def normalize_permissions(raw: dict[str, Any] | None) -> dict[str, bool]:
     source = raw or {}
@@ -96,6 +104,78 @@ def fail_closed_permissions() -> dict[str, bool]:
     """Policy used when gate/security state cannot be determined."""
 
     return dict(READ_ONLY_PERMISSIONS)
+
+
+def resolve_turn_authorization(
+    *,
+    base_permissions: dict[str, Any] | None,
+    group_tool_policy: dict[str, Any] | None,
+    gate_role: str | None,
+    plan_approver_mode: bool,
+    audit_readonly_member: bool,
+    security_unavailable: bool,
+) -> tuple[dict[str, bool], dict[str, Any], bool]:
+    """Resolve the final turn authorization from all runtime policy layers.
+
+    The precedence is intentionally explicit: gate/approval/audit roles narrow
+    the turn, and an unavailable security context always fails closed.  Group
+    policy may grant ordinary collaboration capabilities but cannot override
+    those mandatory restrictions.
+    """
+
+    merged_permissions = normalize_permissions(base_permissions)
+    policy: dict[str, Any] | None = (
+        dict(group_tool_policy) if group_tool_policy is not None else None
+    )
+    audit_readonly = False
+
+    if group_tool_policy:
+        for key, value in (group_tool_policy.get("permissions") or {}).items():
+            merged_permissions[str(key)] = bool(value)
+
+    if gate_role in {"legacy", "reviewer", "verifier"}:
+        # Reviewer A / Verifier B / legacy verifier are read-only; verification
+        # tools are exposed through their own explicit tool allow-list.
+        merged_permissions = fail_closed_permissions()
+        policy = {
+            **(policy or {}),
+            "permissions": dict(merged_permissions),
+            "allow": [],
+            "deny": list(GATE_READ_ONLY_DENIED_TOOLS),
+        }
+    elif plan_approver_mode:
+        audit_readonly = True
+        merged_permissions = fail_closed_permissions()
+        policy = {
+            **(policy or {}),
+            "permissions": dict(merged_permissions),
+            "allow": [],
+            "deny": list(GATE_READ_ONLY_DENIED_TOOLS),
+        }
+    elif audit_readonly_member:
+        audit_readonly = True
+        merged_permissions = fail_closed_permissions()
+        policy = {
+            **(policy or {}),
+            "permissions": dict(merged_permissions),
+            "allow": [],
+            "deny": list(GATE_READ_ONLY_DENIED_TOOLS),
+        }
+
+    if security_unavailable:
+        merged_permissions = fail_closed_permissions()
+        policy = {
+            **(policy or {}),
+            "permissions": dict(merged_permissions),
+            "allow": [],
+            "deny": list(dict.fromkeys([
+                *((policy or {}).get("deny") or []),
+                *READ_ONLY_DENIED_TOOLS,
+            ])),
+            "security_fail_closed": True,
+        }
+
+    return merged_permissions, policy, audit_readonly
 
 
 def gate_capable(adapter_type: str | None, gate_role: str | None = None) -> bool:

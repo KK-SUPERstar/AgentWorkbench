@@ -408,14 +408,8 @@ class ExecutionPipeline:
 
                 group_intent_signal = _relay_signal
 
-        # G3：执行层权限必须与 ToolRegistry 过滤同源（effective 权限）——
-        # 群组 group_tool_policy 放大过的权限此前只对工具清单生效，执行层
-        # 仍用原始 session.permissions，导致"注册了但执行 denied"。
-        effective_permissions = dict(session.permissions)
-        if group_tool_policy:
-            for key, value in (group_tool_policy.get("permissions") or {}).items():
-                effective_permissions[str(key)] = bool(value)
-
+        # Permission layers are resolved after gate/approval/security state is
+        # known by resolve_turn_authorization(); see turn_policy.py.
         planning_service = getattr(self.manager, "planning", None)
         planning_task_id = turn.task_id or (group.task_id if group is not None else None)
         if not planning_task_id and relay_collaboration_id:
@@ -478,29 +472,8 @@ class ExecutionPipeline:
                 self.event_bus.emit(
                     "error", self.session_id, message=f"因果一致性切片构建失败：{redact(str(exc))}",
                 )
-        audit_readonly = False
-        if bound_gate_mode:
-            # 只读隔离：Reviewer A / Verifier B / legacy verifier 不继承写或终端权限；
-            # run_verification 仅在 Reviewer A / legacy verifier 工具集中按白名单放行。
-            effective_permissions = {"read": True, "write": False, "terminal": False}
-            group_tool_policy = {
-                **(group_tool_policy or {}),
-                "permissions": {"read": True, "write": False, "terminal": False},
-                "allow": [],
-                "deny": ["write_file", "apply_patch", "run_command"],
-            }
-        elif plan_approver_mode:
-            # 基线审批 agent 与 verifier 同级只读隔离（不能改文件/跑终端），
-            # 只额外允许 decide_task_baseline 工具。
-            audit_readonly = True
-            effective_permissions = {"read": True, "write": False, "terminal": False, "dangerous": False}
-            group_tool_policy = {
-                **(group_tool_policy or {}),
-                "permissions": {"read": True, "write": False, "terminal": False, "dangerous": False},
-                "allow": [],
-                "deny": ["write_file", "apply_patch", "run_command"],
-            }
-        elif group is not None:
+        audit_readonly_member = False
+        if not bound_gate_mode and not plan_approver_mode and group is not None:
             # 审计/评审角色自动只读（不依赖人工手配权限），也不能 commit/push。
             from agent_workbench.runtime.verification import is_readonly_audit_member
 
@@ -510,34 +483,18 @@ class ExecutionPipeline:
                 None,
             )
             stage_roles = (group_tool_policy or {}).get("stage_roles") or {}
-            if is_readonly_audit_member(member_role, stage_roles):
-                audit_readonly = True
-                effective_permissions = {"read": True, "write": False, "terminal": False}
-                group_tool_policy = {
-                    **(group_tool_policy or {}),
-                    "permissions": {"read": True, "write": False, "terminal": False},
-                    "allow": [],
-                    "deny": ["write_file", "apply_patch", "run_command"],
-                }
-        if stage_security_unavailable:
-            # INV-02: inability to determine gate/stage state must never fall
-            # back to the session's original write/terminal permissions.
-            from agent_workbench.runtime.turn_policy import (
-                READ_ONLY_DENIED_TOOLS,
-                fail_closed_permissions,
-            )
+            audit_readonly_member = is_readonly_audit_member(member_role, stage_roles)
 
-            effective_permissions = fail_closed_permissions()
-            group_tool_policy = {
-                **(group_tool_policy or {}),
-                "permissions": effective_permissions,
-                "allow": [],
-                "deny": list(dict.fromkeys([
-                    *(group_tool_policy or {}).get("deny", []),
-                    *READ_ONLY_DENIED_TOOLS,
-                ])),
-                "security_fail_closed": True,
-            }
+        from agent_workbench.runtime.turn_policy import resolve_turn_authorization
+
+        effective_permissions, group_tool_policy, audit_readonly = resolve_turn_authorization(
+            base_permissions=session.permissions,
+            group_tool_policy=group_tool_policy,
+            gate_role=gate_role if bound_gate_mode else None,
+            plan_approver_mode=plan_approver_mode,
+            audit_readonly_member=audit_readonly_member,
+            security_unavailable=stage_security_unavailable,
+        )
         ctx_manager = getattr(self.manager, "context_manager", None)
         pinned_facts = ""
         if ctx_manager is not None:
