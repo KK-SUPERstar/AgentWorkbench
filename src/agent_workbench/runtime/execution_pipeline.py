@@ -514,9 +514,13 @@ class ExecutionPipeline:
 
         effective_policy_hash = compute_policy_hash(
             effective_permissions,
+            allow_tools=(group_tool_policy or {}).get("allow") or [],
             deny_tools=(group_tool_policy or {}).get("deny") or [],
             gate_role=gate_role,
             adapter_type=getattr(session, "adapter_type", None),
+            security_fail_closed=bool(
+                (group_tool_policy or {}).get("security_fail_closed")
+            ),
         )
         # Persist before model/tool execution so a crash leaves the exact
         # runtime-derived policy and assignment binding for the turn.

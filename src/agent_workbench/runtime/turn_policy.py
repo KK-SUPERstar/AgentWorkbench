@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
@@ -51,7 +52,7 @@ GATE_READ_ONLY_DENIED_TOOLS = (
 )
 
 
-def normalize_permissions(raw: dict[str, Any] | None) -> dict[str, bool]:
+def normalize_permissions(raw: Mapping[str, Any] | dict[str, Any] | None) -> dict[str, bool]:
     source = raw or {}
     return {
         "read": bool(source.get("read", True)),
@@ -61,26 +62,67 @@ def normalize_permissions(raw: dict[str, Any] | None) -> dict[str, bool]:
     }
 
 
+def deep_freeze(value: Any) -> Any:
+    """Recursively freeze plain policy containers.
+
+    The policy object crosses module boundaries and is often stored as nested
+    JSON.  A top-level frozen dataclass or mapping proxy alone would still allow
+    ``policy["deny"].append(...)``; this helper closes that mutation path for
+    dict/list/set containers while leaving immutable scalars untouched.
+    """
+
+    if isinstance(value, dict):
+        return MappingProxyType({str(k): deep_freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(deep_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(deep_freeze(item) for item in value)
+    return value
+
+
 def immutable_permissions(raw: dict[str, Any] | None) -> MappingProxyType:
     """Return a deeply immutable permission snapshot."""
 
-    return MappingProxyType(normalize_permissions(raw))
+    return deep_freeze(normalize_permissions(raw))
+
+
+def _tool_name_list(value: Any) -> list[str]:
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [str(item) for item in value]
+
+
+def _union_tools(*layers: Any) -> tuple[str, ...]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for layer in layers:
+        for tool in _tool_name_list(layer):
+            if tool not in seen:
+                seen.add(tool)
+                result.append(tool)
+    return tuple(result)
 
 
 def policy_hash(
     permissions: dict[str, Any] | None,
     *,
+    allow_tools: list[str] | tuple[str, ...] | set[str] | None = None,
     deny_tools: list[str] | tuple[str, ...] | set[str] | None = None,
     gate_role: str | None = None,
     adapter_type: str | None = None,
+    security_fail_closed: bool = False,
 ) -> str:
     """Stable hash for the effective turn authorization snapshot."""
 
     payload = {
         "permissions": normalize_permissions(permissions),
+        "allow_tools": sorted(str(x) for x in (allow_tools or [])),
         "deny_tools": sorted(str(x) for x in (deny_tools or [])),
         "gate_role": str(gate_role or ""),
         "adapter_type": str(adapter_type or ""),
+        "security_fail_closed": bool(security_fail_closed),
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
@@ -95,7 +137,7 @@ def turn_permissions(session: Any = None, deps: Any = None) -> dict[str, bool]:
     """
 
     effective = getattr(deps, "permissions", None)
-    if isinstance(effective, dict):
+    if isinstance(effective, Mapping):
         return normalize_permissions(effective)
     return normalize_permissions(getattr(session, "permissions", None))
 
@@ -106,6 +148,26 @@ def fail_closed_permissions() -> dict[str, bool]:
     return dict(READ_ONLY_PERMISSIONS)
 
 
+def _restricted_tool_policy(
+    policy: dict[str, Any] | None,
+    permissions: dict[str, bool],
+    denied_tools: tuple[str, ...],
+    *,
+    security_fail_closed: bool = False,
+) -> dict[str, Any]:
+    merged_deny = _union_tools((policy or {}).get("deny"), denied_tools)
+    result = {
+        **(policy or {}),
+        "permissions": dict(permissions),
+        # Restricted gate contexts do not inherit a broader tool allow-list.
+        "allow": (),
+        "deny": merged_deny,
+    }
+    if security_fail_closed:
+        result["security_fail_closed"] = True
+    return result
+
+
 def resolve_turn_authorization(
     *,
     base_permissions: dict[str, Any] | None,
@@ -114,7 +176,7 @@ def resolve_turn_authorization(
     plan_approver_mode: bool,
     audit_readonly_member: bool,
     security_unavailable: bool,
-) -> tuple[dict[str, bool], dict[str, Any], bool]:
+) -> tuple[MappingProxyType, MappingProxyType | None, bool]:
     """Resolve the final turn authorization from all runtime policy layers.
 
     The precedence is intentionally explicit: gate/approval/audit roles narrow
@@ -128,6 +190,7 @@ def resolve_turn_authorization(
         dict(group_tool_policy) if group_tool_policy is not None else None
     )
     audit_readonly = False
+    readonly_permissions = fail_closed_permissions()
 
     if group_tool_policy:
         for key, value in (group_tool_policy.get("permissions") or {}).items():
@@ -136,46 +199,31 @@ def resolve_turn_authorization(
     if gate_role in {"legacy", "reviewer", "verifier"}:
         # Reviewer A / Verifier B / legacy verifier are read-only; verification
         # tools are exposed through their own explicit tool allow-list.
-        merged_permissions = fail_closed_permissions()
-        policy = {
-            **(policy or {}),
-            "permissions": dict(merged_permissions),
-            "allow": [],
-            "deny": list(GATE_READ_ONLY_DENIED_TOOLS),
-        }
+        merged_permissions = readonly_permissions
+        policy = _restricted_tool_policy(policy, merged_permissions, GATE_READ_ONLY_DENIED_TOOLS)
     elif plan_approver_mode:
         audit_readonly = True
-        merged_permissions = fail_closed_permissions()
-        policy = {
-            **(policy or {}),
-            "permissions": dict(merged_permissions),
-            "allow": [],
-            "deny": list(GATE_READ_ONLY_DENIED_TOOLS),
-        }
+        merged_permissions = readonly_permissions
+        policy = _restricted_tool_policy(policy, merged_permissions, GATE_READ_ONLY_DENIED_TOOLS)
     elif audit_readonly_member:
         audit_readonly = True
-        merged_permissions = fail_closed_permissions()
-        policy = {
-            **(policy or {}),
-            "permissions": dict(merged_permissions),
-            "allow": [],
-            "deny": list(GATE_READ_ONLY_DENIED_TOOLS),
-        }
+        merged_permissions = readonly_permissions
+        policy = _restricted_tool_policy(policy, merged_permissions, GATE_READ_ONLY_DENIED_TOOLS)
 
     if security_unavailable:
-        merged_permissions = fail_closed_permissions()
-        policy = {
-            **(policy or {}),
-            "permissions": dict(merged_permissions),
-            "allow": [],
-            "deny": list(dict.fromkeys([
-                *((policy or {}).get("deny") or []),
-                *READ_ONLY_DENIED_TOOLS,
-            ])),
-            "security_fail_closed": True,
-        }
+        merged_permissions = readonly_permissions
+        policy = _restricted_tool_policy(
+            policy,
+            merged_permissions,
+            READ_ONLY_DENIED_TOOLS,
+            security_fail_closed=True,
+        )
 
-    return merged_permissions, policy, audit_readonly
+    return (
+        deep_freeze(merged_permissions),
+        deep_freeze(policy) if policy is not None else None,
+        audit_readonly,
+    )
 
 
 def gate_capable(adapter_type: str | None, gate_role: str | None = None) -> bool:

@@ -25,6 +25,7 @@ from agent_workbench.runtime.execution_identity import (
 )
 from agent_workbench.runtime.task_planning import StageStateError, TaskPlanningService
 from agent_workbench.runtime.turn_policy import (
+    deep_freeze,
     fail_closed_permissions,
     gate_capable,
     immutable_permissions,
@@ -154,10 +155,27 @@ def test_effective_turn_policy_overrides_original_session_permissions():
     snapshot = immutable_permissions({"read": True, "write": False})
     with pytest.raises(TypeError):
         snapshot["write"] = True  # type: ignore[index]
+    nested = deep_freeze({"deny": ["run_command"], "meta": {"roles": {"reviewer"}}})
+    with pytest.raises(AttributeError):
+        nested["deny"].append("write_file")  # type: ignore[union-attr]
+    with pytest.raises(AttributeError):
+        nested["meta"]["roles"].add("verifier")  # type: ignore[union-attr]
     h1 = policy_hash({"read": True, "write": False}, gate_role="reviewer")
     h2 = policy_hash({"read": True, "write": False}, gate_role="reviewer")
     h3 = policy_hash({"read": True, "write": True}, gate_role="reviewer")
+    h4 = policy_hash(
+        {"read": True}, deny_tools=["run_command"], gate_role="reviewer",
+    )
+    h5 = policy_hash(
+        {"read": True}, deny_tools=["run_command"], allow_tools=["run_verification"],
+        gate_role="reviewer",
+    )
+    h6 = policy_hash(
+        {"read": True}, deny_tools=["run_command"], gate_role="reviewer",
+        security_fail_closed=True,
+    )
     assert h1 == h2 and h1 != h3 and len(h1) == 20
+    assert len({h4, h5, h6}) == 3
 
 
 def test_authorization_layers_keep_group_grants_but_gate_deny_wins():
@@ -171,7 +189,7 @@ def test_authorization_layers_keep_group_grants_but_gate_deny_wins():
     )
     assert permissions["write"] is True
     assert audit_readonly is False
-    assert policy["deny"] == ["dangerous_tool"]
+    assert list(policy["deny"]) == ["dangerous_tool"]
 
     gated, gate_policy, gate_audit = resolve_turn_authorization(
         base_permissions={"read": True, "write": True, "terminal": True},
@@ -185,8 +203,14 @@ def test_authorization_layers_keep_group_grants_but_gate_deny_wins():
         "read": True, "write": False, "terminal": False, "dangerous": False,
     }
     assert gate_audit is False
-    assert gate_policy["allow"] == []
-    assert gate_policy["deny"] == ["write_file", "apply_patch", "run_command"]
+    assert list(gate_policy["allow"]) == []
+    assert set(gate_policy["deny"]) == {
+        "custom_deny", "write_file", "apply_patch", "run_command",
+    }
+    with pytest.raises(TypeError):
+        gate_policy["deny"] = ("mutated",)  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        gate_policy["deny"].append("mutated")  # type: ignore[union-attr]
 
     failed, failed_policy, _ = resolve_turn_authorization(
         base_permissions={"read": True, "write": True, "terminal": True},

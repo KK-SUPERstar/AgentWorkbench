@@ -58,7 +58,14 @@ def _effective_session(session: Session, deps: SessionDeps) -> _EffectiveSession
     allow/deny 复用 tool_policy 白名单语义。离开群组后成员仍是原来的会话权限。
     """
     permissions = dict(session.permissions)
-    tool_policy = dict(getattr(session, "tool_policy", None) or {})
+    session_policy = dict(getattr(session, "tool_policy", None) or {})
+    # Copy mutable tool lists before this builder normalizes them; deps policy
+    # is a frozen turn snapshot and must not be mutated during adapter build.
+    tool_policy = {
+        **session_policy,
+        "allow": [str(item) for item in (session_policy.get("allow") or [])],
+        "deny": [str(item) for item in (session_policy.get("deny") or [])],
+    }
     if (
         getattr(deps, "verifier_mode", False)
         or getattr(deps, "reviewer_gate_mode", False)
@@ -73,8 +80,8 @@ def _effective_session(session: Session, deps: SessionDeps) -> _EffectiveSession
     if policy:
         for key, value in (policy.get("permissions") or {}).items():
             permissions[str(key)] = bool(value)
-        tool_policy.setdefault("allow", []).extend(str(item) for item in (policy.get("allow") or []))
-        tool_policy.setdefault("deny", []).extend(str(item) for item in (policy.get("deny") or []))
+        tool_policy["allow"].extend(str(item) for item in (policy.get("allow") or []))
+        tool_policy["deny"].extend(str(item) for item in (policy.get("deny") or []))
     return _EffectiveSession(session, permissions, tool_policy)
 
 
