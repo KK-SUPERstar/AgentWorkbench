@@ -197,6 +197,12 @@
    "ui": "frontend/lib/ui/dialogs/session_dialogs.dart"
   },
   {
+   "method": "GET",
+   "path": "/memory/archives/import-targets",
+   "kind": "user_action",
+   "ui": "web/src/api/endpoints.ts"
+  },
+  {
    "method": "DELETE",
    "path": "/memory/archives/{}",
    "kind": "user_action",

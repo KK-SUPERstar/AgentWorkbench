@@ -60,6 +60,7 @@ export const qk = {
   memoryFiles: ['memory-files'] as const,
   memoryScopes: ['memory-scopes'] as const,
   memoryArchives: ['memory-archives'] as const,
+  memoryArchiveImportTargets: ['memory-archive-import-targets'] as const,
   memoryMembers: (spaceId: string) => ['memory-members', spaceId] as const,
   models: (enabledOnly = false) => ['models', enabledOnly] as const,
   apiModels: ['api-models'] as const,
@@ -138,6 +139,7 @@ export function useSubscriptionStatus(id: string | null) {
     queryFn: () => api.subscriptionStatus(id as string),
     enabled: Boolean(id),
     staleTime: 3_000,
+    refetchInterval: 10_000,
   })
 }
 
@@ -577,6 +579,14 @@ export function useMemoryArchives() {
   return useQuery({
     queryKey: qk.memoryArchives,
     queryFn: () => api.memoryArchives().then((r) => r.items),
+    staleTime: 10_000,
+  })
+}
+
+export function useMemoryArchiveImportTargets() {
+  return useQuery({
+    queryKey: qk.memoryArchiveImportTargets,
+    queryFn: () => api.memoryArchiveImportTargets().then((r) => r.items),
     staleTime: 10_000,
   })
 }

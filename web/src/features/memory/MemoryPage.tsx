@@ -10,12 +10,15 @@ import {
   useMemoryFiles,
   useMemoryMembers,
   useMemoryGrants,
+  useMemoryArchiveImportTargets,
   useMemoryScopes,
   useMemorySettings,
   useMemorySpaces,
   useSessions,
 } from '../../api/queries'
+import type { MemorySpace } from '../../api/types'
 import { useT } from '../../lib/i18n'
+import { isMemorySpaceArchived as isArchivedSpace } from './memory-utils'
 import { cn } from '../../lib/utils'
 import { Button } from '../../components/ui/button'
 import {
@@ -242,7 +245,7 @@ function SpacesTab() {
               </span>
               <span className="block truncate text-[10px] text-fg-subtle">
                 {kindLabel(t, space.kind)} · {t('memory.entries', { count: space.entry_count ?? 0 })}
-                {space.archived ? ` · ${t('memory.archived')}` : ''}
+                {isArchivedSpace(space) ? ` · ${t('memory.archived')}` : ''}
               </span>
             </button>
           ))
@@ -258,11 +261,11 @@ function SpacesTab() {
                 <p className="font-mono text-[10px] text-fg-subtle">{selected.id}</p>
               </div>
               <div className="flex items-center gap-1.5">
-                {selected.archived ? <Badge variant="neutral">{t('memory.archived')}</Badge> : null}
+                {isArchivedSpace(selected) ? <Badge variant="neutral">{t('memory.archived')}</Badge> : null}
                 <Button size="sm" variant="secondary" onClick={() => setInheritOpen(true)}>
                   {t('memory.inherit')}
                 </Button>
-                {!selected.archived ? (
+                {!isArchivedSpace(selected) ? (
                   <Button size="sm" variant="danger-ghost" onClick={() => setArchiveOpen(true)}>
                     {t('memory.archive')}
                   </Button>
@@ -555,8 +558,8 @@ function InheritDialog({
   onDone,
 }: {
   open: boolean
-  fromSpace: { id: string; name?: string; archived?: boolean } | null
-  spaces: Array<{ id: string; name?: string; archived?: boolean }>
+  fromSpace: MemorySpace | null
+  spaces: MemorySpace[]
   onClose: () => void
   onDone: () => void | Promise<void>
 }) {
@@ -565,7 +568,7 @@ function InheritDialog({
   const [mode, setMode] = useState('inherit')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const targets = spaces.filter((space) => space.id !== fromSpace?.id && !space.archived)
+  const targets = spaces.filter((space) => space.id !== fromSpace?.id && !isArchivedSpace(space))
 
   const submit = async () => {
     if (!fromSpace || !toSpace || busy) return
@@ -1046,7 +1049,7 @@ function SettingsTab() {
   const queryClient = useQueryClient()
   const settings = useMemorySettings()
   const archives = useMemoryArchives()
-  const scopes = useMemoryScopes()
+  const importTargets = useMemoryArchiveImportTargets()
   const values = (settings.data ?? {}) as Record<string, unknown>
   const [draftAutoRecord, setDraftAutoRecord] = useState<boolean | null>(null)
   const autoRecord = draftAutoRecord ?? Boolean(values.auto_record ?? true)
@@ -1079,7 +1082,7 @@ function SettingsTab() {
       setImportArchive(null)
       setImportTarget('')
       await queryClient.invalidateQueries({ queryKey: qk.memoryArchives })
-      await queryClient.invalidateQueries({ queryKey: qk.memoryScopes })
+      await queryClient.invalidateQueries({ queryKey: qk.memoryArchiveImportTargets })
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -1103,7 +1106,7 @@ function SettingsTab() {
   }
 
   const archiveRows = (archives.data ?? []) as Array<Record<string, unknown>>
-  const scopeRows = scopes.data ?? []
+  const targetRows = (importTargets.data ?? []) as Array<Record<string, unknown>>
 
   return (
     <div className="flex flex-col gap-4 overflow-y-auto">
@@ -1170,9 +1173,9 @@ function SettingsTab() {
                   <SelectValue placeholder={t('memory.archiveImportPlaceholder')} />
                 </SelectTrigger>
                 <SelectContent>
-                  {scopeRows.map((scope) => (
-                    <SelectItem key={String(scope.scope)} value={String(scope.scope)}>
-                      {String(scope.label ?? scope.scope)}
+                  {targetRows.map((target) => (
+                    <SelectItem key={String(target.scope)} value={String(target.scope)}>
+                      {String(target.label ?? target.scope)}
                     </SelectItem>
                   ))}
                 </SelectContent>

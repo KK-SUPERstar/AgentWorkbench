@@ -179,3 +179,23 @@ describe('event dispatcher', () => {
     }
   })
 })
+
+describe('subscription status invalidation', () => {
+  it('refreshes subscription-status alongside subscriptions and inbox', () => {
+    vi.useFakeTimers()
+    try {
+      const client = new QueryClient()
+      const local = createEventDispatcher({ queryClient: client })
+      const spy = vi.spyOn(client, 'invalidateQueries')
+      local.dispatch(event('subscription_blocked', 's9', {}))
+      vi.advanceTimersByTime(250)
+      const keys = spy.mock.calls.map((call) => JSON.stringify((call[0] as { queryKey?: unknown })?.queryKey))
+      expect(keys).toContain(JSON.stringify(['subscription-status', 's9']))
+      expect(keys).toContain(JSON.stringify(['subscriptions', 's9']))
+      expect(keys).toContain(JSON.stringify(['inbox', 's9']))
+      spy.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

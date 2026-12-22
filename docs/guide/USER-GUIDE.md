@@ -65,7 +65,8 @@ npm run dev     # http://127.0.0.1:5173，/api 代理到 AW_BACKEND_URL（默认
 Web 界面只管理 API 创建的 Agent（`adapter_type=pydantic_ai`）；Codex/Web 等其他方式创建的 Agent 仍可由底层接口管理，但不在设置页的 Agent 列表中编辑。
 
 - 设置 / Agent 对话框可选择角色：`worker / researcher / architect / engineer / reviewer / verifier / coordinator`（已有未知角色显示为「自定义」）；`worker` 不额外注入指令，其余角色在运行时 instructions 中注入角色职责提示。
-- 同一对话框可设置默认权限（`read/write/terminal/dangerous`）与默认 `memory_scope`（`session/agent/collaboration/workspace`），创建时显式写入 `adapter_type=pydantic_ai`。
+- 同一对话框可设置默认权限（`read/write/terminal/dangerous`），创建时显式写入 `adapter_type=pydantic_ai`。注意：后端仍兼容保存 `memory_scope` 字段，但运行时记忆注入由「记忆空间 + grant」决定，该字段暂不提供界面配置。
+- Guard 设置中的「重复阈值/重复时间窗口（秒）」必须是正整数（阈值 1–1000、窗口 1–86400），非法值前端禁用保存、后端也会拒绝。
 - 控制台「API Agent」页签可直接输入目标创建会话+任务并跳转任务详情；群组模式只跳群组页（群组任务在群组内事件任务表创建）。任务页头部也提供「新建任务」入口，可绑定已有会话作为 owner。
 
 ### 3.2 群组编辑中的两类角色

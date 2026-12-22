@@ -433,6 +433,7 @@ export function createEventDispatcher({ queryClient }: DispatcherOptions) {
       case 'subscription_blocked': {
         if (sessionId) {
           invalidate(qk.subscriptions(sessionId), 150)
+          invalidate(qk.subscriptionStatus(sessionId), 150)
           invalidate(qk.inbox(sessionId), 150)
         }
         return

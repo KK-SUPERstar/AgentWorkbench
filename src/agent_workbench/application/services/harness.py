@@ -12,6 +12,27 @@ from typing import Any
 from agent_workbench.application.service_base import ServiceBase
 from agent_workbench.tools.registry import default_registry
 
+_GUARD_INT_BOUNDS = {
+    "repeat_tool_threshold": (1, 1000),
+    "repeat_window": (1, 86_400),
+}
+_GUARD_BOOL_KEYS = {"enabled", "checkpoints_enabled"}
+
+
+def _validate_guard_changes(changes: dict[str, Any]) -> None:
+    for key, value in changes.items():
+        if key not in _GUARD_BOOL_KEYS and key not in _GUARD_INT_BOUNDS:
+            continue
+        if key in _GUARD_BOOL_KEYS:
+            if not isinstance(value, bool):
+                raise ValueError(f"Guard 设置 {key} 必须是布尔值")
+            continue
+        low, high = _GUARD_INT_BOUNDS[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Guard 设置 {key} 必须是整数")
+        if value < low or value > high:
+            raise ValueError(f"Guard 设置 {key} 必须在 {low}..{high} 之间")
+
 
 class HarnessService(ServiceBase):
     """Engine capability surface consumed by the Flutter harness pages."""
@@ -122,14 +143,16 @@ class HarnessService(ServiceBase):
         return defaults
 
     def update_harness_guard_settings(self, **changes: Any) -> dict[str, Any]:
-        current = self.harness_guard_settings()
         allowed = {
             "enabled", "checkpoints_enabled",
             "repeat_tool_threshold", "repeat_window",
         }
+        unknown = sorted(key for key in changes if key not in allowed)
+        if unknown:
+            raise ValueError(f"未知 Guard 设置项：{', '.join(unknown)}")
+        _validate_guard_changes(changes)
+        current = self.harness_guard_settings()
         for key, value in changes.items():
-            if key not in allowed:
-                continue
             current[key] = value
         self.harness_settings_set("guard", "policy", current)
         return self.harness_guard_settings()
@@ -138,6 +161,15 @@ class HarnessService(ServiceBase):
         return self.repo.harness.settings(engine)
 
     def harness_settings_set(self, engine: str, key: str, value: Any) -> None:
+        if engine == "guard":
+            if key != "policy":
+                raise ValueError("Guard 设置仅支持 policy")
+            if not isinstance(value, dict):
+                raise ValueError("Guard policy 必须是对象")
+            _validate_guard_changes({
+                k: v for k, v in value.items()
+                if k in _GUARD_BOOL_KEYS or k in _GUARD_INT_BOUNDS
+            })
         self.repo.harness.set_setting(engine, key, value)
 
     def record_usage(

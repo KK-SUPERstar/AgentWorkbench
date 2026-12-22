@@ -112,12 +112,33 @@ class SessionDeletionService:
 
     def purge_archive(self, sid):
         self.service.repo.session_deletions.purge_archive(sid)
+
+    def archive_import_targets(self) -> list[dict[str, str]]:
+        """Valid archive-import scopes; import validation and UI use this one list."""
+        service = self.service
+        targets: list[dict[str, str]] = []
+        for session in service.list_sessions():
+            if session.id in service.runtime.deleting_sessions:
+                continue
+            targets.append({
+                "scope": service.memory.session_scope(session.id),
+                "label": f"会话：{session.name}",
+                "kind": "session",
+                "id": session.id,
+            })
+        for agent in service.list_agents():
+            targets.append({
+                "scope": f"agent-{agent.id}",
+                "label": f"Agent：{agent.name}",
+                "kind": "agent",
+                "id": agent.id,
+            })
+        return targets
+
     async def import_archive(self, sid, target_scope):
         async with self.lock:
             service = self.service
-            allowed = {service.memory.session_scope(s.id) for s in service.list_sessions()
-                       if s.id not in service.runtime.deleting_sessions}
-            allowed.update(f"agent-{a.id}" for a in service.list_agents())
+            allowed = {target["scope"] for target in self.archive_import_targets()}
             if target_scope not in allowed:
                 raise ValueError("请选择有效会话或 Agent")
             archive = next(a for a in self.archives() if a["session_id"] == sid)

@@ -22,6 +22,7 @@ import {
 } from '../../api/queries'
 import type { BudgetRequest, ExecutionControlStatus, Task, TaskBudgetSnapshot } from '../../api/types'
 import { useT } from '../../lib/i18n'
+import { useAppStore } from '../../stores/app'
 import { cn } from '../../lib/utils'
 import { Badge, toneForStatus } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -149,7 +150,7 @@ function CreateTaskDialog({
         owner_session_id: ownerSessionId || null,
         session_ids: ownerSessionId ? [ownerSessionId] : [],
       })
-      await queryClient.invalidateQueries({ queryKey: qk.tasks('') })
+      await queryClient.invalidateQueries({ queryKey: ['tasks'] })
       reset()
       onOpenChange(false)
       navigate(`/tasks/${task.id}`)
@@ -229,7 +230,7 @@ function useTaskConsole() {
   }
 
   const refresh = async () => {
-    await queryClient.invalidateQueries({ queryKey: qk.tasks('') })
+    await queryClient.invalidateQueries({ queryKey: ['tasks'] })
     await queryClient.invalidateQueries({ queryKey: qk.recovery })
     await queryClient.invalidateQueries({ queryKey: qk.verifications })
   }
@@ -260,6 +261,37 @@ function TasksTab() {
   const [busy, setBusy] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'cancel' | null>(null)
   const [budgetId, setBudgetId] = useState<string | null>(null)
+  const [budgetBusyId, setBudgetBusyId] = useState<string | null>(null)
+  const pushToast = useAppStore((state) => state.pushToast)
+
+  const decideBudget = async (req: BudgetRequest, decision: 'approve' | 'reject') => {
+    const taskId = effectiveSelectedId
+    if (!taskId || budgetBusyId) return
+    setBudgetBusyId(req.id)
+    try {
+      if (decision === 'approve') {
+        await api.approveBudgetRequest(taskId, req.id, {
+          approved_budget: req.requested_budget,
+          reason: 'approved',
+        })
+      } else {
+        await api.rejectBudgetRequest(taskId, req.id, { reason: 'rejected' })
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['budget-requests', taskId] }),
+        queryClient.invalidateQueries({ queryKey: ['execution-control', taskId] }),
+        queryClient.invalidateQueries({ queryKey: qk.taskBudget(taskId) }),
+      ])
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: t('tasks.budget.decideFailed'),
+        detail: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setBudgetBusyId(null)
+    }
+  }
 
   const effectiveSelectedId =
     selectedId ?? tasksData.find(hasBudgetLimits)?.id ?? tasksData[0]?.id ?? null
@@ -349,8 +381,9 @@ function TasksTab() {
             controlStatus={executionControl.data ?? undefined}
             budgetRequests={budgetRequests.data ?? []}
             onResumeControl={() => effectiveSelectedId && void api.resumeTaskControl(effectiveSelectedId, { resume_reason: 'user_resume' }).then(refresh)}
-            onApprove={(req) => effectiveSelectedId && void api.approveBudgetRequest(effectiveSelectedId, req.id, { approved_budget: req.requested_budget, reason: 'approved' }).then(() => { void queryClient.invalidateQueries({ queryKey: ['budget-requests', effectiveSelectedId] }); void queryClient.invalidateQueries({ queryKey: ['execution-control', effectiveSelectedId] }) })}
-            onReject={(req) => effectiveSelectedId && void api.rejectBudgetRequest(effectiveSelectedId, req.id, { reason: 'rejected' }).then(() => { void queryClient.invalidateQueries({ queryKey: ['budget-requests', effectiveSelectedId] }); void queryClient.invalidateQueries({ queryKey: ['execution-control', effectiveSelectedId] }) })}
+            budgetBusyId={budgetBusyId}
+            onApprove={(req) => void decideBudget(req, 'approve')}
+            onReject={(req) => void decideBudget(req, 'reject')}
           />
         ) : (
           <p className="text-xs text-fg-subtle">{t('tasks.detail.select')}</p>
@@ -401,6 +434,7 @@ function TaskDetail({
   onResume,
   onResumeBudget,
   onResumeControl,
+  budgetBusyId,
   onApprove,
   onReject,
   onCancel,
@@ -420,6 +454,7 @@ function TaskDetail({
   onCancel: () => void
   controlStatus: ExecutionControlStatus | null | undefined
   budgetRequests: BudgetRequest[]
+  budgetBusyId: string | null
   onResumeControl: () => void
   onApprove: (req: BudgetRequest) => void
   onReject: (req: BudgetRequest) => void
@@ -560,10 +595,20 @@ function TaskDetail({
               <div className="mt-1 text-[10px] text-fg-subtle">{req.reason}</div>
               {req.decision === 'pending' ? (
                 <div className="mt-2 flex gap-1">
-                  <Button size="sm" variant="secondary" onClick={() => void onApprove(req)}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={budgetBusyId !== null}
+                    onClick={() => void onApprove(req)}
+                  >
                     {t('tasks.execution.approve')}
                   </Button>
-                  <Button size="sm" variant="danger-ghost" onClick={() => void onReject(req)}>
+                  <Button
+                    size="sm"
+                    variant="danger-ghost"
+                    disabled={budgetBusyId !== null}
+                    onClick={() => void onReject(req)}
+                  >
                     {t('tasks.execution.reject')}
                   </Button>
                 </div>

@@ -373,6 +373,7 @@ export const api = {
   memorySettings: () => http.get<Json>('/memory/settings'),
   updateMemorySettings: (body: Json) => http.patch<Json>('/memory/settings', body),
   memoryArchives: () => http.get<{ items: Json[] }>('/memory/archives'),
+  memoryArchiveImportTargets: () => http.get<{ items: Json[] }>('/memory/archives/import-targets'),
   importMemoryArchive: (sessionId: string, targetScope: string) =>
     http.post(`/memory/archives/${sessionId}/import`, { target_scope: targetScope }),
   purgeMemoryArchive: (sessionId: string) => http.del(`/memory/archives/${sessionId}`),

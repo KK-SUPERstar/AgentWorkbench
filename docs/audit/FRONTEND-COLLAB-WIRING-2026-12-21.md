@@ -194,3 +194,14 @@
 - 记忆页：补齐归档空间、继承/迁移、workgroup 成员管理、`auto_record` 设置、归档导入/清理、全局搜索、过期授权清理；修正授权模式为后端 `once/timed/persistent`（并支持 `ttl_seconds`）。
 - 运行时：Guard 策略可编辑保存；移除前端不存在的 `executionPolicy` 调用；会话订阅面板展示整体状态与计数；修复预算申请创建字段与人工批准 `approved_budget` 落库/任务归属校验。
 - 文档：`PRODUCT.md`、`PLANNING-APPROVAL.md` 与 `USER-GUIDE.md` 已同步 Phase 1b scope 生效、API Agent 角色/权限、任务与记忆页新入口。
+
+
+## 2026-12-22 审计回归修复补记
+
+- 预算审批：`decide_grant` 改为单事务 pending-only CAS，账户扩容与 grant 决定原子提交；重复审批/已批改拒返回无变更并报错；批准预算仅允许账户已有维度且必须为有限正数；申请 `reason`/`evidence_refs` 落库；前端审批按钮 busy 防重。
+- Guard：后端强制 threshold（1–1000）/window（1–86400）为正整数并拒绝未知键；运行时对遗留 0 值 clamp 到 1；前端非法输入禁用保存；文案明确 `repeat_window` 单位为秒。
+- 记忆：前端改读 `status`/`archived_at` 判断归档；继承接口拒绝归档目标；新增 `GET /memory/archives/import-targets` 作为归档导入目标唯一来源（未删除会话 + Agent），前端导入下拉改用该接口。
+- 订阅：`subscription`/`subscription_blocked` 事件同步失效 `subscription-status`，状态查询增加 10s 轮询。
+- 控制台：右侧可用 Agent 列表与下拉统一过滤 `pydantic_ai`；新建任务缓存失效改 `['tasks']` 前缀。
+- Agent 配置：移除无运行时消费者的 `memory_scope` 界面选项（后端字段保留兼容）。
+- 回归：新增 `tests/test_audit_regressions_20261222.py`、预算 CAS 用例、归档目标/导入白名单用例、前端 Guard 解析/订阅失效/记忆归档用例。

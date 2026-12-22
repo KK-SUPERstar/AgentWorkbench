@@ -7,6 +7,7 @@ Execution Control Plane 的预算主体（Task 归属），前端经 snapshot �
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from agent_workbench.storage.repositories import Repository
@@ -78,28 +79,36 @@ class BudgetManager:
     def request_grant(
         self, task_id: str, requested: dict[str, float],
         evidence_refs: list[str] | None = None, supervisor_run_id: str | None = None,
+        reason: str = "",
     ) -> dict[str, Any]:
         return self.repo.budget.create_grant(
             task_id, requested, supervisor_run_id=supervisor_run_id,
-            evidence_refs=evidence_refs,
+            evidence_refs=evidence_refs, reason=reason,
         )
 
     def decide_grant(
         self, grant_id: str, decision: str, approved: dict[str, float], reason: str,
     ) -> dict[str, Any] | None:
-        grant = self.repo.budget.decide_grant(grant_id, decision, approved, reason)
-        if grant is None or decision != "approve":
-            return grant
-        account = self.get_account(grant["task_id"])
-        if account is not None:
-            merged_ext = {**account["extension_grant"], **approved}
-            merged_cap = {**account["hard_cap"]}
+        """Pending-only decision; approval and account extension commit atomically."""
+        if decision not in ("approve", "reject"):
+            raise ValueError("审批决定必须是 approve / reject")
+        approved_clean: dict[str, float] = {}
+        if decision == "approve":
+            if not isinstance(approved, dict) or not approved:
+                raise ValueError("批准预算不能为空")
             for dim, amount in approved.items():
-                merged_cap[dim] = float(merged_cap.get(dim, 0)) + float(amount)
-            self.repo.budget.extend_account_grant(
-                account["id"], merged_ext, merged_cap,
-            )
-        return grant
+                if not isinstance(dim, str) or not dim.strip():
+                    raise ValueError("预算维度名称无效")
+                if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                    raise ValueError(f"预算维度 {dim} 的额度必须是有限正数")
+                value = float(amount)
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"预算维度 {dim} 的额度必须是有限正数")
+                approved_clean[dim] = value
+
+        return self.repo.budget.decide_grant_atomic(
+            grant_id, decision, approved_clean, reason,
+        )
 
 
 def _unit(dimension: str) -> str:

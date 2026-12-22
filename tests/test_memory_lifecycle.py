@@ -92,6 +92,23 @@ async def test_inherit_entries_with_lineage(tmp_path, monkeypatch):
         await service.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_inherit_rejects_archived_target_space(tmp_path, monkeypatch):
+    service = _make_service(tmp_path, monkeypatch)
+    try:
+        model = _api_model(service)
+        owner = service.create_session(name="Owner", model_config_id=model.id)
+        project = service.ensure_memory_space("project")
+        _seed_entry(service, project["id"], "源条目", "内容")
+        target = service.ensure_memory_space("session", owner_id=owner.id)
+        service.archive_memory_space(target["id"])
+        with pytest.raises(ValueError, match="已归档"):
+            await service.inherit_memory_entries(project["id"], target["id"], mode="inherit")
+        assert service.list_memory_entries(target["id"]) == []
+    finally:
+        await service.shutdown()
+
+
 # 12. 删除会话三选一 ---------------------------------------------------------
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["keep", "purge_session_only", "purge_all"])

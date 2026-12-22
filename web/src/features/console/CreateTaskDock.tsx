@@ -3,7 +3,6 @@ import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/endpoints'
-import { qk, useAgents } from '../../api/queries'
 import { useGroups } from '../../api/queries'
 import { useAgentTaskMap } from '../../app/shell/agent-task-map'
 import { useT } from '../../lib/i18n'
@@ -19,7 +18,6 @@ export function CreateTaskDock() {
   const navigate = useNavigate()
   const pushToast = useAppStore((state) => state.pushToast)
   const queryClient = useQueryClient()
-  const agentsQuery = useAgents(false)
   const groupsQuery = useGroups()
   const { agents } = useAgentTaskMap()
   const [goal, setGoal] = useState('')
@@ -28,11 +26,16 @@ export function CreateTaskDock() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const agentItems = (agentsQuery.data ?? []).filter(
-    (agent) => (agent.adapter_type ?? 'pydantic_ai') === 'pydantic_ai',
+  const apiAgents = useMemo(
+    () => agents.filter((entry) => (entry.agent.adapter_type ?? 'pydantic_ai') === 'pydantic_ai'),
+    [agents],
   )
+  const agentItems = useMemo(() => apiAgents.map((entry) => entry.agent), [apiAgents])
   const groupItems = groupsQuery.data ?? []
-  const agentById = useMemo(() => new Map(agents.map((entry) => [entry.agent.id, entry])), [agents])
+  const agentById = useMemo(
+    () => new Map(apiAgents.map((entry) => [entry.agent.id, entry])),
+    [apiAgents],
+  )
   const selectedAgent = targetId ? agentById.get(targetId) : undefined
 
   const createWithAgent = async () => {
@@ -59,7 +62,7 @@ export function CreateTaskDock() {
         owner_session_id: session.id,
         session_ids: [session.id],
       })
-      await queryClient.invalidateQueries({ queryKey: qk.tasks('') })
+      await queryClient.invalidateQueries({ queryKey: ['tasks'] })
       await queryClient.invalidateQueries({ queryKey: ['sessions'] })
       pushToast({ kind: 'success', title: t('console.create.toast'), detail: task.title })
       setGoal('')
@@ -169,10 +172,10 @@ export function CreateTaskDock() {
           {t('console.availableAgents')}
         </p>
         <div className="flex max-h-[180px] flex-col gap-1 overflow-y-auto pr-1">
-          {agents.length === 0 ? (
+          {apiAgents.length === 0 ? (
             <p className="text-[11px] text-fg-subtle">{t('console.noAgents')}</p>
           ) : (
-            agents.slice(0, 12).map((entry) => {
+            apiAgents.slice(0, 12).map((entry) => {
               const active = targetKind === 'agent' && targetId === entry.agent.id
               return (
                 <button

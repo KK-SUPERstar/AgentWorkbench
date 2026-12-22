@@ -101,6 +101,43 @@ def test_grant_approval_extends_account(repo):
     assert bm.snapshot("task_g")["dimensions"]["tool_calls"]["hard_cap"] == 60
 
 
+def test_duplicate_approval_invalid_budget_and_late_decisions(repo):
+    bm = BudgetManager(repo)
+    bm.ensure_account("task_safe", {"tool_calls": 10})
+    grant = bm.request_grant("task_safe", {"tool_calls": 50}, evidence_refs=["e1"], reason="需要扩容")
+    assert grant["reason"] == "需要扩容"
+    first = bm.decide_grant(grant["id"], "approve", {"tool_calls": 50}, "批准")
+    assert first["decision"] == "approve"
+    assert bm.snapshot("task_safe")["dimensions"]["tool_calls"]["hard_cap"] == 60
+
+    # 同一申请再次批准/拒绝都不能二次扩容或改写已批结果。
+    assert bm.decide_grant(grant["id"], "approve", {"tool_calls": 50}, "重复审批") is None
+    assert bm.decide_grant(grant["id"], "reject", {}, "迟到的拒绝") is None
+    assert bm.snapshot("task_safe")["dimensions"]["tool_calls"]["hard_cap"] == 60
+    assert bm.repo.budget.get_grant(grant["id"])["decision"] == "approve"
+
+    grant2 = bm.request_grant("task_safe", {"tool_calls": 5}, evidence_refs=[])
+    for bad in (
+        {},
+        {"tool_calls": -999},
+        {"tool_calls": 0},
+        {"tool_calls": float("nan")},
+        {"tool_calls": float("inf")},
+        {"tool_calls": True},
+        {"tool_calls": "10"},
+        {"tool_calls": 10, "bogus": 7},
+    ):
+        with pytest.raises(ValueError):
+            bm.decide_grant(grant2["id"], "approve", bad, "非法预算")
+    assert bm.repo.budget.get_grant(grant2["id"])["decision"] == "pending"
+    assert bm.snapshot("task_safe")["dimensions"]["tool_calls"]["hard_cap"] == 60
+
+    rejected = bm.decide_grant(grant2["id"], "reject", {}, "拒绝")
+    assert rejected["decision"] == "reject"
+    assert bm.decide_grant(grant2["id"], "approve", {"tool_calls": 5}, "拒绝后改批") is None
+    assert bm.snapshot("task_safe")["dimensions"]["tool_calls"]["hard_cap"] == 60
+
+
 def test_progress_advancing_on_workspace_change(repo):
     pe = ProgressEvaluator(repo)
     result = pe.assess("task_p", workspace_before="abc123", workspace_after="def456")

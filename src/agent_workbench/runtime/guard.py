@@ -89,9 +89,9 @@ class GuardConfig:
             enabled=bool(raw.get("enabled", True)),
             checkpoints_enabled=bool(raw.get("checkpoints_enabled", True)),
             max_steps=_coerce_int(raw.get("max_steps"), 0),
-            repeat_tool_threshold=_coerce_int(raw.get("repeat_tool_threshold"), 3),
+            repeat_tool_threshold=max(1, _coerce_int(raw.get("repeat_tool_threshold"), 3)),
             no_progress_turns=_coerce_int(raw.get("no_progress_turns"), 0),
-            repeat_window=_coerce_int(raw.get("repeat_window"), 12),
+            repeat_window=max(1, _coerce_int(raw.get("repeat_window"), 12)),
         )
 
 

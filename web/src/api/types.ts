@@ -666,7 +666,8 @@ export interface MemorySpace {
   name?: string
   owner_id?: string | null
   workgroup_id?: string | null
-  archived?: boolean
+  status?: string
+  archived_at?: string | null
   entry_count?: number
   created_at?: string
   [key: string]: unknown

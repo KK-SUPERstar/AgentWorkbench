@@ -38,11 +38,12 @@ import {
 } from '../../components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import {
-  AGENT_MEMORY_SCOPES,
   AGENT_PERMISSION_KEYS,
   AGENT_ROLE_PRESETS,
   DEFAULT_AGENT_PERMISSIONS,
+  GUARD_INT_LIMITS,
   formatJson,
+  parseGuardPositiveInt,
   runtimeKeyLabel,
 } from './settings-utils'
 import { ContextManagerTab } from './ContextManagerTab'
@@ -578,7 +579,6 @@ function AgentDialog({
   const [description, setDescription] = useState(agent?.description ?? '')
   const [systemPrompt, setSystemPrompt] = useState(agent?.system_prompt ?? '')
   const [defaultWorkspace, setDefaultWorkspace] = useState(agent?.default_workspace ?? '')
-  const [memoryScope, setMemoryScope] = useState(agent?.memory_scope || 'session')
   const [permissions, setPermissions] = useState<Record<string, boolean>>({
     ...DEFAULT_AGENT_PERMISSIONS,
     ...(agent?.permissions ?? {}),
@@ -604,7 +604,6 @@ function AgentDialog({
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
         default_workspace: defaultWorkspace.trim() || undefined,
-        memory_scope: memoryScope,
         permissions,
       }
       if (isEdit && agent) await api.updateAgent(agent.id, body)
@@ -679,20 +678,6 @@ function AgentDialog({
           </Field>
           <Field label={t('settings.agents.defaultWorkspace')}>
             <Input value={defaultWorkspace} onChange={(e) => setDefaultWorkspace(e.target.value)} />
-          </Field>
-          <Field label={t('settings.agents.memoryScope')}>
-            <Select value={memoryScope} onValueChange={setMemoryScope}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {AGENT_MEMORY_SCOPES.map((scope) => (
-                  <SelectItem key={scope} value={scope}>
-                    {t(`settings.agents.memoryScope.${scope}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
           </Field>
           <Field label={t('settings.agents.permissions')}>
             <div className="grid grid-cols-2 gap-2">
@@ -831,15 +816,28 @@ function RuntimeTab() {
   }, [guard.data])
   const guardData = (guard.data as Record<string, unknown> | null | undefined) ?? {}
   const guardEffective = guardDraft ?? guardData
+  const thresholdValue = parseGuardPositiveInt(
+    guardEffective.repeat_tool_threshold ?? 3,
+    GUARD_INT_LIMITS.repeat_tool_threshold,
+  )
+  const windowValue = parseGuardPositiveInt(
+    guardEffective.repeat_window ?? 12,
+    GUARD_INT_LIMITS.repeat_window,
+  )
+  const guardValuesValid = thresholdValue !== null && windowValue !== null
   const saveGuard = async () => {
+    if (!guardValuesValid) {
+      setGuardError(t('settings.runtime.guardInvalid'))
+      return
+    }
     setGuardBusy(true)
     setGuardError(null)
     try {
       await api.updateGuardSettings({
         enabled: Boolean(guardEffective.enabled),
         checkpoints_enabled: Boolean(guardEffective.checkpoints_enabled),
-        repeat_tool_threshold: Number(guardEffective.repeat_tool_threshold ?? 3),
-        repeat_window: Number(guardEffective.repeat_window ?? 12),
+        repeat_tool_threshold: thresholdValue,
+        repeat_window: windowValue,
       })
       setGuardDraft(null)
       await queryClient.invalidateQueries({ queryKey: qk.guardSettings })
@@ -899,26 +897,28 @@ function RuntimeTab() {
               <Field label={t('settings.runtime.guardRepeatThreshold')}>
                 <Input
                   type="number"
-                  min={1}
+                  min={GUARD_INT_LIMITS.repeat_tool_threshold.min}
+                  max={GUARD_INT_LIMITS.repeat_tool_threshold.max}
                   value={String(guardEffective.repeat_tool_threshold ?? 3)}
                   onChange={(e) =>
-                    setGuardDraft({ ...guardEffective, repeat_tool_threshold: Number(e.target.value) })
+                    setGuardDraft({ ...guardEffective, repeat_tool_threshold: e.target.value })
                   }
                 />
               </Field>
               <Field label={t('settings.runtime.guardRepeatWindow')}>
                 <Input
                   type="number"
-                  min={1}
+                  min={GUARD_INT_LIMITS.repeat_window.min}
+                  max={GUARD_INT_LIMITS.repeat_window.max}
                   value={String(guardEffective.repeat_window ?? 12)}
                   onChange={(e) =>
-                    setGuardDraft({ ...guardEffective, repeat_window: Number(e.target.value) })
+                    setGuardDraft({ ...guardEffective, repeat_window: e.target.value })
                   }
                 />
               </Field>
             </div>
             <div className="flex justify-end">
-              <Button size="sm" disabled={guardDraft === null || guardBusy} onClick={() => void saveGuard()}>
+              <Button size="sm" disabled={guardDraft === null || guardBusy || !guardValuesValid} onClick={() => void saveGuard()}>
                 {guardBusy ? t('settings.dialog.saving') : t('settings.dialog.save')}
               </Button>
             </div>

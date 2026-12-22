@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { formatJson, parseJsonLoose, runtimeKeyLabel } from './settings-utils'
+import {
+  GUARD_INT_LIMITS,
+  formatJson,
+  parseGuardPositiveInt,
+  parseJsonLoose,
+  runtimeKeyLabel,
+} from './settings-utils'
 
 describe('runtime key labels', () => {
   it('maps known runtime keys and falls back to the raw key', () => {
@@ -23,5 +29,16 @@ describe('json helpers', () => {
     expect(parseJsonLoose('true')).toBe(true)
     expect(parseJsonLoose('text')).toBe('text')
     expect(parseJsonLoose('')).toBeNull()
+  })
+})
+
+describe('guard numeric inputs', () => {
+  it('rejects empty/zero/negative/non-integer/out-of-range values', () => {
+    for (const raw of ['', '   ', 0, -1, 1.5, 'abc', null, undefined, 1001]) {
+      expect(parseGuardPositiveInt(raw, GUARD_INT_LIMITS.repeat_tool_threshold)).toBeNull()
+    }
+    expect(parseGuardPositiveInt('3', GUARD_INT_LIMITS.repeat_tool_threshold)).toBe(3)
+    expect(parseGuardPositiveInt(12, GUARD_INT_LIMITS.repeat_window)).toBe(12)
+    expect(parseGuardPositiveInt(86401, GUARD_INT_LIMITS.repeat_window)).toBeNull()
   })
 })

@@ -106,8 +106,14 @@ async def create_budget_request(
     log=Depends(get_log),
 ) -> dict:
     requested = payload.get("requested") or payload.get("requested_budget") or {}
+    raw_refs = payload.get("evidence_refs")
+    evidence_refs = (
+        [str(item) for item in raw_refs if str(item).strip()]
+        if isinstance(raw_refs, list) else []
+    )
     result = service.create_budget_request(
         task_id, requested, str(payload.get("reason") or ""),
+        evidence_refs=evidence_refs,
     )
     log.write("agent", "budget_request_created", level="warn", task_id=task_id)
     return result

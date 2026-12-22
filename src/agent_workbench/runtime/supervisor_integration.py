@@ -50,6 +50,8 @@ class SupervisorIntegration:
         task_id: str,
         requested: dict[str, float],
         *,
+        reason: str = "",
+        evidence_refs: list[str] | None = None,
         workspace_before: str | None = None,
         workspace_after: str | None = None,
     ) -> dict[str, Any]:
@@ -64,24 +66,27 @@ class SupervisorIntegration:
         if progress["status"] not in ("stalled", "regressing", "blocked"):
             return {"progress": progress, "grant": None, "decision": None,
                 "reason": f"进展 {progress['status']}，无需扩容申请"}
-        evidence_refs = [
+        merged_evidence = [
             f"tool_calls:{progress['evidence']['tool_calls']}",
             f"test_failures:{progress['evidence']['test_failures']}",
         ]
+        for ref in evidence_refs or []:
+            if isinstance(ref, str) and ref and ref not in merged_evidence:
+                merged_evidence.append(ref)
         plan = ""
         if self.assessor is not None:
             try:
                 plan = self.assessor(task_id, progress)
-                evidence_refs.append(f"plan:{plan}")
+                merged_evidence.append(f"plan:{plan}")
             except Exception:  # noqa: BLE001
                 plan = ""
         grant = self.budget.request_grant(
-            task_id, requested, evidence_refs=evidence_refs,
+            task_id, requested, evidence_refs=merged_evidence, reason=reason,
         )
         account = self.budget.get_account(task_id)
         decision = self.policy.decide(
             task_id=task_id, requested=requested, account=account,
-            evidence_refs=evidence_refs,
+            evidence_refs=merged_evidence,
         )
         # Supervisor 自身评估成本计入监督账本（estimated）。
         self._record_supervisor_cost(task_id)

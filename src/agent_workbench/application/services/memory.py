@@ -444,6 +444,8 @@ class MemoryDomainService(ServiceBase):
         dst = self.repo.memory.spaces.get(to_space)
         if src is None or dst is None:
             raise KeyError("源或目标记忆空间不存在")
+        if dst.get("status") == "archived":
+            raise ValueError("目标记忆空间已归档，不能继承或迁移到该空间")
         candidates = self.repo.memory.entries.list(from_space, include_deleted=False)
         if entry_ids:
             wanted = set(entry_ids)

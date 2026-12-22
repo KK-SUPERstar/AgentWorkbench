@@ -46,8 +46,6 @@ export const AGENT_ROLE_PRESETS = [
   { value: 'coordinator', labelKey: 'settings.agentRole.coordinator' },
 ] as const
 
-export const AGENT_MEMORY_SCOPES = ['session', 'agent', 'collaboration', 'workspace'] as const
-
 export const AGENT_PERMISSION_KEYS = ['read', 'write', 'terminal', 'dangerous'] as const
 
 export const DEFAULT_AGENT_PERMISSIONS: Record<string, boolean> = {
@@ -55,4 +53,20 @@ export const DEFAULT_AGENT_PERMISSIONS: Record<string, boolean> = {
   write: false,
   terminal: false,
   dangerous: false,
+}
+
+export const GUARD_INT_LIMITS = {
+  repeat_tool_threshold: { min: 1, max: 1000 },
+  repeat_window: { min: 1, max: 86400 },
+} as const
+
+export function parseGuardPositiveInt(
+  raw: unknown,
+  limits: { min: number; max: number },
+): number | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'string' && raw.trim() === '') return null
+  const value = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isInteger(value) || value < limits.min || value > limits.max) return null
+  return value
 }

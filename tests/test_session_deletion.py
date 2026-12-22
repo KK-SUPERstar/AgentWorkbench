@@ -79,6 +79,13 @@ async def test_session_deletion(tmp_path, monkeypatch, keep):
     if keep:
         assert json.loads(archives[0]["files_json"]) == {"workbench/MEMORY.md": "private memory"}
         target = service.create_session(name="Target", agent_id=victim.agent_id)
+        targets = service.deletions.archive_import_targets()
+        scopes = {item["scope"] for item in targets}
+        assert memory.session_scope(target.id) in scopes
+        assert f"agent-{victim.agent_id}" in scopes
+        assert not any(scope.startswith(("project-", "task-")) for scope in scopes)
+        with pytest.raises(ValueError):
+            await service.deletions.import_archive(sid, memory.project_scope)
         await service.deletions.import_archive(sid, memory.session_scope(target.id))
         assert (await memory.read(memory.session_scope(target.id))).content == "private memory"
         service.deletions.purge_archive(sid)

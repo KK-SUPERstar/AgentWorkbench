@@ -1989,6 +1989,7 @@ class BudgetRepository:
     def create_grant(
         self, task_id: str, requested: dict[str, Any],
         supervisor_run_id: str | None = None, evidence_refs: list[str] | None = None,
+        reason: str = "",
     ) -> dict[str, Any]:
         grant_id = new_id("hbg")
         self.db.execute(
@@ -1999,7 +2000,7 @@ class BudgetRepository:
             ) VALUES (?,?,?,?,?,?,?,?)
             """,
             (grant_id, task_id, supervisor_run_id, _dumps(requested), "pending",
-             "", _dumps(evidence_refs or []), utc_now()),
+             reason, _dumps(evidence_refs or []), utc_now()),
         )
         return self.get_grant(grant_id) or {}
 
@@ -2019,11 +2020,61 @@ class BudgetRepository:
             "created_at": row["created_at"], "decided_at": row["decided_at"],
         }
 
+    def decide_grant_atomic(
+        self, grant_id: str, decision: str, approved: dict[str, Any], reason: str,
+    ) -> dict[str, Any] | None:
+        """Pending-only decision; approval extension and grant update share one transaction."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM harness_budget_grants WHERE id=? AND decision='pending'",
+                (grant_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if decision == "approve":
+                account = conn.execute(
+                    "SELECT * FROM harness_budget_accounts WHERE scope_type='task' AND scope_id=?",
+                    (row["task_id"],),
+                ).fetchone()
+                if account is None:
+                    raise ValueError("预算账户不存在，无法批准扩容")
+                hard_cap = _loads(account["hard_cap"], {})
+                extension = _loads(account["extension_grant"], {})
+                if not isinstance(hard_cap, dict) or not isinstance(extension, dict):
+                    raise ValueError("预算账户数据损坏，无法批准扩容")
+                for dim in approved:
+                    if dim not in hard_cap:
+                        raise ValueError(f"未知预算维度：{dim}")
+                merged_ext = {**extension, **approved}
+                merged_cap = {**hard_cap}
+                for dim, amount in approved.items():
+                    merged_cap[dim] = float(merged_cap.get(dim, 0.0)) + float(amount)
+                conn.execute(
+                    "UPDATE harness_budget_accounts SET extension_grant=?, hard_cap=?, "
+                    "version=version+1, updated_at=? WHERE id=?",
+                    (
+                        _dumps(merged_ext), json.dumps(merged_cap, ensure_ascii=False),
+                        utc_now(), account["id"],
+                    ),
+                )
+            cur = conn.execute(
+                "UPDATE harness_budget_grants SET decision=?, approved_budget=?, reason=?, "
+                "decided_at=? WHERE id=? AND decision='pending'",
+                (decision, _dumps(approved), reason, utc_now(), grant_id),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("预算申请状态已变化，请刷新后重试")
+        return self.get_grant(grant_id)
+
     def decide_grant(self, grant_id: str, decision: str, approved: dict[str, Any], reason: str) -> dict[str, Any] | None:
-        self.db.execute(
-            "UPDATE harness_budget_grants SET decision=?, approved_budget=?, reason=?, decided_at=? WHERE id=?",
+        """Pending-only CAS update; already-decided grants are never mutated again."""
+        changed = self.db.execute_count(
+            "UPDATE harness_budget_grants SET decision=?, approved_budget=?, reason=?, decided_at=? "
+            "WHERE id=? AND decision='pending'",
             (decision, _dumps(approved), reason, utc_now(), grant_id),
         )
+        if changed != 1:
+            return None
         return self.get_grant(grant_id)
 
 

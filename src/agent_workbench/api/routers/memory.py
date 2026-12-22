@@ -224,6 +224,11 @@ async def list_archives(service: AppService = Depends(get_service)) -> dict:
     return items(service.deletions.archives())
 
 
+@router.get("/archives/import-targets")
+async def archive_import_targets(service: AppService = Depends(get_service)) -> dict:
+    return items(service.deletions.archive_import_targets())
+
+
 @router.post("/archives/{session_id}/import")
 async def import_archive(
     session_id: str,

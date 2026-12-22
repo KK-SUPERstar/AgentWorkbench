@@ -91,9 +91,14 @@ class TaskService(ServiceBase):
     def task_checkpoints(self, task_id: str, limit: int = 20):
         return self.repo.harness.checkpoints(task_id, limit)
 
-    def create_budget_request(self, task_id: str, requested: dict[str, float], reason: str = "") -> dict:
+    def create_budget_request(
+        self, task_id: str, requested: dict[str, float], reason: str = "",
+        evidence_refs: list[str] | None = None,
+    ) -> dict:
         """Supervisor 提交预算申请（不自批；决策由 PolicyDecisionEngine）。"""
-        return self.runtime.supervisor.request_budget(task_id, requested)
+        return self.runtime.supervisor.request_budget(
+            task_id, requested, reason=reason, evidence_refs=evidence_refs,
+        )
 
     def list_budget_requests(self, task_id: str, limit: int = 20):
         return self.repo.harness.budget_requests(task_id, limit)
@@ -107,16 +112,21 @@ class TaskService(ServiceBase):
         if task is None:
             raise KeyError("任务不存在")
         existing = self.repo.budget.get_grant(request_id)
-        if existing is not None and existing.get("task_id") != task_id:
+        if existing is None or existing.get("task_id") != task_id:
             raise KeyError("预算申请不存在")
+        if existing.get("decision") != "pending":
+            raise ValueError("预算申请已处理，不能重复审批")
         approved_budget = dict(approved or {})
         if decision == "approve" and not approved_budget and existing is not None:
             approved_budget = dict(existing.get("requested_budget") or {})
-        grant = self.runtime.budget_accounts.decide_grant(
-            request_id, decision, approved_budget, reason,
-        )
+        try:
+            grant = self.runtime.budget_accounts.decide_grant(
+                request_id, decision, approved_budget, reason,
+            )
+        except ValueError:
+            raise
         if grant is None:
-            raise KeyError("预算申请不存在")
+            raise ValueError("预算申请已处理，不能重复审批")
         self.repo.budget.add(
             BudgetEvent(
                 id=new_id("bev"), task_id=task_id, kind=f"grant_{decision}",
