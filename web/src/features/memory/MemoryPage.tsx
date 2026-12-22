@@ -5,8 +5,10 @@ import { api } from '../../api/endpoints'
 import {
   qk,
   useMemoryAudit,
+  useMemoryArchives,
   useMemoryEntries,
   useMemoryFiles,
+  useMemoryMembers,
   useMemoryGrants,
   useMemoryScopes,
   useMemorySettings,
@@ -26,6 +28,8 @@ import {
   DialogTitle,
 } from '../../components/ui/dialog'
 import { Field, Input, Textarea } from '../../components/ui/input'
+import { Badge } from '../../components/ui/badge'
+import { Switch } from '../../components/ui/switch'
 import {
   Select,
   SelectContent,
@@ -34,6 +38,7 @@ import {
   SelectValue,
 } from '../../components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
+import { ConfirmDialog } from '../groups/ConfirmDialog'
 
 export function MemoryPage() {
   const t = useT()
@@ -100,6 +105,11 @@ function SpacesTab() {
     open: false,
     entryId: null,
   })
+  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [inheritOpen, setInheritOpen] = useState(false)
+  const [memberSessionId, setMemberSessionId] = useState('')
+  const [memberBusy, setMemberBusy] = useState(false)
+  const [globalOpen, setGlobalOpen] = useState(false)
 
   const spaces = useMemorySpaces(kindFilter === 'all' ? undefined : kindFilter)
   const sessions = useSessions(true)
@@ -116,6 +126,7 @@ function SpacesTab() {
     () => rows.find((space) => space.id === selectedId) ?? null,
     [rows, selectedId],
   )
+  const members = useMemoryMembers(selected?.kind === 'workgroup' ? selected.id : null)
   const entryRows = useMemo(
     () => (entries.data ?? []).filter((entry) => entryKind === 'all' || entry.kind === entryKind),
     [entries.data, entryKind],
@@ -136,6 +147,32 @@ function SpacesTab() {
   const removeEntry = async (entryId: string) => {
     await api.deleteMemoryEntry(entryId, false)
     await refresh()
+  }
+
+  const archiveSpace = async () => {
+    if (!selectedId) return
+    await api.archiveMemorySpace(selectedId)
+    setArchiveOpen(false)
+    await queryClient.invalidateQueries({ queryKey: ['memory-spaces'] })
+    await queryClient.invalidateQueries({ queryKey: qk.memoryGrants })
+  }
+
+  const addMember = async () => {
+    if (!selected || !memberSessionId || memberBusy) return
+    setMemberBusy(true)
+    try {
+      await api.addMemoryMember(selected.id, memberSessionId)
+      setMemberSessionId('')
+      await queryClient.invalidateQueries({ queryKey: qk.memoryMembers(selected.id) })
+    } finally {
+      setMemberBusy(false)
+    }
+  }
+
+  const removeMember = async (sessionId: string) => {
+    if (!selected) return
+    await api.removeMemoryMember(selected.id, sessionId)
+    await queryClient.invalidateQueries({ queryKey: qk.memoryMembers(selected.id) })
   }
 
   const saveEntry = async (
@@ -161,12 +198,12 @@ function SpacesTab() {
   return (
     <div className="flex min-h-[420px] gap-3">
       <section className="flex w-2/5 shrink-0 flex-col gap-2 overflow-y-auto">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Select
             value={kindFilter}
             onValueChange={(value) => setKindFilter((value ?? 'all') as typeof kindFilter)}
           >
-            <SelectTrigger className="w-[150px]">
+            <SelectTrigger className="w-[130px]">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -176,6 +213,9 @@ function SpacesTab() {
               <SelectItem value="project">{t('memory.kind.project')}</SelectItem>
             </SelectContent>
           </Select>
+          <Button size="sm" variant="ghost" onClick={() => setGlobalOpen(true)}>
+            {t('memory.globalSearch')}
+          </Button>
           <Button size="sm" variant="secondary" onClick={() => setEnsureOpen(true)}>
             <Plus /> {t('memory.ensure')}
           </Button>
@@ -202,6 +242,7 @@ function SpacesTab() {
               </span>
               <span className="block truncate text-[10px] text-fg-subtle">
                 {kindLabel(t, space.kind)} · {t('memory.entries', { count: space.entry_count ?? 0 })}
+                {space.archived ? ` · ${t('memory.archived')}` : ''}
               </span>
             </button>
           ))
@@ -211,9 +252,22 @@ function SpacesTab() {
       <section className="panel flex min-w-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
         {selected ? (
           <div className="contents">
-            <div>
-              <h2 className="text-sm font-semibold text-fg">{String(selected.name ?? selected.id)}</h2>
-              <p className="font-mono text-[10px] text-fg-subtle">{selected.id}</p>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-fg">{String(selected.name ?? selected.id)}</h2>
+                <p className="font-mono text-[10px] text-fg-subtle">{selected.id}</p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {selected.archived ? <Badge variant="neutral">{t('memory.archived')}</Badge> : null}
+                <Button size="sm" variant="secondary" onClick={() => setInheritOpen(true)}>
+                  {t('memory.inherit')}
+                </Button>
+                {!selected.archived ? (
+                  <Button size="sm" variant="danger-ghost" onClick={() => setArchiveOpen(true)}>
+                    {t('memory.archive')}
+                  </Button>
+                ) : null}
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Input
@@ -282,6 +336,47 @@ function SpacesTab() {
                 ))}
               </div>
             )}
+            {selected.kind === 'workgroup' ? (
+              <div className="mt-2 flex flex-col gap-2 rounded-lg border border-border bg-surface-1 p-3">
+                <h3 className="text-xs font-semibold text-fg">{t('memory.membersTitle')}</h3>
+                {(members.data ?? []).filter((m) => !m.removed_at).length === 0 ? (
+                  <p className="text-[11px] text-fg-subtle">{t('memory.noMembers')}</p>
+                ) : (
+                  (members.data ?? [])
+                    .filter((m) => !m.removed_at)
+                    .map((m) => {
+                      const sid = String(m.session_id ?? '')
+                      return (
+                        <div key={sid} className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="truncate text-fg">
+                            {sessionOptionsName(sessions.data ?? [], sid)} · {String(m.role ?? 'member')}
+                          </span>
+                          <Button size="sm" variant="danger-ghost" onClick={() => void removeMember(sid)}>
+                            <Trash2 size={12} />
+                          </Button>
+                        </div>
+                      )
+                    })
+                )}
+                <div className="flex items-center gap-2">
+                  <Select value={memberSessionId || undefined} onValueChange={setMemberSessionId}>
+                    <SelectTrigger className="h-8 flex-1">
+                      <SelectValue placeholder={t('memory.addMemberPlaceholder')} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(sessions.data ?? [])
+                        .filter((session) => !(members.data ?? []).some((m) => m.session_id === session.id && !m.removed_at))
+                        .map((session) => (
+                          <SelectItem key={session.id} value={session.id}>{session.name}</SelectItem>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                  <Button size="sm" disabled={!memberSessionId || memberBusy} onClick={() => void addMember()}>
+                    {t('memory.addMember')}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : (
           <p className="text-xs text-fg-subtle">{t('memory.selectSpace')}</p>
@@ -336,6 +431,29 @@ function SpacesTab() {
         </DialogContent>
       </Dialog>
 
+      <GlobalSearchDialog open={globalOpen} onClose={() => setGlobalOpen(false)} />
+
+      <ConfirmDialog
+        open={archiveOpen}
+        title={t('memory.archiveTitle')}
+        description={t('memory.archiveDesc')}
+        confirmLabel={t('memory.archive')}
+        busy={false}
+        onConfirm={() => void archiveSpace()}
+        onOpenChange={(open) => { if (!open) setArchiveOpen(false) }}
+      />
+
+      <InheritDialog
+        open={inheritOpen}
+        fromSpace={selected}
+        spaces={rows}
+        onClose={() => setInheritOpen(false)}
+        onDone={async () => {
+          setInheritOpen(false)
+          await refresh()
+        }}
+      />
+
       <EntryDialog
         open={entryDialog.open}
         entryId={entryDialog.entryId}
@@ -343,6 +461,178 @@ function SpacesTab() {
         onSave={(content, title, kind) => void saveEntry(entryDialog.entryId, content, title, kind)}
       />
     </div>
+  )
+}
+
+function GlobalSearchDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const t = useT()
+  const [query, setQuery] = useState('')
+  const [spaceKind, setSpaceKind] = useState('all')
+  const [rows, setRows] = useState<Array<Record<string, unknown>>>([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const search = async () => {
+    if (!query.trim() || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await api.searchMemory(query.trim(), spaceKind === 'all' ? undefined : spaceKind)
+      setRows((result.items ?? []) as Array<Record<string, unknown>>)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(value) => { if (!value) onClose() }}>
+      <DialogContent className="w-[min(560px,calc(100vw-32px))]">
+        <DialogHeader>
+          <DialogTitle>{t('memory.globalSearchTitle')}</DialogTitle>
+          <DialogDescription>{t('memory.globalSearchDesc')}</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="grid gap-3">
+          {error ? <p className="text-[11px] text-danger">{error}</p> : null}
+          <div className="flex flex-wrap items-end gap-2">
+            <Field label={t('memory.globalSearchQuery')}>
+              <Input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') void search() }}
+              />
+            </Field>
+            <Field label={t('memory.globalSearchKind')}>
+              <Select value={spaceKind} onValueChange={setSpaceKind}>
+                <SelectTrigger className="w-[130px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t('memory.filterAll')}</SelectItem>
+                  <SelectItem value="session">{t('memory.kind.session')}</SelectItem>
+                  <SelectItem value="workgroup">{t('memory.kind.workgroup')}</SelectItem>
+                  <SelectItem value="project">{t('memory.kind.project')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Button size="sm" disabled={!query.trim() || busy} onClick={() => void search()}>
+              {t('memory.globalSearchAction')}
+            </Button>
+          </div>
+          <div className="flex max-h-[260px] flex-col gap-1.5 overflow-y-auto">
+            {rows.length === 0 ? (
+              <p className="text-[11px] text-fg-subtle">{t('memory.globalSearchEmpty')}</p>
+            ) : (
+              rows.map((row, index) => (
+                <div key={String(row.id ?? index)} className="rounded-md border border-border bg-surface-1 px-2.5 py-2">
+                  <p className="text-xs font-medium text-fg">{String(row.title ?? row.id ?? '')}</p>
+                  <p className="mt-0.5 whitespace-pre-wrap text-[11px] text-fg-subtle">{String(row.content ?? '')}</p>
+                  <p className="mt-1 font-mono text-[10px] text-fg-subtle">{String(row.space_id ?? '')}</p>
+                </div>
+              ))
+            )}
+          </div>
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" onClick={onClose}>{t('memory.dialog.cancel')}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function sessionOptionsName(sessions: Array<{ id: string; name: string }>, id: string): string {
+  return sessions.find((session) => session.id === id)?.name ?? id
+}
+
+function InheritDialog({
+  open,
+  fromSpace,
+  spaces,
+  onClose,
+  onDone,
+}: {
+  open: boolean
+  fromSpace: { id: string; name?: string; archived?: boolean } | null
+  spaces: Array<{ id: string; name?: string; archived?: boolean }>
+  onClose: () => void
+  onDone: () => void | Promise<void>
+}) {
+  const t = useT()
+  const [toSpace, setToSpace] = useState('')
+  const [mode, setMode] = useState('inherit')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const targets = spaces.filter((space) => space.id !== fromSpace?.id && !space.archived)
+
+  const submit = async () => {
+    if (!fromSpace || !toSpace || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await api.inheritMemory(fromSpace.id, {
+        from_space: fromSpace.id,
+        to_space: toSpace,
+        mode,
+      })
+      setToSpace('')
+      await onDone()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(value) => { if (!value && !busy) onClose() }}>
+      <DialogContent className="w-[min(460px,calc(100vw-32px))]">
+        <DialogHeader>
+          <DialogTitle>{t('memory.inheritTitle')}</DialogTitle>
+          <DialogDescription>{t('memory.inheritDesc')}</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="grid gap-3">
+          {error ? <p className="text-[11px] text-danger">{error}</p> : null}
+          <Field label={t('memory.inheritSource')}>
+            <Input value={fromSpace?.name ?? fromSpace?.id ?? ''} disabled />
+          </Field>
+          <Field label={t('memory.inheritTarget')}>
+            <Select value={toSpace || undefined} onValueChange={setToSpace}>
+              <SelectTrigger>
+                <SelectValue placeholder={t('memory.inheritTargetPlaceholder')} />
+              </SelectTrigger>
+              <SelectContent>
+                {targets.map((space) => (
+                  <SelectItem key={space.id} value={space.id}>{space.name ?? space.id}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field label={t('memory.inheritMode')}>
+            <Select value={mode} onValueChange={setMode}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="inherit">{t('memory.mode.inherit')}</SelectItem>
+                <SelectItem value="merge">{t('memory.mode.merge')}</SelectItem>
+                <SelectItem value="transfer">{t('memory.mode.transfer')}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" onClick={onClose} disabled={busy}>
+            {t('memory.dialog.cancel')}
+          </Button>
+          <Button disabled={!toSpace || busy} onClick={() => void submit()}>
+            {busy ? t('memory.dialog.saving') : t('memory.dialog.confirm')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -417,24 +707,52 @@ function GrantsTab() {
   const spaces = useMemorySpaces()
   const sessions = useSessions(true)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [pruneBusy, setPruneBusy] = useState(false)
 
   const rows = grants.data ?? []
   const spaceOptions = spaces.data ?? []
   const sessionOptions = sessions.data ?? []
 
-  const grant = async (spaceId: string, sessionId: string, permission: string, mode: string) => {
-    await api.grantMemory({ space_id: spaceId, session_id: sessionId, permission, mode })
+  const grant = async (
+    spaceId: string,
+    sessionId: string,
+    permission: string,
+    mode: string,
+    ttlSeconds?: number,
+  ) => {
+    await api.grantMemory({
+      space_id: spaceId,
+      session_id: sessionId,
+      permission,
+      mode,
+      ...(mode === 'timed' ? { ttl_seconds: ttlSeconds } : {}),
+    })
     setDialogOpen(false)
     await queryClient.invalidateQueries({ queryKey: qk.memoryGrants })
+  }
+
+  const prune = async () => {
+    setPruneBusy(true)
+    try {
+      await api.pruneMemoryGrants()
+      await queryClient.invalidateQueries({ queryKey: qk.memoryGrants })
+    } finally {
+      setPruneBusy(false)
+    }
   }
 
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between">
         <p className="text-xs text-fg-subtle">{t('memory.grantsCount', { count: rows.length })}</p>
-        <Button size="sm" onClick={() => setDialogOpen(true)}>
-          <Plus /> {t('memory.grant')}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          <Button size="sm" variant="ghost" disabled={pruneBusy} onClick={() => void prune()}>
+            {t('memory.pruneGrants')}
+          </Button>
+          <Button size="sm" onClick={() => setDialogOpen(true)}>
+            <Plus /> {t('memory.grant')}
+          </Button>
+        </div>
       </div>
       {rows.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-xs text-fg-subtle">
@@ -479,8 +797,8 @@ function GrantsTab() {
         spaceOptions={spaceOptions}
         sessionOptions={sessionOptions}
         onClose={() => setDialogOpen(false)}
-        onConfirm={(spaceId, sessionId, permission, mode) =>
-          void grant(spaceId, sessionId, permission, mode)
+        onConfirm={(spaceId, sessionId, permission, mode, ttlSeconds) =>
+          void grant(spaceId, sessionId, permission, mode, ttlSeconds)
         }
       />
     </div>
@@ -498,13 +816,14 @@ function GrantDialog({
   spaceOptions: Array<{ id: string; name?: string }>
   sessionOptions: Array<{ id: string; name: string }>
   onClose: () => void
-  onConfirm: (spaceId: string, sessionId: string, permission: string, mode: string) => void
+  onConfirm: (spaceId: string, sessionId: string, permission: string, mode: string, ttlSeconds?: number) => void
 }) {
   const t = useT()
   const [spaceId, setSpaceId] = useState('')
   const [sessionId, setSessionId] = useState('')
   const [permission, setPermission] = useState('read')
-  const [mode, setMode] = useState('session')
+  const [mode, setMode] = useState('persistent')
+  const [ttlSeconds, setTtlSeconds] = useState('3600')
 
   return (
     <Dialog open={open} onOpenChange={(value) => { if (!value) onClose() }}>
@@ -560,20 +879,39 @@ function GrantDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="session">{t('memory.mode.session')}</SelectItem>
-                  <SelectItem value="workspace">{t('memory.mode.workspace')}</SelectItem>
+                  <SelectItem value="once">{t('memory.mode.once')}</SelectItem>
+                  <SelectItem value="timed">{t('memory.mode.timed')}</SelectItem>
+                  <SelectItem value="persistent">{t('memory.mode.persistent')}</SelectItem>
                 </SelectContent>
               </Select>
             </Field>
           </div>
+          {mode === 'timed' ? (
+            <Field label={t('memory.grantTtl')}>
+              <Input
+                type="number"
+                min={1}
+                value={ttlSeconds}
+                onChange={(e) => setTtlSeconds(e.target.value)}
+              />
+            </Field>
+          ) : null}
         </DialogBody>
         <DialogFooter>
           <Button variant="secondary" onClick={onClose}>
             {t('memory.dialog.cancel')}
           </Button>
           <Button
-            onClick={() => onConfirm(spaceId, sessionId, permission, mode)}
-            disabled={!spaceId || !sessionId}
+            onClick={() =>
+              onConfirm(
+                spaceId,
+                sessionId,
+                permission,
+                mode,
+                mode === 'timed' ? Number.parseInt(ttlSeconds, 10) : undefined,
+              )
+            }
+            disabled={!spaceId || !sessionId || (mode === 'timed' && !(Number.parseInt(ttlSeconds, 10) > 0))}
           >
             {t('memory.dialog.confirm')}
           </Button>
@@ -705,21 +1043,160 @@ function FilesTab() {
 
 function SettingsTab() {
   const t = useT()
+  const queryClient = useQueryClient()
   const settings = useMemorySettings()
+  const archives = useMemoryArchives()
+  const scopes = useMemoryScopes()
   const values = (settings.data ?? {}) as Record<string, unknown>
+  const [draftAutoRecord, setDraftAutoRecord] = useState<boolean | null>(null)
+  const autoRecord = draftAutoRecord ?? Boolean(values.auto_record ?? true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [importTarget, setImportTarget] = useState('')
+  const [importArchive, setImportArchive] = useState<string | null>(null)
+  const [purgeArchive, setPurgeArchive] = useState<string | null>(null)
+
+  const save = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await api.updateMemorySettings({ auto_record: autoRecord })
+      setDraftAutoRecord(null)
+      await queryClient.invalidateQueries({ queryKey: qk.memorySettings })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doImport = async () => {
+    if (!importArchive || !importTarget) return
+    setBusy(true)
+    setError(null)
+    try {
+      await api.importMemoryArchive(importArchive, importTarget)
+      setImportArchive(null)
+      setImportTarget('')
+      await queryClient.invalidateQueries({ queryKey: qk.memoryArchives })
+      await queryClient.invalidateQueries({ queryKey: qk.memoryScopes })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doPurge = async () => {
+    if (!purgeArchive) return
+    setBusy(true)
+    setError(null)
+    try {
+      await api.purgeMemoryArchive(purgeArchive)
+      setPurgeArchive(null)
+      await queryClient.invalidateQueries({ queryKey: qk.memoryArchives })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const archiveRows = (archives.data ?? []) as Array<Record<string, unknown>>
+  const scopeRows = scopes.data ?? []
+
   return (
-    <div className="flex flex-col gap-2">
-      <p className="text-xs font-semibold text-fg">{t('memory.settingsTitle')}</p>
-      {Object.keys(values).length === 0 ? (
-        <p className="text-[11px] text-fg-subtle">{t('memory.noSettings')}</p>
-      ) : (
-        Object.entries(values).map(([key, value]) => (
-          <div key={key} className="flex items-start gap-2 text-[11px]">
-            <span className="w-44 shrink-0 text-fg-subtle">{key}</span>
-            <span className="min-w-0 break-all text-fg">{String(value)}</span>
+    <div className="flex flex-col gap-4 overflow-y-auto">
+      <section className="flex flex-col gap-2">
+        <p className="text-xs font-semibold text-fg">{t('memory.settingsTitle')}</p>
+        {error ? <p className="text-[11px] text-danger">{error}</p> : null}
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-1 px-3 py-2">
+          <div>
+            <p className="text-xs text-fg">{t('memory.autoRecord')}</p>
+            <p className="text-[10px] text-fg-subtle">{t('memory.autoRecordHint')}</p>
           </div>
-        ))
-      )}
+          <Switch checked={autoRecord} onCheckedChange={setDraftAutoRecord} />
+        </div>
+        <div className="flex justify-end">
+          <Button size="sm" disabled={busy || draftAutoRecord === null} onClick={() => void save()}>
+            {busy ? t('memory.dialog.saving') : t('memory.dialog.save')}
+          </Button>
+        </div>
+        {Object.entries(values)
+          .filter(([key]) => key !== 'auto_record')
+          .map(([key, value]) => (
+            <div key={key} className="flex items-start gap-2 text-[11px]">
+              <span className="w-44 shrink-0 text-fg-subtle">{key}</span>
+              <span className="min-w-0 break-all text-fg">{String(value)}</span>
+            </div>
+          ))}
+      </section>
+
+      <section className="flex flex-col gap-2">
+        <p className="text-xs font-semibold text-fg">{t('memory.archivesTitle')}</p>
+        {archiveRows.length === 0 ? (
+          <p className="text-[11px] text-fg-subtle">{t('memory.noArchives')}</p>
+        ) : (
+          archiveRows.map((archive) => {
+            const sid = String(archive.session_id ?? '')
+            return (
+              <div key={sid} className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface-1 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-mono text-[11px] text-fg">{sid}</p>
+                  <p className="text-[10px] text-fg-subtle">{String(archive.completed_at ?? '')}</p>
+                </div>
+                <Button size="sm" variant="secondary" onClick={() => setImportArchive(sid)}>
+                  {t('memory.archiveImport')}
+                </Button>
+                <Button size="sm" variant="danger-ghost" onClick={() => setPurgeArchive(sid)}>
+                  {t('memory.archivePurge')}
+                </Button>
+              </div>
+            )
+          })
+        )}
+      </section>
+
+      <Dialog open={importArchive !== null} onOpenChange={(value) => { if (!value) { setImportArchive(null); setImportTarget('') } }}>
+        <DialogContent className="w-[min(440px,calc(100vw-32px))]">
+          <DialogHeader>
+            <DialogTitle>{t('memory.archiveImportTitle')}</DialogTitle>
+            <DialogDescription>{t('memory.archiveImportDesc')}</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            <Field label={t('memory.archiveImportTarget')}>
+              <Select value={importTarget || undefined} onValueChange={setImportTarget}>
+                <SelectTrigger>
+                  <SelectValue placeholder={t('memory.archiveImportPlaceholder')} />
+                </SelectTrigger>
+                <SelectContent>
+                  {scopeRows.map((scope) => (
+                    <SelectItem key={String(scope.scope)} value={String(scope.scope)}>
+                      {String(scope.label ?? scope.scope)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setImportArchive(null)}>{t('memory.dialog.cancel')}</Button>
+            <Button disabled={!importTarget || busy} onClick={() => void doImport()}>
+              {t('memory.archiveImport')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={purgeArchive !== null}
+        title={t('memory.archivePurgeTitle')}
+        description={t('memory.archivePurgeDesc')}
+        confirmLabel={t('memory.archivePurge')}
+        busy={busy}
+        onConfirm={() => void doPurge()}
+        onOpenChange={(open) => { if (!open) setPurgeArchive(null) }}
+      />
     </div>
   )
 }

@@ -19,7 +19,7 @@ import {
   DialogTitle,
 } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
-import { DEFAULT_GROUP_HANDOFF } from './group-utils'
+import { DEFAULT_GROUP_HANDOFF, unwrapCreatedGroup } from './group-utils'
 import {
   BudgetFields,
   EMPTY_BUDGET_FIELDS,
@@ -98,11 +98,12 @@ export function CreateGroupDialog({
         handoff,
         ...(Object.keys(budget).length > 0 ? { budget } : {}),
       })
+      const group = unwrapCreatedGroup(created)
       await queryClient.invalidateQueries({ queryKey: qk.groups })
       pushToast({ kind: 'success', title: t('group.toast.created') })
       reset()
       onOpenChange(false)
-      onCreated(created)
+      onCreated(group)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -200,8 +201,7 @@ export function CreateGroupDialog({
             ) : (
               <div className="max-h-56 overflow-y-auto rounded-lg border border-border">
                 {available.map((agent) => {
-                  const index = selected.indexOf(agent.id)
-                  const checked = index >= 0
+                  const checked = selected.includes(agent.id)
                   return (
                     <label
                       key={agent.id}
@@ -215,8 +215,8 @@ export function CreateGroupDialog({
                         <span className="flex items-center gap-2">
                           <span className="truncate text-[var(--font-size-sm)] text-fg">{agent.name}</span>
                           {checked ? (
-                            <Badge variant={index === 0 ? 'accent' : 'outline'}>
-                              {index === 0 ? t('group.members.roleUser') : t('group.members.roleSpeaker')}
+                            <Badge variant="outline">
+                              {t('group.members.roleSpeaker')}
                             </Badge>
                           ) : null}
                         </span>

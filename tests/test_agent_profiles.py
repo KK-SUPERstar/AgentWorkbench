@@ -158,3 +158,19 @@ def test_migration_6_backfills_one_legacy_agent_per_session(tmp_path):
     assert repo.agents.get(first.agent_id).system_prompt == "同一段提示词"
     assert repo.agents.get(second.agent_id).system_prompt == "同一段提示词"
     assert first.agent_snapshot["id"] == first.agent_id
+
+
+def test_non_worker_api_agent_role_is_injected_into_runtime_instructions():
+    from types import SimpleNamespace
+
+    from agent_workbench.runtime.agent_builder import _agent_role_instruction
+
+    reviewer = SimpleNamespace(adapter_type="pydantic_ai", agent_snapshot={"role": "reviewer"})
+    assert "reviewer" in _agent_role_instruction(reviewer)
+
+    worker = SimpleNamespace(adapter_type="pydantic_ai", agent_snapshot={"role": "worker"})
+    assert _agent_role_instruction(worker) == ""
+
+    # Codex/Web sessions are not managed by the API-Agent UI and keep no injected role.
+    codex = SimpleNamespace(adapter_type="codex", agent_snapshot={"role": "reviewer"})
+    assert _agent_role_instruction(codex) == ""

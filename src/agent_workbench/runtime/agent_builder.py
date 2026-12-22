@@ -19,6 +19,25 @@ def _read_tools() -> list[str]:
     return ["read_file", "list_files", "search_files"]
 
 
+def _agent_role_instruction(session: Session) -> str:
+    """Inject the API Agent's selected role as a runtime instruction.
+
+    Only pydantic_ai (API) Agents are managed by the UI. Codex/Web sessions and
+    the default "worker" role keep their existing instruction text unchanged.
+    """
+    adapter = str(getattr(session, "adapter_type", "pydantic_ai") or "pydantic_ai")
+    if adapter != "pydantic_ai":
+        return ""
+    snapshot = session.agent_snapshot if isinstance(session.agent_snapshot, dict) else {}
+    role = str(snapshot.get("role") or "").strip()
+    if not role or role.lower() == "worker":
+        return ""
+    return (
+        f"\nAgent role: {role}. Adopt this role's responsibilities, priorities, "
+        "and perspective in your work and communication.\n"
+    )
+
+
 class _EffectiveSession:
     """只带"群组范围内生效"后的权限与工具策略的轻量会话视图。"""
 
@@ -63,6 +82,7 @@ def build_agent(
     model = build_model(model_config, api_key)
     capabilities = []
 
+    role_instruction = _agent_role_instruction(session)
     # 26：群组范围内人工定义的工具执行能力（可放大会话权限，仅群组内生效）。
     session = _effective_session(session, deps)
     workspace = Path(session.workspace_path).expanduser() if session.workspace_path else None
@@ -283,7 +303,7 @@ def build_agent(
         "Use the provided tools for real work. Never claim a file operation, command, or message succeeded "
         "unless a tool result confirms it. If a tool is denied, explain the permission boundary instead of "
         "trying to bypass it. Keep answers concise unless the user asks for detail.\n"
-    ) + no_workspace_note + workspace_path_note + canvas_policy + meta_policy + verifier_policy
+    ) + role_instruction + no_workspace_note + workspace_path_note + canvas_policy + meta_policy + verifier_policy
     if deps.collaboration is not None:
         c = deps.collaboration
         instructions += (

@@ -60,6 +60,14 @@ npm run dev     # http://127.0.0.1:5173，/api 代理到 AW_BACKEND_URL（默认
 - scope 生效规则（Phase 1b）：受限 scope 的 `write` 授权只允许 `write_file`/`apply_patch` 在列路径内写入；`apply_patch` 会逐个校验 diff 目标路径，任一越界整包拒绝。`read` 授权若带受限 scope，`read_file` 也按路径拦截（默认无 read scope 为全 workspace）。受限 scope 的 `terminal` 授权会直接拒绝 `run_command`（命令可写任意路径，无法可靠约束）；需要跑命令时请申请全 workspace terminal（scope 留空）。`scope_json=NULL` 的旧授权保持全 workspace 兼容。
 - 撤销与过期立即生效：下一次工具调用会实时检查 DB；同一回合中途被撤销时，工具结果与 `tool_calls.grant_revoked_mid_turn` 会标记，`tool_calls.grant_id` 用于追溯本次调用由哪条授权覆盖。授权列表显示 scope 与过期状态。
 
+### 3.1.1 API Agent 配置与角色
+
+Web 界面只管理 API 创建的 Agent（`adapter_type=pydantic_ai`）；Codex/Web 等其他方式创建的 Agent 仍可由底层接口管理，但不在设置页的 Agent 列表中编辑。
+
+- 设置 / Agent 对话框可选择角色：`worker / researcher / architect / engineer / reviewer / verifier / coordinator`（已有未知角色显示为「自定义」）；`worker` 不额外注入指令，其余角色在运行时 instructions 中注入角色职责提示。
+- 同一对话框可设置默认权限（`read/write/terminal/dangerous`）与默认 `memory_scope`（`session/agent/collaboration/workspace`），创建时显式写入 `adapter_type=pydantic_ai`。
+- 控制台「API Agent」页签可直接输入目标创建会话+任务并跳转任务详情；群组模式只跳群组页（群组任务在群组内事件任务表创建）。任务页头部也提供「新建任务」入口，可绑定已有会话作为 owner。
+
 ### 3.2 群组编辑中的两类角色
 
 在「编辑群组」对话框中，每个成员同时有两类正交配置：
@@ -150,8 +158,11 @@ npm run dev     # http://127.0.0.1:5173，/api 代理到 AW_BACKEND_URL（默认
 ## 5. 记忆与上下文
 
 - 项目记忆、共享任务记忆、会话记忆均可在界面查看/编辑/删除；每轮注入项目记忆与当前任务共享记忆。
+- 记忆页支持归档空间、空间继承/迁移（inherit/merge/transfer）、workgroup 成员增删、`auto_record` 设置、全局搜索、归档空间导入与彻底清理；授权模式对应后端 `once/timed/persistent`（限时需填秒数），并支持一键清理过期授权。
 - 会话记忆默认关闭，需在会话设置显式开启。
 - ContextManager 支持自动压缩、pinned facts、90% 保护与阻断冷却；设置页可切换 Builtin / External 执行器、暂停自动压缩、调整 pinned token 预算。
+- 设置 / Runtime 页可编辑并保存 Guard 策略（启用、检查点、重复工具阈值与窗口）；只有 `guard` 引擎配置当前有运行时消费者，其他 engine 键仅作扩展存档。
+- 会话工作台展示订阅整体状态及 watching/paused/blocked 计数。
 - External 执行器要求显式确认 `external_ack_full_history`；默认剥离工具消息/结果，该开关属于高风险配置，应由人确认。
 
 ## 6. 常见问题

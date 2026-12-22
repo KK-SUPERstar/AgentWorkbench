@@ -193,7 +193,8 @@ export const api = {
   // ---- groups -----------------------------------------------------------
   groups: (status?: string) => http.get<{ items: Group[] }>('/groups', { status }),
   group: (id: string) => http.get<Group>(`/groups/${id}`),
-  createGroup: (body: Json) => http.post<Group>('/groups', body),
+  createGroup: (body: Json) =>
+    http.post<Group | { group: Group; group_session?: Json; members?: Json }>('/groups', body),
   updateGroup: (id: string, body: Json) => http.patch<Group>(`/groups/${id}`, body),
   archiveGroup: (id: string) => http.post(`/groups/${id}/archive`),
   deleteGroup: (id: string) => http.del(`/groups/${id}`),
@@ -453,7 +454,6 @@ export const api = {
     http.post<BudgetRequest>(`/tasks/${id}/budget-requests/${rid}/reject`, body),
   resumeTaskControl: (id: string, body: { resume_reason?: string; checkpoint_id?: string }) =>
     http.post<ExecutionControlStatus>(`/tasks/${id}/resume`, body),
-  executionPolicy: () => http.get<Json>('/harness/execution-control/policy'),
   groupSessions: (groupId: string) =>
     http.get<{ items: GroupSession[] }>(`/groups/${groupId}/sessions`),
 }

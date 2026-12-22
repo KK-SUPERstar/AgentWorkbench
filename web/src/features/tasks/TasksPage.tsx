@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
-import { ClipboardList, Pause, Play, Square } from 'lucide-react'
+import { ClipboardList, Pause, Play, Plus, Square } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../../api/endpoints'
 import {
   qk,
@@ -26,7 +27,7 @@ import { Badge, toneForStatus } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Checkbox } from '../../components/ui/checkbox'
 import { EmptyState } from '../../components/ui/empty-state'
-import { Field } from '../../components/ui/input'
+import { Field, Input, Textarea } from '../../components/ui/input'
 import {
   Dialog,
   DialogBody,
@@ -37,6 +38,7 @@ import {
   DialogTitle,
 } from '../../components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../components/ui/select'
 import { ConfirmDialog } from '../groups/ConfirmDialog'
 import {
   effectLine,
@@ -53,6 +55,7 @@ export function TasksPage() {
   const [tab, setTab] = useState<'tasks' | 'recovery'>('tasks')
   const consoleData = useTaskConsole()
   const counts = consoleData.counts
+  const [createOpen, setCreateOpen] = useState(false)
 
   return (
     <div className="flex h-full flex-col">
@@ -69,6 +72,9 @@ export function TasksPage() {
             })}
           </p>
         </div>
+        <Button size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus size={13} /> {t('tasks.create.title')}
+        </Button>
       </header>
       <Tabs
         value={tab}
@@ -100,7 +106,100 @@ export function TasksPage() {
           <RecoveryTab />
         </TabsContent>
       </Tabs>
+      <CreateTaskDialog open={createOpen} onOpenChange={setCreateOpen} />
     </div>
+  )
+}
+
+function CreateTaskDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const t = useT()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const sessions = useSessions(true)
+  const [title, setTitle] = useState('')
+  const [goal, setGoal] = useState('')
+  const [ownerSessionId, setOwnerSessionId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const reset = () => {
+    setTitle('')
+    setGoal('')
+    setOwnerSessionId('')
+    setError(null)
+  }
+
+  const submit = async () => {
+    if (!title.trim()) {
+      setError(t('tasks.create.titleRequired'))
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const task = await api.createTask({
+        title: title.trim(),
+        goal: goal.trim(),
+        owner_session_id: ownerSessionId || null,
+        session_ids: ownerSessionId ? [ownerSessionId] : [],
+      })
+      await queryClient.invalidateQueries({ queryKey: qk.tasks('') })
+      reset()
+      onOpenChange(false)
+      navigate(`/tasks/${task.id}`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!busy) { onOpenChange(next); if (!next) reset() } }}>
+      <DialogContent className="w-[min(560px,calc(100vw-32px))]">
+        <DialogHeader>
+          <DialogTitle>{t('tasks.create.title')}</DialogTitle>
+          <DialogDescription>{t('tasks.create.desc')}</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="grid gap-3">
+          {error ? <p className="text-[11px] text-danger">{error}</p> : null}
+          <Field label={t('tasks.create.name')}>
+            <Input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} />
+          </Field>
+          <Field label={t('tasks.create.goal')}>
+            <Textarea rows={4} value={goal} onChange={(e) => setGoal(e.target.value)} />
+          </Field>
+          <Field label={t('tasks.create.owner')} hint={t('tasks.create.ownerHint')}>
+            <Select value={ownerSessionId || undefined} onValueChange={setOwnerSessionId}>
+              <SelectTrigger>
+                <SelectValue placeholder={t('tasks.create.ownerPlaceholder')} />
+              </SelectTrigger>
+              <SelectContent>
+                {(sessions.data ?? []).map((session) => (
+                  <SelectItem key={session.id} value={session.id}>
+                    {session.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" onClick={() => { onOpenChange(false); reset() }} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button onClick={() => void submit()} disabled={busy || !title.trim()}>
+            {busy ? t('common.saving') : t('tasks.create.submit')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

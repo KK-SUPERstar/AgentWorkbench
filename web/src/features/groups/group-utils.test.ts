@@ -24,6 +24,7 @@ import {
   userMember,
   validateMemberIntent,
   verdictTone,
+  unwrapCreatedGroup,
 } from './group-utils'
 
 const member = (sessionId: string, role: string, order: number, name = sessionId): GroupMember => ({
@@ -269,5 +270,18 @@ describe('structured member intent schema validation (P1)', () => {
         }),
       ),
     ).toBeNull()
+  })
+})
+
+
+describe('unwrapCreatedGroup', () => {
+  it('unwraps the V3 nested group response', () => {
+    const group = { id: 'g1', name: '群组', status: 'active' } as Group
+    expect(unwrapCreatedGroup({ group })).toBe(group)
+  })
+
+  it('accepts a flat Group response for backward compatibility', () => {
+    const group = { id: 'g1', name: '群组', status: 'active' } as Group
+    expect(unwrapCreatedGroup(group)).toBe(group)
   })
 })

@@ -105,7 +105,10 @@ async def create_budget_request(
     service: AppService = Depends(get_service),
     log=Depends(get_log),
 ) -> dict:
-    result = service.create_budget_request(task_id, payload.get("requested") or {})
+    requested = payload.get("requested") or payload.get("requested_budget") or {}
+    result = service.create_budget_request(
+        task_id, requested, str(payload.get("reason") or ""),
+    )
     log.write("agent", "budget_request_created", level="warn", task_id=task_id)
     return result
 
@@ -122,6 +125,7 @@ async def approve_budget_request(
 ) -> dict:
     grant = service.decide_budget_request(
         task_id, request_id, "approve", str(payload.get("reason") or "人工批准"),
+        approved=payload.get("approved_budget") or {},
     )
     log.write("agent", "budget_grant_approved", level="warn", task_id=task_id)
     return grant

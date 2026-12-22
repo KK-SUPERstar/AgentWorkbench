@@ -46,7 +46,7 @@ AgentWorkbench 是 **Windows 本地优先的多会话智能 Agent 工作台**：
 - 默认只读；写入、终端、危险操作需显式开启；工具调用经过路径守卫与权限校验。
 - Verifier 只读白名单：`read_file` + `run_verification` + `report_verification`，命令仅允许 pytest/ruff/mypy/tsc/eslint 白名单。
 - 审批 Agent 同样只读，只额外允许 `decide_task_baseline` 等审批工具。
-- **边界**：当前权限是会话级布尔权限（`read/write/terminal/dangerous`），按 scope 的受限写授权与通用权限申请流属于后续规划，不在当前版本宣称已实现。
+- **权限审批与 scope**：会话级布尔权限（`read/write/terminal/dangerous`）之外，已实现通用权限申请/审批流（Phase 1a）与 scope 生效（Phase 1b）：批准后 `permission_grants.scope_json` 限定 `write_file`/`apply_patch`/`read_file` 的路径范围；受限 scope 下直接拒绝 `run_command`；撤销/过期实时生效，`tool_calls` 记录 `grant_id` 与中途撤销标记。
 
 ### 4.3 群组与协作
 - 有向通信边、广播/顺序/循环；群组自动接力、@ 指定成员、暂停/继续/停止、最大轮次与预算。
@@ -70,5 +70,5 @@ AgentWorkbench 是 **Windows 本地优先的多会话智能 Agent 工作台**：
 1. **不承诺进程级安全沙箱**：终端权限可执行任意命令，路径守卫只能限制工具层，不能约束 shell 命令内部行为；不要把无关敏感凭据放进工作区。
 2. **确定性门禁不可被 Agent 推翻**：`producer ≠ reviewer`、push gate、基线不可变、只读隔离等由规则引擎/运行时硬约束执行，不属于任何审批者可修改的「规则配置」。
 3. **高风险权限留人**：`terminal / dangerous`、`external_ack_full_history`、`auto_push_on_pass` 等配置由人决定；Agent 审批只覆盖判断类、低风险场景。
-4. **当前未实现**：`agent_consensus` / `agent_arbitrator` 多审批者共识/仲裁；RAG/Retriever；D-3 跨轮写冲突启发式；混合路线（API + Codex/Web 同场）协作取证；通用权限申请/scope 授权流（规划中）。
+4. **当前未实现**：`agent_consensus` / `agent_arbitrator` 多审批者共识/仲裁；RAG/Retriever；D-3 跨轮写冲突启发式；混合路线（API + Codex/Web 同场）协作取证；权限审批 Phase 2（agent_reviewer 接低风险白名单）。
 5. **历史文档不是现状**：`docs/audit/`、`docs/harness/`、`docs/migration*/` 保留当时验收证据；当前操作以 `docs/guide/` 与 `AGENTS.md` 最新章节为准。

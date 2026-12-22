@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Bell, Inbox, Plus, Trash2 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/endpoints'
-import { qk, useSubscriptionInbox, useSubscriptions } from '../../api/queries'
+import { qk, useSubscriptionInbox, useSubscriptionStatus, useSubscriptions } from '../../api/queries'
 import type { Json, Subscription } from '../../api/types'
 import { useT } from '../../lib/i18n'
 import { shortId } from '../../lib/utils'
@@ -26,6 +26,7 @@ export function SessionSubscriptionsPanel({ sessionId }: { sessionId: string }) 
   const pushToast = useAppStore((state) => state.pushToast)
   const subscriptions = useSubscriptions(sessionId)
   const inbox = useSubscriptionInbox(sessionId, 30)
+  const status = useSubscriptionStatus(sessionId)
   const [collaborationId, setCollaborationId] = useState('')
   const [triggerMode, setTriggerMode] = useState<SubscriptionTriggerMode>('observe')
   const [sources, setSources] = useState('')
@@ -37,6 +38,7 @@ export function SessionSubscriptionsPanel({ sessionId }: { sessionId: string }) 
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: qk.subscriptions(sessionId) }),
       queryClient.invalidateQueries({ queryKey: qk.inbox(sessionId) }),
+      queryClient.invalidateQueries({ queryKey: qk.subscriptionStatus(sessionId) }),
       queryClient.invalidateQueries({ queryKey: qk.context(sessionId) }),
     ])
   }
@@ -98,6 +100,20 @@ export function SessionSubscriptionsPanel({ sessionId }: { sessionId: string }) 
   return (
     <section className="flex flex-col gap-2">
       <SectionTitle hint={`${items.length}`}>{t('inspector.subs.title')}</SectionTitle>
+      {status.data ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-fg-subtle">
+          <Badge variant={status.data.state === 'blocked' ? 'danger' : status.data.state === 'watching' ? 'success' : 'neutral'}>
+            {t(`inspector.subs.state.${String(status.data.state ?? 'not_subscribed')}`)}
+          </Badge>
+          <span>
+            {t('inspector.subs.statusCounts', {
+              watching: String(status.data.watching ?? 0),
+              paused: String(status.data.paused ?? 0),
+              blocked: String(status.data.blocked ?? 0),
+            })}
+          </span>
+        </div>
+      ) : null}
       {subscriptions.isLoading ? (
         <Skeleton className="h-16" />
       ) : items.length === 0 ? (

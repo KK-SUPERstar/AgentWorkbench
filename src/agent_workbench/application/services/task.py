@@ -100,13 +100,20 @@ class TaskService(ServiceBase):
 
     def decide_budget_request(
         self, task_id: str, request_id: str, decision: str, reason: str,
+        approved: dict | None = None,
     ) -> dict:
         """人工/控制器审批（权限与 Supervisor 自动申请区分：actor=user）。"""
         task = self.get_task(task_id)
         if task is None:
             raise KeyError("任务不存在")
+        existing = self.repo.budget.get_grant(request_id)
+        if existing is not None and existing.get("task_id") != task_id:
+            raise KeyError("预算申请不存在")
+        approved_budget = dict(approved or {})
+        if decision == "approve" and not approved_budget and existing is not None:
+            approved_budget = dict(existing.get("requested_budget") or {})
         grant = self.runtime.budget_accounts.decide_grant(
-            request_id, decision, {}, reason,
+            request_id, decision, approved_budget, reason,
         )
         if grant is None:
             raise KeyError("预算申请不存在")

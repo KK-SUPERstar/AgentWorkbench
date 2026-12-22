@@ -34,3 +34,25 @@ export function parseJsonLoose(text: string): unknown {
     return trimmed
   }
 }
+
+
+export const AGENT_ROLE_PRESETS = [
+  { value: 'worker', labelKey: 'settings.agentRole.worker' },
+  { value: 'researcher', labelKey: 'settings.agentRole.researcher' },
+  { value: 'architect', labelKey: 'settings.agentRole.architect' },
+  { value: 'engineer', labelKey: 'settings.agentRole.engineer' },
+  { value: 'reviewer', labelKey: 'settings.agentRole.reviewer' },
+  { value: 'verifier', labelKey: 'settings.agentRole.verifier' },
+  { value: 'coordinator', labelKey: 'settings.agentRole.coordinator' },
+] as const
+
+export const AGENT_MEMORY_SCOPES = ['session', 'agent', 'collaboration', 'workspace'] as const
+
+export const AGENT_PERMISSION_KEYS = ['read', 'write', 'terminal', 'dangerous'] as const
+
+export const DEFAULT_AGENT_PERMISSIONS: Record<string, boolean> = {
+  read: true,
+  write: false,
+  terminal: false,
+  dangerous: false,
+}

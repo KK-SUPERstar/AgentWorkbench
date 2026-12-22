@@ -183,3 +183,14 @@
 - catalog 登记种类（去重）：63；Web dispatcher 直接命中 56，前缀命中 `group.*` / `message.*`。
 - 后端发而 Web 未处理（8）：`session_connection`、`session_permission_granted`、`session_permission_revoked`、`turn_verification`、`message_added`、`tool_effect`、`codex_approval`、`adapter_retry`。
 - Web 处理而后端从不发（死分支）：`verification`、`verification_pending`、`verification_resolved`、`budget_blocked`、`budget_event`、`budget.warning`、`budget.exhausted`、`budget.grant_approved`、`budget.grant_rejected`、`progress.updated/stalled/advanced`、`supervisor.budget_request.created`、`session_restored`、`model_created/updated/deleted`。
+---
+
+## 2026-12-22 补线与 API Agent 范围收口
+
+- 范围约束：前端只管理 API 创建的 Agent（`adapter_type=pydantic_ai`）；Codex/Web 创建入口按用户要求不做，旧 Codex/Web 数据仍保留在库中但不在设置列表编辑。
+- 已修复：`POST /groups` V3 嵌套响应解包（`unwrapCreatedGroup`），创建群组不再跳 `/groups/undefined`；成员徽标统一为 speaker。
+- API Agent：设置对话框支持角色预设、API 类型徽标、默认权限与 `memory_scope`，创建时显式 `adapter_type=pydantic_ai`；后端对非 `worker` 的 API Agent 注入角色 instructions。
+- 任务入口：Console 的 API Agent 页签真正调用 `createSession + createTask` 并跳任务详情；任务页头部新增「新建任务」对话框（可绑定 owner 会话）。
+- 记忆页：补齐归档空间、继承/迁移、workgroup 成员管理、`auto_record` 设置、归档导入/清理、全局搜索、过期授权清理；修正授权模式为后端 `once/timed/persistent`（并支持 `ttl_seconds`）。
+- 运行时：Guard 策略可编辑保存；移除前端不存在的 `executionPolicy` 调用；会话订阅面板展示整体状态与计数；修复预算申请创建字段与人工批准 `approved_budget` 落库/任务归属校验。
+- 文档：`PRODUCT.md`、`PLANNING-APPROVAL.md` 与 `USER-GUIDE.md` 已同步 Phase 1b scope 生效、API Agent 角色/权限、任务与记忆页新入口。

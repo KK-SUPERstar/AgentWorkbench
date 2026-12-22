@@ -1,7 +1,9 @@
 import { Users, Sparkles, ArrowRight } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useAgents } from '../../api/queries'
+import { useQueryClient } from '@tanstack/react-query'
+import { api } from '../../api/endpoints'
+import { qk, useAgents } from '../../api/queries'
 import { useGroups } from '../../api/queries'
 import { useAgentTaskMap } from '../../app/shell/agent-task-map'
 import { useT } from '../../lib/i18n'
@@ -15,37 +17,66 @@ type TargetKind = 'agent' | 'group' | null
 export function CreateTaskDock() {
   const t = useT()
   const navigate = useNavigate()
-  const openDialog = useAppStore((state) => state.openDialog)
+  const pushToast = useAppStore((state) => state.pushToast)
+  const queryClient = useQueryClient()
   const agentsQuery = useAgents(false)
   const groupsQuery = useGroups()
   const { agents } = useAgentTaskMap()
   const [goal, setGoal] = useState('')
   const [targetKind, setTargetKind] = useState<TargetKind>(null)
   const [targetId, setTargetId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
-  const agentItems = agentsQuery.data ?? []
+  const agentItems = (agentsQuery.data ?? []).filter(
+    (agent) => (agent.adapter_type ?? 'pydantic_ai') === 'pydantic_ai',
+  )
   const groupItems = groupsQuery.data ?? []
   const agentById = useMemo(() => new Map(agents.map((entry) => [entry.agent.id, entry])), [agents])
   const selectedAgent = targetId ? agentById.get(targetId) : undefined
 
-  const createWithAgent = () => {
-    if (!targetId) return
+  const createWithAgent = async () => {
+    if (!targetId || busy) return
     const agent = agentItems.find((item) => item.id === targetId)
-    openDialog('new-session', {
-      agentId: targetId,
-      name: goal.trim() || undefined,
-      modelId: agent?.model_config_id || undefined,
-      workspace: agent?.default_workspace || undefined,
-    })
+    if (!agent) return
+    const goalText = goal.trim()
+    if (!goalText) {
+      setError(t('console.create.goalRequired'))
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const session = await api.createSession({
+        name: goalText.slice(0, 60),
+        agent_id: agent.id,
+        model_config_id: agent.model_config_id || null,
+        workspace_path: agent.default_workspace || null,
+      })
+      const task = await api.createTask({
+        title: goalText.split('\n')[0].slice(0, 80) || agent.name,
+        goal: goalText,
+        owner_session_id: session.id,
+        session_ids: [session.id],
+      })
+      await queryClient.invalidateQueries({ queryKey: qk.tasks('') })
+      await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      pushToast({ kind: 'success', title: t('console.create.toast'), detail: task.title })
+      setGoal('')
+      navigate(`/tasks/${task.id}`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const createWithGroup = () => {
     if (!targetId) return
-    // Group flows live on the Groups page (Group Service owns group creation/control).
-    navigate('/groups')
+    navigate(`/groups/${targetId}`)
   }
 
-  const disabled = !targetKind || !targetId
+  const disabled = !targetKind || !targetId || busy
 
   return (
     <section className="panel flex flex-col gap-4 px-4 py-4 lg:flex-row lg:items-start">
@@ -114,11 +145,15 @@ export function CreateTaskDock() {
                   .map((group) => <option key={group.id} value={`group:${group.id}`}>{group.name}</option>)}
           </select>
 
-          <Button size="sm" disabled={disabled} onClick={targetKind === 'group' ? createWithGroup : createWithAgent}>
-            {t('console.create.submit')}
+          <Button size="sm" disabled={disabled} onClick={() => void (targetKind === 'group' ? createWithGroup() : createWithAgent())}>
+            {busy ? t('common.saving') : t('console.create.submit')}
             <ArrowRight size={13} />
           </Button>
         </div>
+        {error ? <p className="text-[11px] text-danger">{error}</p> : null}
+        {targetKind === 'group' ? (
+          <p className="text-[11px] text-fg-subtle">{t('console.create.groupHint')}</p>
+        ) : null}
         {selectedAgent ? (
           <p className="text-[11px] text-fg-subtle">
             {t('console.create.willUse', {

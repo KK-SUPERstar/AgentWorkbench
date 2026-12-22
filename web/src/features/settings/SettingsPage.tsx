@@ -5,6 +5,7 @@ import { api } from '../../api/endpoints'
 import {
   qk,
   useAgents,
+  useApiModels,
   useCodexAccounts,
   useGuardEvents,
   useGuardSettings,
@@ -36,7 +37,14 @@ import {
   SelectValue,
 } from '../../components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
-import { runtimeKeyLabel, formatJson } from './settings-utils'
+import {
+  AGENT_MEMORY_SCOPES,
+  AGENT_PERMISSION_KEYS,
+  AGENT_ROLE_PRESETS,
+  DEFAULT_AGENT_PERMISSIONS,
+  formatJson,
+  runtimeKeyLabel,
+} from './settings-utils'
 import { ContextManagerTab } from './ContextManagerTab'
 
 export function SettingsPage() {
@@ -452,12 +460,13 @@ export function ModelDialog({
 function AgentsTab() {
   const t = useT()
   const agents = useAgents(false)
-  const models = useModels(true)
+  const models = useApiModels()
   const queryClient = useQueryClient()
   const [editing, setEditing] = useState<AgentProfile | null>(null)
   const [creating, setCreating] = useState(false)
 
-  const rows = agents.data ?? []
+  // UI 只管理 API Agent（pydantic_ai）；Codex / Web 路线不在前端做创建与编辑。
+  const rows = (agents.data ?? []).filter((agent) => (agent.adapter_type ?? 'pydantic_ai') === 'pydantic_ai')
   const modelOptions = models.data ?? []
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: qk.agents(false) })
@@ -565,12 +574,20 @@ function AgentDialog({
   const isEdit = agent !== null
   const [name, setName] = useState(agent?.name ?? '')
   const [modelConfigId, setModelConfigId] = useState(agent?.model_config_id ?? '')
-  const [role, setRole] = useState(agent?.role ?? '')
+  const [role, setRole] = useState(agent?.role || 'worker')
   const [description, setDescription] = useState(agent?.description ?? '')
   const [systemPrompt, setSystemPrompt] = useState(agent?.system_prompt ?? '')
   const [defaultWorkspace, setDefaultWorkspace] = useState(agent?.default_workspace ?? '')
+  const [memoryScope, setMemoryScope] = useState(agent?.memory_scope || 'session')
+  const [permissions, setPermissions] = useState<Record<string, boolean>>({
+    ...DEFAULT_AGENT_PERMISSIONS,
+    ...(agent?.permissions ?? {}),
+  })
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const roleOptions = AGENT_ROLE_PRESETS.some((item) => item.value === role)
+    ? AGENT_ROLE_PRESETS
+    : [...AGENT_ROLE_PRESETS, { value: role, labelKey: null as string | null }]
 
   const submit = async () => {
     if (!name.trim()) {
@@ -583,13 +600,15 @@ function AgentDialog({
       const body: Record<string, unknown> = {
         name: name.trim(),
         model_config_id: modelConfigId || undefined,
-        role: role.trim() || undefined,
+        role: role.trim() || 'worker',
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
         default_workspace: defaultWorkspace.trim() || undefined,
+        memory_scope: memoryScope,
+        permissions,
       }
       if (isEdit && agent) await api.updateAgent(agent.id, body)
-      else await api.createAgent(body)
+      else await api.createAgent({ ...body, adapter_type: 'pydantic_ai' })
       onSaved()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -617,9 +636,23 @@ function AgentDialog({
               <Input value={name} onChange={(e) => setName(e.target.value)} />
             </Field>
             <Field label={t('settings.agents.role')}>
-              <Input value={role} onChange={(e) => setRole(e.target.value)} />
+              <Select value={role} onValueChange={setRole}>
+                <SelectTrigger>
+                  <SelectValue placeholder={t('settings.agents.rolePlaceholder')} />
+                </SelectTrigger>
+                <SelectContent>
+                  {roleOptions.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.labelKey ? t(option.labelKey) : `${option.value}（${t('settings.agents.roleCustom')}）`}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </Field>
           </div>
+          <Field label={t('settings.agents.adapter')} hint={t('settings.agents.adapterHint')}>
+            <Badge variant="outline">{t('settings.agents.adapterApi')}</Badge>
+          </Field>
           <Field label={t('settings.agents.model')}>
             <Select value={modelConfigId || undefined} onValueChange={setModelConfigId}>
               <SelectTrigger>
@@ -646,6 +679,38 @@ function AgentDialog({
           </Field>
           <Field label={t('settings.agents.defaultWorkspace')}>
             <Input value={defaultWorkspace} onChange={(e) => setDefaultWorkspace(e.target.value)} />
+          </Field>
+          <Field label={t('settings.agents.memoryScope')}>
+            <Select value={memoryScope} onValueChange={setMemoryScope}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {AGENT_MEMORY_SCOPES.map((scope) => (
+                  <SelectItem key={scope} value={scope}>
+                    {t(`settings.agents.memoryScope.${scope}`)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field label={t('settings.agents.permissions')}>
+            <div className="grid grid-cols-2 gap-2">
+              {AGENT_PERMISSION_KEYS.map((key) => (
+                <label
+                  key={key}
+                  className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[11px] text-fg-muted"
+                >
+                  <span>{t(`settings.agents.permission.${key}`)}</span>
+                  <Switch
+                    checked={Boolean(permissions[key])}
+                    onCheckedChange={(checked) =>
+                      setPermissions((prev) => ({ ...prev, [key]: checked }))
+                    }
+                  />
+                </label>
+              ))}
+            </div>
           </Field>
         </DialogBody>
         <DialogFooter>
@@ -747,10 +812,14 @@ function AccountsTab() {
 
 function RuntimeTab() {
   const t = useT()
+  const queryClient = useQueryClient()
   const settings = useSettings()
   const guard = useGuardSettings()
   const guardEvents = useGuardEvents()
   const tools = useHarnessTools()
+  const [guardDraft, setGuardDraft] = useState<Record<string, unknown> | null>(null)
+  const [guardBusy, setGuardBusy] = useState(false)
+  const [guardError, setGuardError] = useState<string | null>(null)
 
   const runtimeEntries = useMemo(() => {
     const data = settings.data as Record<string, unknown> | null | undefined
@@ -760,6 +829,26 @@ function RuntimeTab() {
     const data = guard.data as Record<string, unknown> | null | undefined
     return data ? Object.entries(data).filter(([key]) => key !== 'items') : []
   }, [guard.data])
+  const guardData = (guard.data as Record<string, unknown> | null | undefined) ?? {}
+  const guardEffective = guardDraft ?? guardData
+  const saveGuard = async () => {
+    setGuardBusy(true)
+    setGuardError(null)
+    try {
+      await api.updateGuardSettings({
+        enabled: Boolean(guardEffective.enabled),
+        checkpoints_enabled: Boolean(guardEffective.checkpoints_enabled),
+        repeat_tool_threshold: Number(guardEffective.repeat_tool_threshold ?? 3),
+        repeat_window: Number(guardEffective.repeat_window ?? 12),
+      })
+      setGuardDraft(null)
+      await queryClient.invalidateQueries({ queryKey: qk.guardSettings })
+    } catch (err) {
+      setGuardError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setGuardBusy(false)
+    }
+  }
   const events = guardEvents.data ?? []
   const toolRows = useMemo(() => {
     const data = tools.data as Record<string, unknown> | null | undefined
@@ -785,15 +874,55 @@ function RuntimeTab() {
 
       <section className="flex flex-col gap-1.5">
         <h2 className="text-xs font-semibold text-fg">{t('settings.runtime.guardTitle')}</h2>
+        {guardError ? <p className="text-[11px] text-danger">{guardError}</p> : null}
         {guardEntries.length === 0 ? (
           <p className="text-[11px] text-fg-subtle">{t('settings.runtime.guardEmpty')}</p>
         ) : (
-          guardEntries.map(([key, value]) => (
-            <div key={key} className="flex items-start gap-2 text-[11px]">
-              <span className="w-44 shrink-0 text-fg-subtle">{key}</span>
-              <span className="min-w-0 break-all text-fg">{formatJson(value)}</span>
-                </div>
-          ))
+          <>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[11px] text-fg-muted">
+                <span>{t('settings.runtime.guardEnabled')}</span>
+                <Switch
+                  checked={Boolean(guardEffective.enabled)}
+                  onCheckedChange={(checked) => setGuardDraft({ ...guardEffective, enabled: checked })}
+                />
+              </label>
+              <label className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface-1 px-2.5 py-1.5 text-[11px] text-fg-muted">
+                <span>{t('settings.runtime.guardCheckpoints')}</span>
+                <Switch
+                  checked={Boolean(guardEffective.checkpoints_enabled)}
+                  onCheckedChange={(checked) =>
+                    setGuardDraft({ ...guardEffective, checkpoints_enabled: checked })
+                  }
+                />
+              </label>
+              <Field label={t('settings.runtime.guardRepeatThreshold')}>
+                <Input
+                  type="number"
+                  min={1}
+                  value={String(guardEffective.repeat_tool_threshold ?? 3)}
+                  onChange={(e) =>
+                    setGuardDraft({ ...guardEffective, repeat_tool_threshold: Number(e.target.value) })
+                  }
+                />
+              </Field>
+              <Field label={t('settings.runtime.guardRepeatWindow')}>
+                <Input
+                  type="number"
+                  min={1}
+                  value={String(guardEffective.repeat_window ?? 12)}
+                  onChange={(e) =>
+                    setGuardDraft({ ...guardEffective, repeat_window: Number(e.target.value) })
+                  }
+                />
+              </Field>
+            </div>
+            <div className="flex justify-end">
+              <Button size="sm" disabled={guardDraft === null || guardBusy} onClick={() => void saveGuard()}>
+                {guardBusy ? t('settings.dialog.saving') : t('settings.dialog.save')}
+              </Button>
+            </div>
+          </>
         )}
       </section>
 

@@ -28,6 +28,7 @@ export const qk = {
   edges: (id: string) => ['edges', id] as const,
   signals: (id: string) => ['signals', id] as const,
   subscriptions: (id: string) => ['subscriptions', id] as const,
+  subscriptionStatus: (id: string) => ['subscription-status', id] as const,
   inbox: (id: string) => ['inbox', id] as const,
   groups: ['groups'] as const,
   group: (id: string) => ['group', id] as const,
@@ -125,6 +126,16 @@ export function useSubscriptionInbox(id: string | null, limit = 30) {
   return useQuery({
     queryKey: qk.inbox(id ?? ''),
     queryFn: () => api.subscriptionInbox(id as string, limit).then((r) => r.items),
+    enabled: Boolean(id),
+    staleTime: 3_000,
+  })
+}
+
+/** F-04：会话订阅整体状态（watching / paused / blocked）。 */
+export function useSubscriptionStatus(id: string | null) {
+  return useQuery({
+    queryKey: qk.subscriptionStatus(id ?? ''),
+    queryFn: () => api.subscriptionStatus(id as string),
     enabled: Boolean(id),
     staleTime: 3_000,
   })
@@ -567,6 +578,15 @@ export function useMemoryArchives() {
     queryKey: qk.memoryArchives,
     queryFn: () => api.memoryArchives().then((r) => r.items),
     staleTime: 10_000,
+  })
+}
+
+export function useMemoryMembers(spaceId: string | null) {
+  return useQuery({
+    queryKey: qk.memoryMembers(spaceId ?? ''),
+    queryFn: () => api.memoryMembers(spaceId as string).then((r) => r.items),
+    enabled: Boolean(spaceId),
+    staleTime: 8_000,
   })
 }
 

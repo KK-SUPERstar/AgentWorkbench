@@ -267,3 +267,13 @@ export function roundLabel(progress: GroupProgress, roundKey: string, maxKey: st
   const max = Number(progress.max_rounds ?? 0)
   return max > 0 ? maxKey.replace('{round}', String(round)).replace('{max}', String(max)) : roundKey.replace('{round}', String(round))
 }
+
+
+/** V3 POST /groups returns {group, group_session, members}; older routes return Group. */
+export function unwrapCreatedGroup(
+  response: Group | { group?: Group } | null | undefined,
+): Group {
+  const nested = (response as { group?: Group } | null | undefined)?.group
+  if (nested) return nested
+  return response as Group
+}
