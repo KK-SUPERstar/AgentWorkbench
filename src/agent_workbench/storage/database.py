@@ -151,6 +151,13 @@ class Database:
         return self._submit(_run)
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        """Run one statement and return ``lastrowid`` (INSERT row id), NOT rowcount.
+
+        SQLite's wrapper returns ``cursor.lastrowid`` here; for UPDATE/DELETE use
+        :meth:`execute_count` whenever the affected-row count is needed (CAS,
+        state transitions, revoke idempotency).
+        """
+
         def _run() -> int:
             conn = self.connect()
             try:

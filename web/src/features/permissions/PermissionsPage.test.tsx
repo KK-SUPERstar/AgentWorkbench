@@ -79,4 +79,26 @@ describe('PermissionsPage', () => {
     fireEvent.click(revokeButtons[0])
     await waitFor(() => expect(mocks.api.revokePermissionGrant).toHaveBeenCalledWith('perm_old', ''))
   })
+
+  it('separates escalated requests from the pending queue', async () => {
+    mocks.api.permissionRequests.mockResolvedValue({
+      items: [
+        {
+          id: 'preq_1', requester_session_id: 's_producer', permission: 'write',
+          risk_tier: 'high', reason: '写文档', status: 'pending',
+        },
+        {
+          id: 'preq_2', requester_session_id: 's_other', permission: 'terminal',
+          risk_tier: 'high', reason: '跑测试', status: 'escalated',
+          decision_reason: '需要负责人复核',
+        },
+      ],
+    })
+    renderPage()
+    expect(await screen.findByText('Pending')).toBeTruthy()
+    expect(await screen.findByText('Escalated for review')).toBeTruthy()
+    expect(await screen.findByText(/需要负责人复核/)).toBeTruthy()
+    // 已升级卡片不再显示「升级」按钮；只有 pending 卡片可再次升级。
+    expect(screen.getAllByRole('button', { name: 'Escalate' })).toHaveLength(1)
+  })
 })

@@ -207,6 +207,28 @@ def test_critical_event_is_journaled_before_dispatch():
     assert order == ["dispatch:tool_call:seq=1"], "必须先拿到 seq 再分发"
 
 
+def test_emit_accepts_payload_keys_matching_envelope_fields():
+    bus = EventBus()
+    seen = []
+    bus.subscribe(seen.append)
+
+    bus.emit(
+        "codex_approval", "sess_envelope",
+        event_id="evt_fixed", kind="file_change",
+        session_id="sess_payload", summary="ok",
+    )
+
+    assert len(seen) == 1
+    event = seen[0]
+    assert event.kind == "codex_approval"
+    assert event.session_id == "sess_envelope"
+    assert event.event_id == "evt_fixed"
+    assert event.data["kind"] == "file_change"
+    assert event.data["session_id"] == "sess_payload"
+    assert "event_id" not in event.data
+    assert event.data["summary"] == "ok"
+
+
 def test_duplicate_kind_registration_is_impossible():
     from agent_workbench.events.catalog import _SPECS
 

@@ -168,6 +168,10 @@ def test_approve_copies_request_exactly_and_scope_not_effective(tmp_path: Path):
     assert grant["permission"] == "write"  # 不会变成 terminal
     assert grant["scope"] is None and grant["legacy_broad_grant"] is False
     assert grant["source_request_id"] == req["id"]
+    # 人工审批：granted_by 标识人类入口，approver_session_id 留空供 Phase 2 agent 审批区分。
+    assert grant["granted_by"] == "user"
+    assert grant["approver_session_id"] is None
+    assert res["request"]["decided_by_session_id"] is None
     assert res["request"]["scope"] == {"paths": ["docs/**"]}  # 请求 scope 留存供 Phase 1b
     assert "permission.granted" in _kinds(events)
     granted_ev = [e for e in events if e.kind == "permission.granted"][-1]
@@ -213,6 +217,22 @@ def test_lazy_expire_is_idempotent_and_blocks_approval(tmp_path: Path):
         svc.approve_request(created["id"], now=later)
 
 
+def test_watchdog_expiry_sweep_helper_is_idempotent(tmp_path: Path):
+    from agent_workbench.runtime.permission_expiry import expire_overdue_permission_requests
+
+    repo, svc, events, _ = _setup(tmp_path)
+    req = svc.request_permission(
+        "s_producer", "write", reason="watchdog", now="2026-01-01T00:00:00.000+00:00",
+    )["request"]
+    later = "2026-01-02T00:00:01.000+00:00"
+    first = expire_overdue_permission_requests(repo, svc.event_bus, now=later)
+    assert [item["request_id"] for item in first] == [req["id"]]
+    assert repo.permissions.get_request(req["id"])["status"] == "expired"
+    second = expire_overdue_permission_requests(repo, svc.event_bus, now=later)
+    assert second == []
+    assert _kinds(events).count("permission.expired") == 1
+
+
 def test_revoke_by_grant_id_is_idempotent_and_immediate(tmp_path: Path):
     repo, svc, events, _ = _setup(tmp_path)
     req = svc.request_permission("s_producer", "terminal", reason="x")["request"]
@@ -245,3 +265,37 @@ def test_request_permission_tool_registration_and_verifier_exclusion(tmp_path: P
     assert "request_permission" not in verifier_names
     spec = registry.get("request_permission")
     assert spec.permission == "read"
+
+
+def test_approve_atomic_cas_loser_writes_no_grant(tmp_path: Path):
+    repo, svc, events, _ = _setup(tmp_path)
+    req = svc.request_permission("s_producer", "terminal", reason="race")["request"]
+    first = repo.permissions.approve_request_atomic(
+        req["id"], session_id="s_producer", permission="terminal", granted_by="user",
+        grant_reason="ok", decided_by="user", decided_by_session_id=None,
+        decision_reason="ok", risk_tier="high", now="2026-01-01T00:00:00+00:00",
+    )
+    assert first is not None
+    second = repo.permissions.approve_request_atomic(
+        req["id"], session_id="s_producer", permission="terminal", granted_by="user",
+        grant_reason="late", decided_by="user", decided_by_session_id=None,
+        decision_reason="late", risk_tier="high", now="2026-01-01T00:00:01+00:00",
+    )
+    assert second is None
+    assert [g["id"] for g in repo.permissions.list_grants("s_producer")] == [first["id"]]
+    assert repo.permissions.get_request(req["id"])["grant_id"] == first["id"]
+
+
+def test_database_execute_returns_lastrowid_and_execute_count_returns_rowcount(tmp_path: Path):
+    db = Database(tmp_path / "semantics.db")
+    apply_migrations(db)
+    rowid = db.execute(
+        "INSERT INTO settings(key, value) VALUES ('k_semantics', 'v')"
+    )
+    assert isinstance(rowid, int) and rowid > 0
+    # Update affects 1 row: execute() still returns lastrowid (not rowcount),
+    # only execute_count() is authoritative for affected rows.
+    update_rowid = db.execute("UPDATE settings SET value='v2' WHERE key='k_semantics'")
+    assert isinstance(update_rowid, int)
+    assert db.execute_count("UPDATE settings SET value='v3' WHERE key='k_semantics'") == 1
+    assert db.execute_count("UPDATE settings SET value='v4' WHERE key='missing'") == 0

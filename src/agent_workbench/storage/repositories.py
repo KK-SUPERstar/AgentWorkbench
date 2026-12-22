@@ -748,9 +748,40 @@ class PermissionRepository:
             "UPDATE permission_grants SET grant_event_id=? WHERE id=?", (event_id, grant_id),
         )
 
-    def delete_grant(self, grant_id: str) -> None:
-        """Rollback helper for a grant created before the request CAS update lost."""
-        self.db.execute("DELETE FROM permission_grants WHERE id=?", (grant_id,))
+    def approve_request_atomic(
+        self, request_id: str, *, session_id: str, permission: str, granted_by: str,
+        grant_reason: str | None, decided_by: str, decided_by_session_id: str | None,
+        decision_reason: str, risk_tier: str, now: str, scope: Any = None,
+    ) -> dict[str, Any] | None:
+        """CAS request -> granted and INSERT grant in one transaction.
+
+        Returns None if the CAS lost (no grant is written); an INSERT failure
+        rolls back the request status update as well.
+        """
+        grant_id = new_id("perm")
+
+        def _tx(conn):
+            cur = conn.execute(
+                "UPDATE permission_requests SET status='granted', decided_at=?, decided_by=?, "
+                "decided_by_session_id=?, decision_reason=?, grant_id=? "
+                "WHERE id=? AND status IN ('pending','escalated')",
+                (now, decided_by, decided_by_session_id, decision_reason, grant_id, request_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO permission_grants(id, session_id, permission, granted_by, reason, "
+                "granted_at, expires_at, scope_json, risk_tier, legacy_broad_grant, "
+                "source_request_id, approver_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (grant_id, session_id, permission, granted_by, grant_reason, now, None,
+                 _dumps(scope) if scope is not None else None, risk_tier, 0, request_id,
+                 decided_by_session_id),
+            )
+            return True
+
+        if not self.db.run_transaction(_tx):
+            return None
+        return self.get_grant(grant_id)
 
     def revoke_grant(self, grant_id: str, *, now: str | None = None) -> bool:
         return bool(self.db.execute_count(

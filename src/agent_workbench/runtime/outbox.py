@@ -24,14 +24,20 @@ class OutboxMixin:
         for row in rows:
             payload: dict[str, Any] = dict(row.get("payload") or {})
             # 动态 kind 是事件箱的设计：事件类型由落库时的业务决定。
+            emit_payload: dict[str, Any] = dict(payload)
+            if row.get("task_id") is not None:
+                emit_payload["task_id"] = row.get("task_id")
+            if row.get("turn_id") is not None:
+                emit_payload["turn_id"] = row.get("turn_id")
+            if row.get("collaboration_id") is not None:
+                emit_payload["collaboration_id"] = row.get("collaboration_id")
+            if row.get("group_id") is not None:
+                emit_payload["group_id"] = row.get("group_id")
+            # event_id is consumed as the envelope id; dict merge avoids the
+            # duplicate-keyword collision if a stored payload also carries one.
+            emit_payload["event_id"] = row["event_id"]
             self.event_bus.emit(
-                row["kind"], row.get("session_id"),
-                event_id=row["event_id"],
-                task_id=row.get("task_id"),
-                turn_id=row.get("turn_id"),
-                collaboration_id=row.get("collaboration_id"),
-                group_id=row.get("group_id"),
-                **payload,
+                row["kind"], row.get("session_id"), **emit_payload,
             )
             published.append(row["id"])
         self.repo.outbox.mark_published(published)

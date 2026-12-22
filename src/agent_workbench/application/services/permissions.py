@@ -122,20 +122,19 @@ class PermissionService(ServiceBase):
         # 批准不扩大：permission 原样复制；Phase 1a 授予全 workspace，scope 不生效。
         permission = row["permission"]
         current = now or datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-        grant = self.repo.permissions.create_grant(
-            session_id=row["requester_session_id"], permission=permission,
-            granted_by=decided_by, reason=reason or row.get("reason"),
-            scope=None, risk_tier=str(row.get("risk_tier") or "high"),
-            legacy_broad_grant=False, source_request_id=request_id,
-            approver_session_id=decided_by_session_id,
+        # 人工审批（token/REST）不是 agent session：approver_session_id 留空；
+        # Phase 2 agent_reviewer 才会填入审批者 session。
+        approver_session_id = None if decided_by == "user" else decided_by_session_id
+        # CAS request -> granted 与写入 grant 同一事务：CAS 失败或写入失败
+        # 都整体回滚，不会留下孤儿授权。
+        grant = self.repo.permissions.approve_request_atomic(
+            request_id, session_id=row["requester_session_id"], permission=permission,
+            granted_by=decided_by, grant_reason=reason or row.get("reason"),
+            decided_by=decided_by, decided_by_session_id=approver_session_id,
+            decision_reason=reason or "", risk_tier=str(row.get("risk_tier") or "high"),
+            now=current, scope=None,
         )
-        if not self.repo.permissions.mark_request_granted(
-            request_id, grant_id=grant["id"], decided_by=decided_by,
-            decided_by_session_id=decided_by_session_id,
-            reason=reason or "", now=current,
-        ):
-            # CAS 失败（并发审批/驳回/过期已先改状态）：撤回刚创建的 grant，避免孤儿授权。
-            self.repo.permissions.delete_grant(grant["id"])
+        if grant is None:
             raise ValueError("申请状态已变化，批准失败")
         event_id = new_id("evt")
         if self.event_bus is not None:
@@ -145,7 +144,7 @@ class PermissionService(ServiceBase):
                 request_id=request_id, requester_session_id=row["requester_session_id"],
                 permission=permission, scope=None, risk_tier=grant.get("risk_tier"),
                 legacy_broad_grant=False, granted_by=decided_by, reason=reason or "",
-                approver_session_id=decided_by_session_id,
+                approver_session_id=approver_session_id,
             )
         self.repo.permissions.set_grant_event(grant["id"], event_id)
         session = self.repo.sessions.get(row["requester_session_id"])

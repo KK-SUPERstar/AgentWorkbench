@@ -81,10 +81,19 @@ class EventBus:
         self,
         kind: str,
         session_id: str | None = None,
-        event_id: str | None = None,
+        /,
         **data: Any,
     ) -> None:
-        event = RuntimeEvent(kind=kind, session_id=session_id, data=data, event_id=event_id or new_id("evt"))
+        # ``kind`` / ``session_id`` are positional-only so a payload may carry
+        # its own ``kind`` or ``session_id`` without colliding with the envelope
+        # parameters (the same class of bug already hit three times).
+        # ``event_id`` is still accepted as a payload keyword for compatibility
+        # and consumed as the envelope id rather than leaking into event.data.
+        event_id = data.pop("event_id", None)
+        event = RuntimeEvent(
+            kind=kind, session_id=session_id, data=data,
+            event_id=str(event_id) if event_id else new_id("evt"),
+        )
         if self._trace_provider is not None and "trace_id" not in event.data:
             try:
                 trace_id = self._trace_provider()
