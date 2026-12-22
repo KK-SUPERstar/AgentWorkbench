@@ -555,3 +555,37 @@ def test_build_agent_passes_member_thinking_override(tmp_path: Path, monkeypatch
     )
 
     assert captured["kwargs"]["model_settings"]["thinking"] == "high"
+
+
+def test_supported_thinking_capability_reaches_pydantic_request() -> None:
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.settings import ModelSettings
+
+    from agent_workbench.providers.factory import build_model
+
+    def _cfg(capabilities: dict) -> ModelConfig:
+        return ModelConfig(
+            id="m_profile",
+            display_name="m_profile",
+            provider="custom",
+            model_id="fake-think",
+            base_url="https://api.example.com/v1",
+            timeout_s=30,
+            max_output=1024,
+            capabilities=capabilities,
+        )
+
+    supported = build_model(_cfg({"supports_thinking": True}), "sk-test")
+    _, params = supported.prepare_request(
+        ModelSettings(thinking="high"), ModelRequestParameters()
+    )
+    assert params.thinking == "high"
+
+    # Without the explicit capability opt-in Pydantic AI's unknown-model profile
+    # keeps its default and strips unified thinking (AW's gate handles the user
+    # facing downgrade before this point).
+    unsupported = build_model(_cfg({}), "sk-test")
+    _, params = unsupported.prepare_request(
+        ModelSettings(thinking="high"), ModelRequestParameters()
+    )
+    assert params.thinking is None

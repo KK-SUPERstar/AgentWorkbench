@@ -48,6 +48,23 @@ def build_http_client(config: ModelConfig) -> httpx2.AsyncClient:
     return create_async_httpx2_client(timeout=timeout)
 
 
+def _thinking_profile(config: ModelConfig) -> dict[str, Any] | None:
+    """Tell Pydantic AI that an explicitly marked model accepts unified ``thinking``.
+
+    ``OpenAIChatModel`` otherwise derives ``supports_thinking`` from its built-in
+    model-name profiles (GPT/o-series/DeepSeek). Unknown OpenAI-compatible model
+    ids (``doubao-*``, ``fake-think``, custom gateways) resolve to
+    ``supports_thinking=False`` and ``Model.prepare_request`` silently strips
+    ``ModelSettings.thinking``. AW's ``capabilities.supports_thinking`` is the
+    authoritative opt-in, so pass a profile override when it is true; otherwise
+    keep Pydantic AI's default profile unchanged.
+    """
+    capabilities = config.capabilities if isinstance(config.capabilities, dict) else {}
+    if capabilities.get("supports_thinking") is True:
+        return {"supports_thinking": True}
+    return None
+
+
 def build_model(config: ModelConfig, api_key: str | None) -> Model:
     if not api_key:
         raise ProviderConfigError("该模型没有可用 API Key，请先在模型管理中配置")
@@ -83,7 +100,7 @@ def build_model(config: ModelConfig, api_key: str | None) -> Model:
         api_key=api_key,
         http_client=http_client,
     )
-    return OpenAIChatModel(model_id, provider=provider)
+    return OpenAIChatModel(model_id, provider=provider, profile=_thinking_profile(config))
 
 
 def model_settings(config: ModelConfig, *, thinking: str | None = None) -> ModelSettings:
