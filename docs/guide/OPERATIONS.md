@@ -38,6 +38,8 @@ curl.exe -I http://127.0.0.1:8766/tasks/demo
 
 `/system/health` 应包含 `status=ready`、`db_version`、当前后端 PID、`web_dist`/版本信息；确认 PID 是新进程而非残留旧进程。
 
+> **本机活库路径注意**：`config.data_dir()` 会自动在 `--data-dir`（或 `AGENT_WORKBENCH_DATA_DIR`）后面再拼一层 `data/`。本机用户的真实数据位于 `C:\Users\admin\AppData\Local\AgentWorkbench\data\data\workbench.db`，因此启动 8766 活服务必须带 `--data-dir "$env:LOCALAPPDATA\AgentWorkbench\data"`；省略 `--data-dir` 会指向默认路径 `...\AgentWorkbench\data\workbench.db`（一个空库），表现为“数据全没了”。启动前先核对 `/system/health` 的 `data_dir` 是否为 `...\AgentWorkbench\data`，并确认 `sessions` 数量正常。
+
 ## 3. 端口、进程与日志
 
 - 端口被占用时先确认旧进程 PID 与命令行，再停止并重启；不要同时跑多个进程指向同一个活库；
