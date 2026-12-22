@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from agent_workbench.domain.entities import (
@@ -4180,18 +4181,23 @@ class OutboxRepository:
         turn_id: str | None = None,
         collaboration_id: str | None = None,
         group_id: str | None = None,
+        idempotency_key: str | None = None,
+        effect_type: str = "event",
     ) -> str:
+        now = utc_now()
         conn.execute(
             """
             INSERT OR IGNORE INTO event_outbox(
                 id, event_id, kind, session_id, task_id, turn_id,
-                collaboration_id, group_id, status, payload_json, created_at
-            ) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, ?)
+                collaboration_id, group_id, status, payload_json, created_at,
+                idempotency_key, effect_type, attempts, available_at
+            ) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?, 0, ?)
             """,
             (
                 new_id("obx"), event_id, kind, session_id, task_id, turn_id,
                 collaboration_id, group_id,
-                json.dumps(payload or {}, ensure_ascii=False), utc_now(),
+                json.dumps(payload or {}, ensure_ascii=False), now,
+                idempotency_key, effect_type, now,
             ),
         )
         return event_id
@@ -4199,7 +4205,7 @@ class OutboxRepository:
     def claim_batch(self, limit: int = 100) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             rows = conn.execute(
-                "SELECT * FROM event_outbox WHERE status='pending' "
+                "SELECT * FROM event_outbox WHERE status='pending' AND effect_type='event' "
                 "ORDER BY created_at ASC, rowid ASC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -4231,9 +4237,94 @@ class OutboxRepository:
         )
 
     def requeue_publishing(self) -> int:
-        """进程在"已认领未发布"之间崩溃：回到 pending，重启后重发。"""
+        """Requeue expired leases and legacy publishing rows after a crash."""
+        now = utc_now()
         return self.db.execute_count(
-            "UPDATE event_outbox SET status='pending' WHERE status='publishing'"
+            """
+            UPDATE event_outbox
+               SET status='pending', lease_owner='', lease_expires_at=NULL,
+                   available_at=?
+             WHERE status='publishing'
+               AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+            """,
+            (now, now),
+        )
+
+    def claim_due_by_kinds(
+        self,
+        kinds: Iterable[str],
+        *,
+        limit: int = 50,
+        lease_owner: str = "runtime",
+        lease_seconds: float = 60.0,
+    ) -> list[dict[str, Any]]:
+        """Claim due effect rows with a renewable crash-recovery lease."""
+        kind_list = [str(k) for k in kinds]
+        if not kind_list:
+            return []
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_until = (now_dt + timedelta(seconds=max(1.0, lease_seconds))).isoformat()
+        placeholders = ",".join("?" for _ in kind_list)
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM event_outbox
+                 WHERE kind IN ({placeholders})
+                   AND status IN ('pending','retry')
+                   AND (available_at IS NULL OR available_at <= ?)
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT ?
+                """,
+                (*kind_list, now, max(1, int(limit))),
+            ).fetchall()
+            claimed: list[dict[str, Any]] = []
+            for row in rows:
+                conn.execute(
+                    """
+                    UPDATE event_outbox
+                       SET status='publishing', attempts=attempts+1,
+                           lease_owner=?, lease_expires_at=?, available_at=?
+                     WHERE id=? AND status IN ('pending','retry')
+                    """,
+                    (lease_owner, lease_until, now, row["id"]),
+                )
+                fresh = conn.execute(
+                    "SELECT * FROM event_outbox WHERE id=?", (row["id"],),
+                ).fetchone()
+                if fresh is not None:
+                    item = dict(fresh)
+                    item["payload"] = json.loads(item.pop("payload_json") or "{}")
+                    claimed.append(item)
+            return claimed
+
+    def mark_effect_published(self, outbox_id: str) -> None:
+        now = utc_now()
+        self.db.execute_count(
+            """
+            UPDATE event_outbox
+               SET status='published', published_at=?, lease_owner='',
+                   lease_expires_at=NULL, last_error=''
+             WHERE id=?
+            """,
+            (now, outbox_id),
+        )
+
+    def mark_effect_retry(
+        self, outbox_id: str, error: str, *, retry_after_s: float = 5.0, dead: bool = False,
+    ) -> None:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        available = (now_dt + timedelta(seconds=max(0.0, retry_after_s))).isoformat()
+        status = "dead" if dead else "retry"
+        self.db.execute_count(
+            """
+            UPDATE event_outbox
+               SET status=?, last_error=?, available_at=?, lease_owner='',
+                   lease_expires_at=NULL
+             WHERE id=?
+            """,
+            (status, str(error or "")[:2000], available, outbox_id),
         )
 
     def pending_count(self) -> int:

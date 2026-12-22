@@ -1580,6 +1580,74 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX idx_verification_reports_stage
             ON verification_reports(stage_id, revision, gate_role);
     """),
+    (
+        40,
+        """
+        -- Reuse the existing transactional event_outbox instead of creating a
+        -- second queue.  Rebuild the table atomically (rather than seven ALTER
+        -- statements) so an interrupted migration does not leave a partially
+        -- upgraded table that cannot be replayed from schema version 39.
+        BEGIN;
+        CREATE TABLE event_outbox_v40 (
+            id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            session_id TEXT,
+            task_id TEXT,
+            turn_id TEXT,
+            collaboration_id TEXT,
+            group_id TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            published_at TEXT,
+            idempotency_key TEXT,
+            effect_type TEXT NOT NULL DEFAULT 'event',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            available_at TEXT,
+            lease_owner TEXT NOT NULL DEFAULT '',
+            lease_expires_at TEXT
+        );
+        INSERT INTO event_outbox_v40(
+            id, event_id, kind, session_id, task_id, turn_id, collaboration_id,
+            group_id, status, payload_json, created_at, published_at,
+            idempotency_key, effect_type, attempts, last_error, available_at,
+            lease_owner, lease_expires_at
+        )
+        SELECT
+            id, event_id, kind, session_id, task_id, turn_id, collaboration_id,
+            group_id, status, payload_json, created_at, published_at,
+            NULL, 'event', 0, '', created_at, '', NULL
+          FROM event_outbox;
+        DROP TABLE event_outbox;
+        ALTER TABLE event_outbox_v40 RENAME TO event_outbox;
+        CREATE INDEX idx_event_outbox_pending
+            ON event_outbox(status, created_at ASC);
+        CREATE INDEX idx_event_outbox_event
+            ON event_outbox(event_id);
+        CREATE UNIQUE INDEX idx_event_outbox_idempotency
+            ON event_outbox(idempotency_key) WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX idx_event_outbox_due
+            ON event_outbox(status, available_at, created_at);
+        CREATE INDEX idx_event_outbox_lease
+            ON event_outbox(status, lease_expires_at);
+
+        -- Stage asks are system-generated and can be replayed by outbox/reaction
+        -- recovery.  Existing duplicate causation values are preserved but made
+        -- distinct before creating the partial unique index.
+        UPDATE deliveries
+           SET causation_id = causation_id || ':duplicate:' || id
+         WHERE causation_id IS NOT NULL
+           AND id NOT IN (
+               SELECT MIN(id) FROM deliveries
+               WHERE causation_id IS NOT NULL
+               GROUP BY causation_id
+           );
+        CREATE UNIQUE INDEX idx_deliveries_causation_id
+            ON deliveries(causation_id) WHERE causation_id IS NOT NULL;
+        COMMIT;
+    """),
 ]
 
 

@@ -42,6 +42,8 @@ class WebAgentAdapter(AgentAdapter):
         pool: WebBrowserPool | None = None,
         timeout_s: float = 300.0,
         max_rounds: int = 12,
+        deps=None,
+        **_ignored: Any,
     ):
         super().__init__()
         self.session = session
@@ -50,6 +52,9 @@ class WebAgentAdapter(AgentAdapter):
         self.pool = pool or POOL
         self.timeout_s = timeout_s
         self.max_rounds = max_rounds
+        from agent_workbench.runtime.turn_policy import turn_permissions
+
+        self.effective_permissions = turn_permissions(session, deps)
         self._task: asyncio.Task | None = None
         self._cancelled = False
         self._raw: WebPlaywrightAdapter | None = None
@@ -159,7 +164,7 @@ class WebAgentAdapter(AgentAdapter):
             workspace = Path(self.session.workspace_path).expanduser()
             rounds: list[dict[str, Any]] = []
 
-            async with LocalMCPClient(workspace, permissions=self.session.permissions) as client:
+            async with LocalMCPClient(workspace, permissions=self.effective_permissions) as client:
                 loop = WebToolLoop(
                     raw,
                     client,

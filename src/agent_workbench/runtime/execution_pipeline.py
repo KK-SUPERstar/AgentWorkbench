@@ -423,17 +423,25 @@ class ExecutionPipeline:
             planning_task_id = relay_collab.task_id if relay_collab is not None else None
         stage_context = ""
         stage_sync: dict[str, Any] | None = None
+        stage_security_unavailable = False
         if planning_service is not None and planning_task_id:
             try:
-                stage_sync = planning_service.get_stage_sync(planning_task_id)
+                # Push gate performs synchronous Git inspection.  It is an
+                # API/display concern, not needed to resolve the turn's gate
+                # role, so it must not run Git on the event-loop hot path.
+                stage_sync = planning_service.get_stage_sync(
+                    planning_task_id, include_push=False,
+                )
                 from agent_workbench.runtime.task_planning import render_stage_context
                 stage_context = render_stage_context(
                     stage_sync, session.id,
                     plan=planning_service.get_task_plan(planning_task_id),
                 )
             except Exception as exc:  # noqa: BLE001
+                stage_security_unavailable = True
                 self.event_bus.emit(
-                    "error", self.session_id, message=f"阶段上下文注入失败：{redact(str(exc))}",
+                    "error", self.session_id,
+                    message=f"阶段安全上下文查询失败，本轮已降级为只读并禁止写/终端工具：{redact(str(exc))}",
                 )
         gate_stage: dict[str, Any] | None = None
         gate_role: str | None = None
@@ -452,8 +460,9 @@ class ExecutionPipeline:
                 plan_approver_mode = bool(
                     planning_service.is_plan_baseline_approver(planning_task_id, session.id)
                 )
-            except Exception:  # noqa: BLE001 - policy lookup must not crash the turn
+            except Exception:  # noqa: BLE001 - fail closed below instead of granting producer access
                 plan_approver_mode = False
+                stage_security_unavailable = True
         causal_slice: dict[str, Any] | None = None
         causal_context = ""
         if bound_gate_mode and planning_service is not None and planning_task_id and verifier_stage:
@@ -510,6 +519,25 @@ class ExecutionPipeline:
                     "allow": [],
                     "deny": ["write_file", "apply_patch", "run_command"],
                 }
+        if stage_security_unavailable:
+            # INV-02: inability to determine gate/stage state must never fall
+            # back to the session's original write/terminal permissions.
+            from agent_workbench.runtime.turn_policy import (
+                READ_ONLY_DENIED_TOOLS,
+                fail_closed_permissions,
+            )
+
+            effective_permissions = fail_closed_permissions()
+            group_tool_policy = {
+                **(group_tool_policy or {}),
+                "permissions": effective_permissions,
+                "allow": [],
+                "deny": list(dict.fromkeys([
+                    *(group_tool_policy or {}).get("deny", []),
+                    *READ_ONLY_DENIED_TOOLS,
+                ])),
+                "security_fail_closed": True,
+            }
         ctx_manager = getattr(self.manager, "context_manager", None)
         pinned_facts = ""
         if ctx_manager is not None:
@@ -521,12 +549,21 @@ class ExecutionPipeline:
                 self.event_bus.emit(
                     "error", self.session_id, message=f"pinned facts 抽取失败：{redact(str(exc))}",
                 )
+        from agent_workbench.runtime.turn_policy import policy_hash as compute_policy_hash
+
+        effective_policy_hash = compute_policy_hash(
+            effective_permissions,
+            deny_tools=(group_tool_policy or {}).get("deny") or [],
+            gate_role=gate_role,
+            adapter_type=getattr(session, "adapter_type", None),
+        )
         deps = SessionDeps(
             session_id=session.id,
             session_name=session.name,
             workspace_root=workspace,
             permissions=effective_permissions,
             attachments_dir=attachments_dir(),
+            policy_hash=effective_policy_hash,
             max_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
             default_command_timeout=DEFAULT_COMMAND_TIMEOUT,
             collaboration=collaboration,

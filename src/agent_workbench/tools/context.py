@@ -24,6 +24,8 @@ class SessionDeps:
     workspace_root: Path | None
     permissions: dict[str, bool]
     attachments_dir: Path
+    # Hash of the final per-turn permission/deny/gate snapshot for audit.
+    policy_hash: str = ""
     max_output_chars: int = 20_000
     default_command_timeout: float = 120.0
     collaboration: ActiveCollaboration | None = None

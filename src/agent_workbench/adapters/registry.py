@@ -54,7 +54,7 @@ def create_adapter(adapter_type: str, **kwargs) -> AgentAdapter:
         session = kwargs.get("session")
         if session is None:
             raise AdapterNotAvailable("Web Agent 需要会话上下文（session）")
-        return WebAgentAdapter(session=session)
+        return WebAgentAdapter(**kwargs)
     if adapter_type == "a2a":
         raise AdapterNotAvailable("A2A Agent 尚未接入：本次只保留路线，不实现协议栈")
     raise AdapterNotAvailable(f"未知 Agent 适配器：{adapter_type}")

@@ -213,7 +213,10 @@ class CodexNativeAdapter(AgentAdapter):
         self._usages: dict[str, Any] = {}
         self._last_error = ""
         self._approval_log: list[dict[str, Any]] = []
-        self.policy = CodexPolicy.from_permissions(getattr(session, "permissions", {}))
+        from agent_workbench.runtime.turn_policy import turn_permissions
+
+        self.effective_permissions = turn_permissions(session, deps)
+        self.policy = CodexPolicy.from_permissions(self.effective_permissions)
 
     # ---- AgentAdapter ----------------------------------------------------
     async def send_message(self, message: str) -> None:

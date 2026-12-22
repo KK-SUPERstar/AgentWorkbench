@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_workbench.runtime.turn_policy import gate_capability_error
+
 VERIFIER_TOOLS = frozenset({"read_file", "run_verification", "report_verification"})
 # 三角色模式下的两道独立关口工具集：
 # Reviewer A 跑测试、审 Worker 结论；Verifier B 不跑测试，只读事件/diff/报告审完成度。
@@ -267,6 +269,7 @@ def validate_stage_role_assignment(
     require_reviewer: bool = False,
     verifier_session_id: str | None = None,
     require_verifier: bool = False,
+    adapter_types: dict[str, str] | None = None,
 ) -> str | None:
     """Shared validation for stage role assignment (plan_stages / plan_stages_from_baseline).
 
@@ -308,6 +311,25 @@ def validate_stage_role_assignment(
             return f"{prefix} reviewer/verifier 会话不存在或不属于本任务/群组：{reviewer}"
         if verifier and verifier not in allowed:
             return f"{prefix} verifier 会话不存在或不属于本任务/群组：{verifier}"
+    if adapter_types is not None:
+        reviewer_adapter = str(adapter_types.get(reviewer or "", "") or "") if reviewer else ""
+        verifier_adapter = str(adapter_types.get(verifier or "", "") or "") if verifier else ""
+        if reviewer:
+            error = gate_capability_error(
+                stage_id=stage_id, session_id=reviewer,
+                adapter_type=reviewer_adapter or None,
+                gate_role="reviewer" if verifier else "legacy",
+            )
+            if error:
+                return error
+        if verifier:
+            error = gate_capability_error(
+                stage_id=stage_id, session_id=verifier,
+                adapter_type=verifier_adapter or None,
+                gate_role="verifier",
+            )
+            if error:
+                return error
     return None
 
 
@@ -356,22 +378,20 @@ def resolve_verifier_stage(stage_sync: dict[str, Any] | None, session_id: str) -
     return awaiting[0] if awaiting else None
 
 
-def resolve_stage_gate(
-    stage_sync: dict[str, Any] | None, session_id: str,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Resolve a bound stage gate for this session.
+class GateBindingAmbiguous(RuntimeError):
+    """Raised when a turn is not explicitly bound but matches multiple gates."""
 
-    Returns ``(stage, gate_role)`` where gate_role is:
-    - ``reviewer``: 三角色模式 Reviewer A（awaiting_review，跑测试审结论）；
-    - ``verifier``: 三角色模式 Verifier B（awaiting_verification，只读事件/diff/报告审完成度）；
-    - ``legacy``: 旧两角色阶段（reviewer 兼任 verifier，awaiting_review）。
-    """
+
+def _gate_candidates(
+    stage_sync: dict[str, Any] | None, session_id: str,
+) -> list[tuple[dict[str, Any], str]]:
     if not stage_sync:
-        return None, None
+        return []
     stages = sorted(
         stage_sync.get("stages") or [],
         key=lambda p: (int(p.get("seq") or 0), str(p.get("stage_id") or "")),
     )
+    candidates: list[tuple[dict[str, Any], str]] = []
     for proj in stages:
         producer = proj.get("producer_session_id")
         if producer and producer == session_id:
@@ -381,16 +401,68 @@ def resolve_stage_gate(
         status = str(proj.get("status") or "")
         if verifier:
             if status == "awaiting_review" and reviewer == session_id:
-                return proj, "reviewer"
+                candidates.append((proj, "reviewer"))
             if (
                 status == "awaiting_verification"
                 and verifier == session_id
                 and reviewer != session_id
             ):
-                return proj, "verifier"
+                candidates.append((proj, "verifier"))
         elif status == "awaiting_review" and reviewer == session_id:
-            return proj, "legacy"
-    return None, None
+            candidates.append((proj, "legacy"))
+    return candidates
+
+
+def resolve_stage_gate(
+    stage_sync: dict[str, Any] | None, session_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve the first bound stage gate for legacy context rendering.
+
+    New turn execution should use :func:`resolve_bound_stage_gate` with an
+    explicit ``task_id + stage_id + gate_id/revision`` envelope.  This first-match
+    behavior remains only for prompts that have no explicit target yet.
+    """
+    candidates = _gate_candidates(stage_sync, session_id)
+    return candidates[0] if candidates else (None, None)
+
+
+def resolve_bound_stage_gate(
+    stage_sync: dict[str, Any] | None,
+    session_id: str,
+    *,
+    stage_id: str | None = None,
+    revision: int | None = None,
+    gate_role: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve an explicitly bound turn gate (INV-07).
+
+    Parallel DAG stages may assign the same reviewer to multiple stages.  A turn
+    must therefore identify its target stage/revision/role; ambiguity is an
+    error rather than silently acting on the first sorted stage.
+    """
+    candidates = _gate_candidates(stage_sync, session_id)
+    if stage_id:
+        candidates = [
+            (proj, role) for proj, role in candidates
+            if str(proj.get("stage_id") or "") == str(stage_id)
+        ]
+    if revision is not None:
+        wanted = int(revision)
+        candidates = [
+            (proj, role) for proj, role in candidates
+            if int(proj.get("current_revision") or 0) == wanted
+        ]
+    if gate_role:
+        wanted_role = str(gate_role)
+        candidates = [(proj, role) for proj, role in candidates if role == wanted_role]
+    if not candidates:
+        return None, None
+    if len(candidates) > 1:
+        ids = [str(p.get("stage_id")) for p, _ in candidates]
+        raise GateBindingAmbiguous(
+            f"会话 {session_id} 匹配到多个未显式绑定的审核关口：{ids}；请指定 stage_id/revision/gate_role"
+        )
+    return candidates[0]
 
 
 def enforce_objective_verdict(

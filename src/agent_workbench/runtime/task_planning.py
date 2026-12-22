@@ -16,6 +16,7 @@ This module is a service (not an agent): no own turn loop, budget or tools.
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import os
 import re
@@ -34,6 +35,14 @@ from agent_workbench.runtime.verification import (
     validate_stage_role_assignment,
 )
 from agent_workbench.utils.ids import new_id
+from agent_workbench.utils.redact import redact
+
+# Projection replay must only rebuild disposable folds.  It must not append
+# derived plan.* audit events, otherwise rebuild becomes a command rather than
+# a pure read-model replay (INV-06).
+_PROJECTION_REPLAY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aw_stage_projection_replay", default=False,
+)
 
 PLAN_EVENT_KINDS = {
     "plan.created",
@@ -1322,11 +1331,23 @@ class TaskPlanningService:
                 continue
         return allowed
 
+    def _adapter_types_for_sessions(self, session_ids: set[str]) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for sid in session_ids:
+            try:
+                session = self.repo.sessions.get(sid)
+            except Exception:  # noqa: BLE001 - validation reports missing session elsewhere
+                session = None
+            if session is not None:
+                result[sid] = str(getattr(session, "adapter_type", "") or "pydantic_ai")
+        return result
+
     async def plan_stages(self, task_id: str, stages: list[dict[str, Any]], *, actor: str = "user", correlation_id: str | None = None) -> dict[str, Any]:
         self._require_task(task_id)
         if not stages:
             raise PlanningError("至少需要一个阶段")
         allowed_sessions = self._allowed_stage_session_ids(task_id)
+        adapter_types = self._adapter_types_for_sessions(allowed_sessions)
         clean: list[dict[str, Any]] = []
         seen: set[str] = set()
         for idx, raw in enumerate(stages, start=1):
@@ -1362,6 +1383,7 @@ class TaskPlanningService:
                 verifier_session_id=verifier_sid,
                 allowed_session_ids=allowed_sessions,
                 require_verifier=bool(verifier_sid),
+                adapter_types=adapter_types,
             )
             if role_error:
                 raise PlanningError(role_error)
@@ -1450,6 +1472,7 @@ class TaskPlanningService:
         if not producer:
             raise PlanningError("任务没有可分配的 producer 会话，请传入 producer_session_id")
         allowed_sessions = self._allowed_stage_session_ids(task_id)
+        adapter_types = self._adapter_types_for_sessions(allowed_sessions)
         role_error = validate_stage_role_assignment(
             stage_id="",
             producer_session_id=producer,
@@ -1458,6 +1481,7 @@ class TaskPlanningService:
             allowed_session_ids=allowed_sessions,
             require_reviewer=True,
             require_verifier=bool(verifier),
+            adapter_types=adapter_types,
         )
         if role_error:
             raise PlanningError(role_error)
@@ -1565,6 +1589,41 @@ class TaskPlanningService:
                     derived.setdefault("event_id", None)
                     derived["task_id"] = task_id
                     queue.append(derived)
+                event_revision = ev.get("revision")
+                for delivery in outcome["deliveries"]:
+                    meta = delivery.get("metadata") or {}
+                    target = delivery.get("recipient_session_id") or "unknown"
+                    effect = str(meta.get("kind") or "ask")
+                    key = str(
+                        delivery.get("idempotency_key")
+                        or f"{ev['event_id']}:delivery:{effect}:{target}:r{event_revision}"
+                    )
+                    delivery["idempotency_key"] = key
+                    self.repo.outbox.append(
+                        conn, event_id=key, kind="stage.delivery", payload=delivery,
+                        task_id=task_id, idempotency_key=key, effect_type="delivery",
+                    )
+                for escalation in outcome["escalations"]:
+                    stage_ref = escalation.get("stage_id") or ""
+                    key = str(
+                        escalation.get("idempotency_key")
+                        or f"{ev['event_id']}:escalation:{stage_ref}:r{event_revision}"
+                    )
+                    escalation["idempotency_key"] = key
+                    self.repo.outbox.append(
+                        conn, event_id=key, kind="stage.escalation", payload=escalation,
+                        task_id=task_id, idempotency_key=key, effect_type="escalation",
+                    )
+                for done in outcome["task_completed"]:
+                    key = str(
+                        done.get("idempotency_key")
+                        or f"{ev['event_id']}:completed:{task_id}:r{event_revision}"
+                    )
+                    done["idempotency_key"] = key
+                    self.repo.outbox.append(
+                        conn, event_id=key, kind="stage.completed", payload=done,
+                        task_id=task_id, idempotency_key=key, effect_type="task_completed",
+                    )
                 deliveries.extend(outcome["deliveries"])
                 escalations.extend(outcome["escalations"])
                 completed.extend(outcome["task_completed"])
@@ -1596,24 +1655,55 @@ class TaskPlanningService:
                 self._emit(pe["kind"], pe)
         return result
 
+    async def dispatch_pending_outbox(self, *, limit: int = 50) -> dict[str, int]:
+        """Drain transactional side-effect rows with at-least-once semantics.
+
+        Callers may invoke this after commit, on runtime startup, or from a
+        recovery sweep.  Business idempotency lives in unique outbox keys and
+        downstream causation keys; this method does not promise exactly-once
+        external delivery.
+        """
+        claimed = self.repo.outbox.claim_due_by_kinds(
+            ("stage.delivery", "stage.escalation", "stage.completed"),
+            limit=limit, lease_owner="task-planning",
+        )
+        sent = failed = dead = 0
+        for row in claimed:
+            outbox_id = str(row["id"])
+            kind = str(row.get("effect_type") or row.get("kind") or "")
+            payload = row.get("payload") or {}
+            try:
+                if kind == "delivery" or row.get("kind") == "stage.delivery":
+                    if self.delivery_sink is not None:
+                        await _maybe_await(self.delivery_sink(payload))
+                elif kind == "escalation" or row.get("kind") == "stage.escalation":
+                    self._write_escalation_signal(payload)
+                    if self.escalation_sink is not None:
+                        await _maybe_await(self.escalation_sink(payload))
+                elif kind == "task_completed" or row.get("kind") == "stage.completed":
+                    await self._finalize_task_completed(payload)
+                else:
+                    raise PlanningError(f"未知 outbox 类型：{kind}")
+                self.repo.outbox.mark_effect_published(outbox_id)
+                sent += 1
+            except Exception as exc:  # noqa: BLE001 - retry/dead-letter, never lose row
+                attempts = int(row.get("attempts") or 1)
+                is_dead = attempts >= 10
+                self.repo.outbox.mark_effect_retry(
+                    outbox_id, redact(str(exc)),
+                    retry_after_s=min(60.0, 2.0 ** min(attempts, 6)),
+                    dead=is_dead,
+                )
+                if is_dead:
+                    dead += 1
+                else:
+                    failed += 1
+        return {"claimed": len(claimed), "sent": sent, "retry": failed, "dead": dead}
+
     async def _finish_side_effects(self, result: dict[str, Any]) -> None:
         if result.get("created"):
             self._lock_baselines_for_events(result.get("events") or [])
-            for delivery in result.get("deliveries", []):
-                if self.delivery_sink is not None:
-                    try:
-                        await _maybe_await(self.delivery_sink(delivery))
-                    except Exception:  # noqa: BLE001 - delivery failure must not lose events
-                        pass
-            for esc in result.get("escalations", []):
-                self._write_escalation_signal(esc)
-                if self.escalation_sink is not None:
-                    try:
-                        await _maybe_await(self.escalation_sink(esc))
-                    except Exception:  # noqa: BLE001
-                        pass
-            for done in result.get("task_completed", []):
-                await self._finalize_task_completed(done)
+            await self.dispatch_pending_outbox(limit=100)
             kinds = {str(e.get("kind") or "") for e in (result.get("events") or [])}
             if (
                 result.get("created")
@@ -1630,6 +1720,67 @@ class TaskPlanningService:
                         await self.push_gate.maybe_auto_push(task_id)
                     except Exception:  # noqa: BLE001 - push side effect must not crash turn finalization
                         pass
+
+    def _ensure_review_baseline_locked(
+        self, task_id: str, stage_id: str, actor_session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Lock review baseline before a review-request event is committed.
+
+        INV-05: a hash/DB lock failure must abort the review request rather
+        than committing ``review.requested`` and then swallowing the lock error.
+        """
+        stage_id = str(stage_id or "")
+        if not stage_id:
+            return None
+        proj = self.repo.planning.get_projection(stage_id)
+        if proj is None or proj.get("task_id") != task_id:
+            raise StageStateError(f"阶段 {stage_id} 不属于任务 {task_id}")
+        existing = self.repo.planning.get_stage_baseline(stage_id)
+        if existing is not None:
+            return existing
+        paths = list(proj.get("baseline_paths") or [])
+        if not paths:
+            return None
+        actor = actor_session_id or proj.get("producer_session_id")
+        root = None
+        if actor:
+            try:
+                session = self.repo.sessions.get(actor)
+                workspace = getattr(session, "workspace_path", None) if session else None
+                root = Path(workspace).expanduser() if workspace else None
+            except Exception as exc:  # noqa: BLE001
+                raise StageStateError(f"无法解析审核基线工作区：{exc}") from exc
+        try:
+            hashes = hash_baseline_paths(root, paths)
+        except Exception as exc:  # noqa: BLE001 - fail closed before review event
+            raise StageStateError(f"审核基线哈希计算失败，已阻止进入评审：{exc}") from exc
+        # Legacy/test sessions may have no workspace root; the historical
+        # behavior records an empty hash set rather than blocking all events.
+        # When a real workspace is bound, an unreadable/empty baseline is invalid.
+        if root is not None and not hashes:
+            raise StageStateError("审核基线为空或不可读，已阻止进入评审")
+        baseline_commit = proj.get("baseline_commit")
+        if not baseline_commit and root is not None:
+            try:
+                from agent_workbench.runtime.push_gate import _git_stdout
+
+                baseline_commit = _git_stdout(["rev-parse", "HEAD"], root)
+            except Exception:  # noqa: BLE001 - non-git workspaces remain supported
+                baseline_commit = None
+        try:
+            locked = self.repo.planning.lock_stage_baseline(
+                stage_id=stage_id,
+                task_id=task_id,
+                paths=paths,
+                hashes=hashes,
+                commit_sha=baseline_commit,
+                locked_by=actor,
+            )
+        except Exception as exc:  # noqa: BLE001 - lock failure must reject review request
+            raise StageStateError(f"审核基线锁定失败，已阻止进入评审：{exc}") from exc
+        if locked is None:
+            raise StageStateError("审核基线锁定未返回记录，已阻止进入评审")
+        return locked
 
     def _lock_baselines_for_events(self, events: list[dict[str, Any]]) -> None:
         """首次 review.requested 时快照基线测试哈希；不可被 producer 后续改动。"""
@@ -1840,6 +1991,8 @@ class TaskPlanningService:
         if item is None or item["status"] == status:
             return []
         self.repo.planning.update_item_status(conn, item_id, status)
+        if _PROJECTION_REPLAY.get():
+            return []
         pe = self.repo.planning.append_plan_event(
             conn, task_id=task_id, kind="plan.status_changed", source="system",
             actor="system", caused_by=caused_by,
@@ -1888,7 +2041,7 @@ class TaskPlanningService:
                     "baseline_commit": stage.get("baseline_commit"),
                 }
                 self._update_proj_conn(conn, proj)
-                if stage.get("plan_item_id"):
+                if stage.get("plan_item_id") and not _PROJECTION_REPLAY.get():
                     out["plan_events"].append(self.repo.planning.append_plan_event(
                         conn, task_id=task_id, kind="plan.stage_generated", source="system",
                         actor="system", caused_by=event["event_id"],
@@ -2466,6 +2619,8 @@ class TaskPlanningService:
             proj = self.repo.planning.get_projection(stage_id)
             if proj is not None and proj.get("task_id") == task_id:
                 resolved_revision = int(proj.get("current_revision") or 0) + 1
+        if request_review:
+            self._ensure_review_baseline_locked(task_id, stage_id, actor_session_id)
         result = self._run_append_sync(
             task_id, kind="artifact.submitted",
             payload={
@@ -2499,6 +2654,7 @@ class TaskPlanningService:
         expected_stream_version: int | None = None,
         event_id: str | None = None,
     ) -> dict[str, Any]:
+        self._ensure_review_baseline_locked(task_id, stage_id, actor_session_id)
         result = self._run_append_sync(
             task_id, kind="review.requested",
             payload={"stage_id": stage_id, "revision": revision},
@@ -3408,10 +3564,14 @@ class TaskPlanningService:
     def rebuild_projection(self, task_id: str) -> dict[str, Any]:
         self._require_task(task_id)
         events = self.repo.planning.list_all_stage_events(task_id)
-        with self.repo.db.transaction() as conn:
-            self.repo.planning.clear_task_projection(conn, task_id)
-            for event in events:
-                self._project_event(conn, event)
+        token = _PROJECTION_REPLAY.set(True)
+        try:
+            with self.repo.db.transaction() as conn:
+                self.repo.planning.clear_task_projection(conn, task_id)
+                for event in events:
+                    self._project_event(conn, event)
+        finally:
+            _PROJECTION_REPLAY.reset(token)
         return self.get_stage_sync(task_id)
 
     # ------------------------------------------------------------------

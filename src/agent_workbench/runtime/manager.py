@@ -148,6 +148,14 @@ class RuntimeManager(
                 )
         except Exception as exc:  # noqa: BLE001
             self.event_bus.emit("error", None, message=f"群组恢复失败：{redact(str(exc))}")
+        try:
+            recovered_outbox = await self.planning.dispatch_pending_outbox(limit=100)
+            if recovered_outbox.get("sent") or recovered_outbox.get("retry") or recovered_outbox.get("dead"):
+                self.event_bus.emit(
+                    "runtime", None, status="stage_outbox_recovered", **recovered_outbox,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.event_bus.emit("error", None, message=f"阶段 Outbox 恢复失败：{redact(str(exc))}")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="runtime-idle-watchdog")
 
     def ensure_worker(self, session_id: str) -> SessionWorker:

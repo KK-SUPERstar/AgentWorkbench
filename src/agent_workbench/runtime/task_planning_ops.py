@@ -93,6 +93,7 @@ class TaskPlanningOpsMixin:
             return
         task = self.repo.tasks.get(task_id)
         sender = (task.owner_session_id if task is not None else None) or "system"
+        idempotency_key = action.get("idempotency_key") or meta.get("idempotency_key")
         await self.bus.enqueue(
             collaboration_id=collaboration_id,
             sender_session_id=sender,
@@ -100,6 +101,7 @@ class TaskPlanningOpsMixin:
             body=str(action.get("body") or ""),
             task_id=task_id,
             correlation_id=None,
+            causation_id=str(idempotency_key) if idempotency_key else None,
             source_turn_id=None,
         )
 
