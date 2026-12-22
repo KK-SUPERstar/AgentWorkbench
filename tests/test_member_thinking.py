@@ -631,3 +631,30 @@ def test_thinking_profile_is_partial_merge_and_openai_only() -> None:
     assert anthropic.__class__.__name__ == "AnthropicModel"
     assert anthropic.profile.get("supports_thinking") is True
     assert not [key for key in anthropic.profile if str(key).startswith("openai_")]
+
+
+def test_anthropic_unknown_model_name_still_keeps_thinking() -> None:
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.settings import ModelSettings
+
+    from agent_workbench.providers.factory import build_model
+
+    cfg = ModelConfig(
+        id="m_anth_future",
+        display_name="m_anth_future",
+        provider="anthropic",
+        model_id="claude-future-99",
+        base_url="https://api.anthropic.com",
+        timeout_s=30,
+        max_output=1024,
+        capabilities={"supports_thinking": True},
+    )
+    model = build_model(cfg, "sk-ant-test")
+    assert model.__class__.__name__ == "AnthropicModel"
+    # Pydantic AI 2.77's anthropic_model_profile sets supports_thinking=True
+    # unconditionally, so unknown/new Claude model names are not stripped here.
+    assert model.profile.get("supports_thinking") is True
+    _, params = model.prepare_request(
+        ModelSettings(thinking="high"), ModelRequestParameters()
+    )
+    assert params.thinking == "high"
