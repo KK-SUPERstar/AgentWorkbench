@@ -5,7 +5,6 @@ import contextlib
 import dataclasses
 import logging
 import time
-from dataclasses import dataclass
 from typing import Any
 from agent_workbench.domain.entities import Session, Turn, utc_now
 from agent_workbench.domain.enums import (
@@ -23,6 +22,7 @@ from agent_workbench.runtime.group_outcome import GroupOutcomeMixin
 from agent_workbench.runtime.turn_errors import GuardBlockedError
 from agent_workbench.runtime.turn_finalizer import TurnFinalizer
 from agent_workbench.runtime.turn_lifecycle import TurnLifecycle
+from agent_workbench.runtime.turn_request import TurnRequest
 from agent_workbench.security.credentials import CredentialStore
 from agent_workbench.storage.repositories import Repository
 from agent_workbench.tools.context import ActiveCollaboration
@@ -30,21 +30,6 @@ logger = logging.getLogger(__name__)
 from agent_workbench.utils.error_chain import exception_chain
 from agent_workbench.utils.ids import new_id
 from agent_workbench.utils.redact import redact
-@dataclass
-class TurnRequest:
-    text: str
-    trigger: str
-    collaboration_id: str | None = None
-    delivery_id: str | None = None
-    source_turn_id: str | None = None
-    causation_id: str | None = None
-    subscription_id: str | None = None
-    inbox_event_ids: tuple[str, ...] = ()
-    chain_depth: int = 0
-    trace_id: str | None = None
-    correlation_id: str | None = None
-    root_turn_id: str | None = None
-    canvas_refs: list[dict[str, Any]] | None = None
 class SessionWorker(GroupOutcomeMixin):
     """One serialized inference loop per session.
 
