@@ -2738,6 +2738,13 @@ class TaskPlanningService:
         requested = str(requested_decision or "")
         if requested not in ("pass", "rework", "reject"):
             raise PlanningError("decision 必须是 pass / rework / reject")
+        # Option B 防御层：显式提交 replay 时，非豁免阶段 pass 必须绑定被审 commit；
+        # 工具层 guard 已先拦截，这里防止绕过工具直接调用服务把 unbound 报告落库。
+        binding = str(replay.get("verification_binding") or "").strip() if isinstance(replay, dict) else ""
+        if requested == "pass" and isinstance(replay, dict) and binding != "commit" and _stage_substantive_required(proj):
+            raise PlanningError(
+                "verification_binding=unbound：非豁免阶段禁止以未绑定被审 commit 的验证结果 pass"
+            )
         # 方案 B：因果一致性审维度必须在 pass 前完成并进入决策依据。
         if not isinstance(causal_consistency, dict):
             raise PlanningError(

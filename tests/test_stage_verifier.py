@@ -943,3 +943,89 @@ async def test_report_verification_binds_commit_and_records_workspace_state(tmp_
         SimpleNamespace(deps=deps2), "pass", summary="green", causal_consistency=_causal(),
     ))
     assert rejected["error_code"] == "VERIFIER_WORKSPACE_NOT_AT_COMMIT"
+
+
+def test_baseline_hash_autocrlf_bridge_only_bridges_line_endings(tmp_path: Path):
+    """锁定哈希来自 CRLF 工作区、commit blob 为 LF 时行尾桥接通过；正文篡改必须失败。"""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init")
+    baseline_file = ws / "tests" / "baseline" / "test_base.py"
+    baseline_file.parent.mkdir(parents=True)
+    baseline_file.write_bytes(b"def test_ok():\r\n    assert True\r\n")
+    locked = {
+        "stage_id": "st1", "paths": ["tests/baseline"],
+        "hashes": hash_baseline_paths(ws, ["tests/baseline"]),
+    }
+    # commit 里存 LF blob（git add 不做 CRLF 转换）
+    baseline_file.write_bytes(b"def test_ok():\n    assert True\n")
+    _git(ws, "-c", "core.autocrlf=false", "add", "-A")
+    _git(ws, "-c", "core.autocrlf=false", "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "commit", "-m", "lf blob")
+    lf_commit = _git(ws, "rev-parse", "HEAD")
+    ok = baseline_integrity_check(locked, ws, commit_sha=lf_commit)
+    assert ok["exit_code"] == 0 and ok["hash_source"] == "commit"
+
+    # 只改一个断言（即使仍是 LF/CRLF 行尾）也不能被兼容逻辑吞掉。
+    baseline_file.write_bytes(b"def test_ok():\n    assert False\n")
+    _git(ws, "-c", "core.autocrlf=false", "add", "-A")
+    _git(ws, "-c", "core.autocrlf=false", "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "commit", "-m", "tamper content")
+    tampered_commit = _git(ws, "rev-parse", "HEAD")
+    bad = baseline_integrity_check(locked, ws, commit_sha=tampered_commit)
+    assert bad["exit_code"] == 1
+    assert "tests/baseline/test_base.py" in bad["changed_files"]
+
+
+@pytest.mark.asyncio
+async def test_verifier_guard_rejects_missing_commit_and_ignores_untracked(tmp_path: Path):
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _git(ws, "init")
+    commit = _git_commit(ws, {"app.py": "x = 1\n"}, "impl")
+    fake = _FakeWorkspace(exit_code=0, stdout="1 passed")
+    # 未绑定 commit（缺失 commit_sha）直接 fail-closed，不能退回旧行为 pass。
+    no_commit_deps = SessionDeps(
+        session_id="s2", session_name="verifier", workspace_root=ws,
+        permissions={"read": True}, attachments_dir=tmp_path / "a",
+        verifier_mode=True, verifier_commit_sha=None,
+    )
+    rejected = json.loads(await run_verification(
+        SimpleNamespace(deps=no_commit_deps, workspace=fake), kind="test", command="pytest -q",
+    ))
+    assert rejected["error_code"] == "VERIFIER_WORKSPACE_NOT_AT_COMMIT"
+    assert rejected["expected_commit"] is None
+    assert fake.commands == []
+
+    # untracked 调试文件不参与 dirty 判定；测试仍绑定原 commit。
+    (ws / "debug.log").write_text("untracked", encoding="utf-8")
+    deps = SessionDeps(
+        session_id="s2", session_name="verifier", workspace_root=ws,
+        permissions={"read": True}, attachments_dir=tmp_path / "a",
+        verifier_mode=True, verifier_commit_sha=commit,
+    )
+    ok = json.loads(await run_verification(
+        SimpleNamespace(deps=deps, workspace=fake), kind="test", command="pytest -q",
+    ))
+    assert ok["status"] == "success" and ok["passed"] is True
+    assert ok["dirty"] is False and ok["verification_binding"] == "commit"
+    assert fake.commands == ["pytest -q"]
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_explicit_unbound_pass_for_substantive_stage(tmp_path: Path):
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"}])
+    await svc.plan_stages("t1", _stages()[:1])
+    commit = _git_commit(ws, {"src/app.py": "def ok():\n    return True\n"}, "impl")
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", commit_sha=commit, summary="v1",
+        actor_session_id="s1", request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+    )
+    with pytest.raises(PlanningError, match="verification_binding=unbound"):
+        await svc.report_verification_async(
+            "t1", "st1", 1, requested_decision="pass", summary="green",
+            checks=[{"name": "test", "cmd": "python -m pytest -q", "exit_code": 0, "summary": "ok", "evidence": ""}],
+            replay={"verification_binding": "unbound"},
+            causal_consistency=_causal(), actor_session_id="s2",
+        )
