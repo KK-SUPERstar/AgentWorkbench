@@ -47,6 +47,7 @@ export function CreateGroupDialog({
   const [retryLimit, setRetryLimit] = useState('5')
   const [handoff, setHandoff] = useState<'task' | 'message'>(DEFAULT_GROUP_HANDOFF)
   const [selected, setSelected] = useState<string[]>([])
+  const [seats, setSeats] = useState<Record<string, 'worker' | 'reviewer_a' | 'reviewer_b'>>({})
   const [budgetValues, setBudgetValues] = useState<BudgetFieldValues>(EMPTY_BUDGET_FIELDS)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -54,7 +55,18 @@ export function CreateGroupDialog({
   const available = (agents.data ?? []).filter((agent) => !agent.archived)
   const toggle = (id: string) => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+    setSeats((prev) => {
+      const next = { ...prev }
+      if (id in next) delete next[id]
+      return next
+    })
   }
+
+  const seatOptions: Array<'worker' | 'reviewer_a' | 'reviewer_b'> = ['worker', 'reviewer_a', 'reviewer_b']
+  const seatFor = (agentId: string, agentMode?: string) =>
+    agentMode === 'chat_reviewer'
+      ? agentId in seats ? seats[agentId] : 'worker'
+      : seats[agentId] ?? 'worker'
 
   const reset = () => {
     setName('')
@@ -64,6 +76,7 @@ export function CreateGroupDialog({
     setRetryLimit('5')
     setHandoff(DEFAULT_GROUP_HANDOFF)
     setSelected([])
+    setSeats({})
     setBudgetValues(EMPTY_BUDGET_FIELDS)
     setError(null)
   }
@@ -78,13 +91,33 @@ export function CreateGroupDialog({
       setError(t('group.dialog.needTwo'))
       return
     }
+    const seatMap: Record<string, 'worker' | 'reviewer_a' | 'reviewer_b'> = {}
+    for (const agentId of selected) {
+      const agent = available.find((item) => item.id === agentId)
+      const seat = seatFor(agentId, agent?.execution_mode)
+      seatMap[agentId] = seat
+    }
+    const aCount = selected.filter((id) => seatMap[id] === 'reviewer_a').length
+    const bCount = selected.filter((id) => seatMap[id] === 'reviewer_b').length
+    const workerCount = selected.filter((id) => seatMap[id] === 'worker').length
+    if (aCount > 1 || bCount > 1) {
+      setError(t('group.dialog.seatDuplicate'))
+      return
+    }
+    if (aCount !== bCount) {
+      setError(t('group.dialog.seatPairRequired'))
+      return
+    }
+    if (workerCount < 1) {
+      setError(t('group.dialog.workerRequired'))
+      return
+    }
     setBusy(true)
     setError(null)
     try {
-      // 入群成员都是可执行 Agent 员工（speaker）；真人用户不是 Agent，
-      // 通过群组会话发言，消息作者使用真人身份——不得把首个员工映射为 user。
+      // 身份位必须由人工在前端选择；后端只接受已持久化的 Chat Reviewer 槽位。
       const roles = Object.fromEntries(
-        selected.map((agentId) => [agentId, 'speaker']),
+        selected.map((agentId) => [agentId, seatMap[agentId]]),
       )
       const budget = budgetPayload(budgetValues)
       const created = await api.createGroup({
@@ -192,7 +225,7 @@ export function CreateGroupDialog({
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-fg-muted">{t('group.dialog.members')}</span>
-              <span className="text-[10px] text-fg-subtle">{t('group.dialog.firstIsUser')}</span>
+              <span className="text-[10px] text-fg-subtle">{t('group.dialog.seatHint')}</span>
             </div>
             {available.length === 0 ? (
               <div className="rounded-lg border border-border bg-surface-2 px-3 py-2 text-[11px] text-fg-subtle">
@@ -212,11 +245,11 @@ export function CreateGroupDialog({
                     >
                       <Checkbox checked={checked} onCheckedChange={() => toggle(agent.id)} />
                       <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-2">
+                        <span className="flex flex-wrap items-center gap-2">
                           <span className="truncate text-[var(--font-size-sm)] text-fg">{agent.name}</span>
-                          {checked ? (
+                          {agent.execution_mode === 'chat_reviewer' ? (
                             <Badge variant="outline">
-                              {t('group.members.roleSpeaker')}
+                              {agent.reviewer_slot === 'reviewer_a' ? 'Reviewer A' : 'Reviewer B'}
                             </Badge>
                           ) : null}
                         </span>
@@ -226,6 +259,23 @@ export function CreateGroupDialog({
                           </span>
                         ) : null}
                       </span>
+                      {checked ? (
+                        <select
+                          aria-label={t('group.dialog.seat')}
+                          value={seatFor(agent.id, agent.execution_mode)}
+                          disabled={agent.execution_mode === 'chat_reviewer'}
+                          onChange={(event) =>
+                            setSeats((prev) => ({ ...prev, [agent.id]: event.target.value as typeof prev[string] }))
+                          }
+                          className="h-8 rounded-lg border border-border bg-surface-2 px-2 text-[11px] text-fg focus:border-[var(--border-focus)] focus:outline-none"
+                        >
+                          {seatOptions.map((seat) => (
+                            <option key={seat} value={seat}>
+                              {t(`group.dialog.seat.${seat}`)}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                     </label>
                   )
                 })}

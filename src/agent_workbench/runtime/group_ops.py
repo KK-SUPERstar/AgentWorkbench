@@ -381,6 +381,14 @@ class GroupOpsMixin(GroupReadMixin):
         for index, session_id in enumerate(members):
             role = role_map.get(session_id) or ("user" if self._is_user_role(session_id, role_map) else "speaker")
             session_agent_id = sessions[session_id].agent_id
+            session_agent = self.repo.agents.get(session_agent_id or "") if session_agent_id else None
+            if session_agent is not None:
+                if session_agent.execution_mode == "chat_reviewer":
+                    if session_agent.reviewer_slot not in (REVIEWER_A, REVIEWER_B):
+                        raise ValueError(f"审核者 {session_agent.name} 必须先配置 A 或 B 槽位")
+                    role = session_agent.reviewer_slot
+                elif role in (REVIEWER_A, REVIEWER_B):
+                    raise ValueError(f"非纯 Chat 审核者不能绑定 {role} 槽位")
             self.repo.groups.add_member(group.id, session_id, role, index, agent_id=session_agent_id)
         # 建链：A→B→…（最后一棒由控制器按游标推进，不建回环边，避免自触发）。
         ordered = self.repo.groups.members(group.id)
@@ -477,6 +485,14 @@ class GroupOpsMixin(GroupReadMixin):
                 # 真人用户不是 Agent：员工的 user 角色一律归一为 speaker，
                 # 真人通过群组会话发言（消息作者用真人身份）。
                 role = "speaker"
+            if agent.execution_mode == "chat_reviewer" and agent.reviewer_slot not in (
+                REVIEWER_A, REVIEWER_B,
+            ):
+                raise ValueError(f"审核者 {agent.name} 必须先配置 A 或 B 槽位")
+            if agent.execution_mode == "chat_reviewer":
+                role = agent.reviewer_slot
+            elif role in (REVIEWER_A, REVIEWER_B):
+                raise ValueError(f"非纯 Chat 审核者不能绑定 {role} 槽位")
             # G1 统一执行上下文创建：群组成员会话必须走 SessionService.create_session
             # （模型快照/路线校验/workspace 解析/权限提升闸门/worker 注册/事件），
             # 禁止直接构造 Session 绕过统一业务服务。
@@ -522,7 +538,10 @@ class GroupOpsMixin(GroupReadMixin):
             ],
         )
         self.repo.groups.set_run_state(group_session.id, "running")
-        speakers = [c for c, r in zip(contexts, member_rows) if r["role"] != "user" and r["agent_id"]]
+        speakers = [
+            c for c, r in zip(contexts, member_rows)
+            if r["role"] not in ("user", REVIEWER_A, REVIEWER_B) and r["agent_id"]
+        ]
         if not speakers:
             raise ValueError("群组至少需要一个可执行的 Agent 成员")
         # 接力协作需要 ≥2 个发言成员；单成员群组只建执行上下文（隔离验证场景）。
@@ -907,7 +926,8 @@ class GroupOpsMixin(GroupReadMixin):
         self.event_bus.emit("group", None, status="deleted", group_id=group_id)
 
     # ---- 成员管理 --------------------------------------------------------
-    def add_member(self, group_id: str, session_id: str, role: str = "speaker") -> None:
+    def add_member(self, group_id: str, session_id: str, role: str = "speaker",
+                   agent_id: str | None = None) -> None:
         group = self.repo.groups.get(group_id)
         if group is None:
             raise KeyError("群组不存在")
@@ -920,9 +940,17 @@ class GroupOpsMixin(GroupReadMixin):
             raise ValueError("归档会话不能加入群组")
         if session_id in self.repo.groups.member_session_ids(group_id):
             raise ValueError("该会话已在群组中")
+        agent = self.repo.agents.get(agent_id or session.agent_id or "") if agent_id or session.agent_id else None
+        if agent is not None:
+            if agent.execution_mode == "chat_reviewer":
+                if agent.reviewer_slot not in (REVIEWER_A, REVIEWER_B):
+                    raise ValueError(f"审核者 {agent.name} 必须先配置 A 或 B 槽位")
+                role = agent.reviewer_slot
+            elif role in (REVIEWER_A, REVIEWER_B):
+                raise ValueError(f"非纯 Chat 审核者不能绑定 {role} 槽位")
         members = self.repo.groups.members(group_id)
         speak_order = max((m.speak_order for m in members), default=-1) + 1
-        self.repo.groups.add_member(group_id, session_id, role, speak_order)
+        self.repo.groups.add_member(group_id, session_id, role, speak_order, agent_id=agent.id if agent else None)
         if group.workspace_path and not session.workspace_path:
             session.workspace_path = group.workspace_path
             self.repo.sessions.update(session)
@@ -1344,8 +1372,9 @@ class GroupOpsMixin(GroupReadMixin):
             (m.role for m in self.repo.groups.members(group.id) if m.session_id == turn.session_id),
             None,
         )
-        if member_role == "user":
-            # 真人用户的会话轮次不是接力的一棒（其消息只落时间线，不跑模型轮次）。
+        if member_role in ("user", REVIEWER_A, REVIEWER_B):
+            # 真人用户和纯 Chat 审核者会话轮次都不是普通 Relay 的一棒；
+            # Reviewer 只由 Gate 调用器消费注入证据，不进入旧轮转派发。
             return
 
         # 任务模式保留正式验收；会话式接力不暴露 report_verdict，因此只会由

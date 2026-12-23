@@ -84,6 +84,30 @@ async def test_reviewer_targets_bind_by_slot(tmp_path, monkeypatch: pytest.Monke
     assert target_a is not None and target_b is not None
     assert target_a.session_id == sa.id
     assert target_b.session_id == sb.id
+    detail = manager.group_detail(group.id)
+    by_member = {item["agent_id"]: item for item in detail["members"]}
+    assert by_member[a.id]["reviewer_slot"] == "reviewer_a"
+    assert by_member[b.id]["reviewer_slot"] == "reviewer_b"
+    assert by_member[a.id]["role"] == "reviewer_a"
+    assert by_member[b.id]["role"] == "reviewer_b"
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_create_group_v3_rejects_reviewer_without_slot(tmp_path):
+    repo = _repo(tmp_path)
+    manager = _manager(tmp_path, repo)
+    model = _model(repo)
+    agent = repo.agents.create(AgentProfile(
+        id="agent_bad", name="bad", role="reviewer", model_config_id=model.id,
+        adapter_type="pydantic_ai", system_prompt="只读",
+        execution_mode="chat_reviewer", reviewer_slot="",
+    ))
+    with pytest.raises(ValueError, match="槽位"):
+        await manager.create_group_v3(
+            name="gate", objective="完成验收", member_agent_ids=[agent.id],
+            workspace_path=str(_WS), handoff="message",
+        )
     await manager.shutdown()
 
 

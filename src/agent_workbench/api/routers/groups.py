@@ -117,7 +117,7 @@ async def delete_group(group_id: str, service: AppService = Depends(get_service)
 
 @router.post("/groups/{group_id}/members")
 async def add_member(group_id: str, payload: GroupMemberPayload, service: AppService = Depends(get_service), log=Depends(get_log)) -> dict:
-    service.add_member(group_id, payload.session_id, payload.role)
+    service.add_member(group_id, payload.session_id, payload.group_role, agent_id=payload.agent_id)
     log.write("agent", "group_member_added", group_id=group_id, session_id=payload.session_id)
     return service.group_detail(group_id)
 

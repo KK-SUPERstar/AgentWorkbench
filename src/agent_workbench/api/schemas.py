@@ -262,7 +262,11 @@ class GroupUpdatePayload(BaseModel):
 
 class GroupMemberPayload(BaseModel):
     session_id: str
+    agent_id: str | None = None
     role: str = "speaker"
+    # 群组内人工身份位：worker / reviewer_a / reviewer_b。后端只在成员档案
+    # 已手动配置为 chat_reviewer + 对应槽位时接受审核者绑定；运行时不做推断。
+    group_role: str = "speaker"
 
 
 class GroupReorderPayload(BaseModel):

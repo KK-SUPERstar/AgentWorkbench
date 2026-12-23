@@ -277,8 +277,8 @@ class CollaborationService(ServiceBase):
     def delete_group(self, group_id: str):
         return self.runtime.delete_group(group_id)
 
-    def add_member(self, group_id: str, session_id: str, role: str = "speaker"):
-        return self.runtime.add_member(group_id, session_id, role)
+    def add_member(self, group_id: str, session_id: str, role: str = "speaker", agent_id: str | None = None):
+        return self.runtime.add_member(group_id, session_id, role, agent_id=agent_id)
 
     def remove_member(self, group_id: str, session_id: str):
         return self.runtime.remove_member(group_id, session_id)
