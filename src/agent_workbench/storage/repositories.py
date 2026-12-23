@@ -3897,6 +3897,26 @@ class AgentGroupRepository:
             "round_no": int(round_no), "created_at": created_at,
         }
 
+    def file_writes_for_turn(self, group_id: str, turn_id: str | None) -> list[dict[str, Any]]:
+        if turn_id is None:
+            return []
+        rows = self.db.query(
+            """
+            SELECT * FROM group_file_writes
+            WHERE group_id=? AND turn_id=?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (group_id, turn_id),
+        )
+        return [
+            {
+                "id": r["id"], "session_id": r["session_id"], "turn_id": r["turn_id"],
+                "tool": r["tool"], "path": r["path"],
+                "round_no": int(r["round_no"] or 0), "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
     def conflicting_group_file_writes(
         self, group_id: str, *, path: str, round_no: int, exclude_session_id: str,
     ) -> list[dict[str, Any]]:

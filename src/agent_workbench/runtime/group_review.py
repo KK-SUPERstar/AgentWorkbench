@@ -303,6 +303,28 @@ def build_round_evidence(
     return hashed
 
 
+def evidence_to_payload(evidence: RoundEvidence) -> dict[str, Any]:
+    """JSON-safe serialization for journaling, events, and later reviewer injection."""
+    return {
+        "group_id": evidence.group_id,
+        "task_id": evidence.task_id,
+        "round_no": evidence.round_no,
+        "objective": evidence.objective,
+        "worker_reply": evidence.worker_reply,
+        "baseline_snapshot": dict(evidence.baseline_snapshot),
+        "final_snapshot": dict(evidence.final_snapshot),
+        "diff": evidence.diff,
+        "changed_files": list(evidence.changed_files),
+        "tool_records": [dict(record) for record in evidence.tool_records],
+        "test_results": [dict(record) for record in evidence.test_results],
+        "acceptance_criteria": list(evidence.acceptance_criteria),
+        "worker_session_id": evidence.worker_session_id,
+        "worker_turn_id": evidence.worker_turn_id,
+        "prior_rework": [_result_payload(item) for item in evidence.prior_rework],
+        "evidence_hash": evidence.evidence_hash,
+    }
+
+
 def check_round_evidence(evidence: RoundEvidence) -> tuple[str, ...]:
     """Return blocking evidence gaps; missing diagnostic records are not listed here."""
     issues: list[str] = []

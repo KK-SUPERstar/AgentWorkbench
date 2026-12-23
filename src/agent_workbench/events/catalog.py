@@ -170,6 +170,8 @@ _SPECS: tuple[EventSpec, ...] = (
     # ---- 群组编排 ----（轮次完成 ≠ 任务完成，两者必须可区分）
     _spec("group.round_completed", "collaboration", owner="runtime/group_ops",
           summary="群组一轮接力跑完但未验收通过，轮次 +1 后回到首位"),
+    _spec("group.round_evidence", "collaboration", owner="runtime/group_ops",
+          summary="Worker 完成轮次后，程序从 durable 记录冻结双审证据"),
     _spec("group.task_completed", "collaboration", owner="runtime/group_ops",
           summary="群组任务终态（验收通过/停止/失败），整组不再派活"),
     # ---- 任务 / 订阅 ----

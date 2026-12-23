@@ -36,6 +36,8 @@ from agent_workbench.runtime.retry_context import (
     baton_retry_decision,
 )
 from agent_workbench.runtime.group_read import GroupReadMixin
+from agent_workbench.runtime.group_review import check_round_evidence, evidence_to_payload
+from agent_workbench.runtime.round_evidence import RoundEvidenceCollector
 from agent_workbench.runtime.intent import (
     INTENT_PAUSING_SIGNALS,
     INTENT_SIGNAL_KINDS,
@@ -101,6 +103,36 @@ class GroupOpsMixin(GroupReadMixin):
             builder = RetryContextBuilder(self.repo)
             self._retry_context_builder = builder
         return builder
+
+    def _collect_round_evidence(
+        self,
+        group: AgentGroup,
+        turn: Any,
+        output: str,
+        member_role: str | None,
+    ) -> Any:
+        evidence_map = getattr(self, "_round_evidence_by_group", None)
+        if evidence_map is None:
+            evidence_map = {}
+            self._round_evidence_by_group = evidence_map
+        previous = evidence_map.get(group.id)
+        collector = RoundEvidenceCollector(self.repo)
+        evidence = collector.collect(
+            group=group, turn=turn, output=output, member_role=member_role,
+            baseline_snapshot=previous.final_snapshot if previous is not None else {},
+        )
+        if evidence is None:
+            return None
+        evidence_map[group.id] = evidence
+        self.event_bus.emit(
+            "group.round_evidence", None,
+            group_id=group.id, task_id=evidence.task_id,
+            worker_session_id=evidence.worker_session_id,
+            worker_turn_id=evidence.worker_turn_id,
+            round_no=evidence.round_no, evidence=evidence_to_payload(evidence),
+            gaps=list(check_round_evidence(evidence)),
+        )
+        return evidence
 
     # ---- 创建 / 编辑 / 归档 / 删除 ----------------------------------------
     async def create_group(
@@ -1161,6 +1193,8 @@ class GroupOpsMixin(GroupReadMixin):
             # 同一完成事件重复触发不重复启动下一轮。
             return
         delivered.add(key)
+
+        self._collect_round_evidence(group, turn, output, member_role)
 
         manual_routes = self.repo.groups.routes(group.id)
         active_route = (
