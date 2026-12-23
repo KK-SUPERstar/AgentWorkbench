@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import WindowsWorkspace
+from pydantic_ai.capabilities import LocalWorkspace, WindowsWorkspace
 from pydantic_ai_harness import FileSystem, SummarizingCompaction, TieredCompaction, ClearToolResults
 
 from agent_workbench.config import DEFAULT_MAX_READ_CHARS
@@ -99,7 +100,8 @@ def build_agent(
     session = _effective_session(session, deps)
     workspace = Path(session.workspace_path).expanduser() if session.workspace_path else None
     if workspace is not None:
-        capabilities.append(WindowsWorkspace(str(workspace)))
+        workspace_cls = WindowsWorkspace if sys.platform == "win32" else LocalWorkspace
+        capabilities.append(workspace_cls(str(workspace)))
         verifier_mode = bool(getattr(deps, "verifier_mode", False))
         reviewer_gate_mode = bool(getattr(deps, "reviewer_gate_mode", False))
         completion_verifier_mode = bool(getattr(deps, "completion_verifier_mode", False))

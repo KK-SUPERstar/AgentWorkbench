@@ -170,7 +170,7 @@ class ExecutionPipeline:
             return None, False
         speakers = [
             member.session_id for member in self.repo.groups.members(group.id)
-            if member.role != "user"
+            if member.role not in ("user", "reviewer_a", "reviewer_b")
         ]
         return group, bool(speakers) and speakers[-1] == self.session_id
 

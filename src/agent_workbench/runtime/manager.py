@@ -246,6 +246,8 @@ class RuntimeManager(
             if report is not None and report.blocked:
                 return
         group = self._group_for_collaboration(turn.collaboration_id)
+        if group is None and not turn.collaboration_id:
+            group = self._group_for_member_session(turn.session_id)
         if group is not None:
             # 群组接力：只有确认完成的轮次才触发，失败/取消/中断不接力。
             await self._advance_group_relay(group, turn, output)

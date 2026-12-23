@@ -193,6 +193,11 @@ def _json_ready(value: Any) -> Any:
     return value
 
 
+def json_ready(value: Any) -> Any:
+    """把冻结的 evidence/review 结构转回可 JSON 序列化的普通结构。"""
+    return _json_ready(value)
+
+
 def evidence_hash(evidence: RoundEvidence) -> str:
     """Stable content hash for immutable round evidence."""
     canonical = json.dumps(

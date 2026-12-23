@@ -45,6 +45,15 @@ class GroupReadMixin:
             }
         return group
 
+    def _group_for_member_session(self, session_id: str | None) -> AgentGroup | None:
+        """按成员会话反查群组（无载体协作的群组在收尾时靠它定位）。"""
+        if not session_id:
+            return None
+        for group in self.repo.groups.list():
+            if session_id in self.repo.groups.member_session_ids(group.id):
+                return self.repo.groups.get(group.id)
+        return None
+
     def list_groups(self, *, status: str | None = None) -> list[AgentGroup]:
         return self.repo.groups.list(status=status)
 

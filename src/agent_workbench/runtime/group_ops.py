@@ -45,6 +45,7 @@ from agent_workbench.runtime.group_review import (
     check_round_evidence,
     decide_reviews,
     evidence_to_payload,
+    json_ready,
 )
 from agent_workbench.runtime.reviewer_runner import ReviewerTarget, call_reviewer
 from agent_workbench.runtime.round_evidence import RoundEvidenceCollector
@@ -274,7 +275,8 @@ class GroupOpsMixin(GroupReadMixin):
                     }
                     for item in result.findings
                 ],
-                summary=result.summary, raw=dict(result.raw), status="completed", error="",
+                summary=result.summary, raw=json_ready(dict(result.raw)),
+                status="completed", error="",
             )
             report_rows.append({
                 "reviewer_slot": slot, "status": "completed",
@@ -505,10 +507,13 @@ class GroupOpsMixin(GroupReadMixin):
                 event_bus=self.event_bus,
                 runtime=self,
             )
+            member_workspace = (
+                None if agent.execution_mode == "chat_reviewer" else workspace_path
+            )
             session = member_service.create_session(
                 name=f"{agent.name} · {group_session.title}",
                 agent_id=agent_id,
-                workspace_path=workspace_path,
+                workspace_path=member_workspace,
                 system_prompt=agent.system_prompt,
                 permissions=None,  # 按 agent 默认 + 提权闸门统一计算
                 context_kind="group_member",
@@ -538,14 +543,19 @@ class GroupOpsMixin(GroupReadMixin):
             ],
         )
         self.repo.groups.set_run_state(group_session.id, "running")
+        reviewer_contexts = [
+            c for c, r in zip(contexts, member_rows)
+            if r["role"] in (REVIEWER_A, REVIEWER_B) and r["agent_id"]
+        ]
         speakers = [
             c for c, r in zip(contexts, member_rows)
             if r["role"] not in ("user", REVIEWER_A, REVIEWER_B) and r["agent_id"]
         ]
         if not speakers:
-            raise ValueError("群组至少需要一个可执行的 Agent 成员")
-        # 接力协作需要 ≥2 个发言成员；单成员群组只建执行上下文（隔离验证场景）。
-        if len(speakers) < 2:
+            raise ValueError("群组至少需要一个可执行的 Worker 成员")
+        # 普通单成员群组只建执行上下文；但 1 Worker + A/B 的 Gate 群组仍需要一条
+        # RUNNING 协作载体和 task_id，否则 Worker 完成事件无法反查群组并触发 Gate。
+        if len(speakers) < 2 and not (len(speakers) == 1 and reviewer_contexts):
             # 单成员群组也要有可读的群组时间线，ref 同样是 group.id。
             self._conversations.ensure_conversation("group", group.id, title=group_session.title)
             self.event_bus.emit(
@@ -557,7 +567,10 @@ class GroupOpsMixin(GroupReadMixin):
                 "members": member_rows,
             }
         initiator = speakers[0]
-        partner = next((c for c in contexts if c != initiator), initiator)
+        if len(speakers) >= 2:
+            partner = next((c for c in speakers if c != initiator), initiator)
+        else:
+            partner = reviewer_contexts[0]
         collab = await self.start_collaboration(
             initiator_session_id=initiator,
             partner_session_id=partner,
@@ -571,10 +584,12 @@ class GroupOpsMixin(GroupReadMixin):
         group.collaboration_id = collab.id
         group.task_id = collab.task_id
         self.repo.groups.update(group)
-        ordered = self.repo.groups.members(group.id)
-        for index, member in enumerate(ordered):
-            if member.session_id and index + 1 < len(ordered) and ordered[index + 1].session_id:
-                self.repo.collab_edges.add(collab.id, member.session_id, ordered[index + 1].session_id)
+        ordered = [
+            member for member in self.repo.groups.members(group.id)
+            if member.role not in ("user", REVIEWER_A, REVIEWER_B) and member.session_id
+        ]
+        for index, member in enumerate(ordered[:-1]):
+            self.repo.collab_edges.add(collab.id, member.session_id, ordered[index + 1].session_id)
         self.event_bus.emit(
             "group", None, status="created", group_id=group.id, name=group.name,
             collaboration_id=collab.id, member_agent_ids=members,
@@ -1115,7 +1130,12 @@ class GroupOpsMixin(GroupReadMixin):
             return {"status": "error", "error": "群组不存在"}
         if group.status != "active":
             return {"status": "denied", "error": f"群组状态为 {group.status}，不能发言"}
-        members = set(self.repo.groups.member_session_ids(group_id))
+        member_rows = self.repo.groups.members(group_id)
+        members = {m.session_id for m in member_rows if m.session_id}
+        reviewer_sessions = {
+            m.session_id for m in member_rows
+            if m.role in (REVIEWER_A, REVIEWER_B) and m.session_id
+        }
         is_real_user = sender_session_id.startswith("user:")
         if not is_real_user and sender_session_id not in members:
             return {"status": "denied", "error": "发送者不在群组中"}
@@ -1125,6 +1145,8 @@ class GroupOpsMixin(GroupReadMixin):
             return {"status": "denied", "error": "会话正在删除"}
 
         mentions = list(dict.fromkeys(mention_session_ids or []))
+        if any(session_id in reviewer_sessions for session_id in mentions):
+            return {"status": "denied", "error": "纯 Chat 审核者由 Gate 自动调用，不能人工 @ 派发"}
         if mentions:
             targets = [m for m in mentions if m in members and m != sender_session_id]
             if not targets:
@@ -1421,6 +1443,9 @@ class GroupOpsMixin(GroupReadMixin):
                 # 第一道闭环：REWORK 直接把驳回意见送回当前 Worker，
                 # 不继续按旧轮转派给审核者；双审会话不启动旧 Agent Harness。
                 relay_body = self._build_rework_relay_body(group, evidence, gate)
+                self._conversations.ensure_conversation(
+                    "task", turn.session_id, title=f"群组对话 · {group.name}",
+                )
                 self._conversations.append(
                     "task:" + turn.session_id,
                     sender_id="gate", sender_type="relay", content=relay_body,
@@ -1430,6 +1455,16 @@ class GroupOpsMixin(GroupReadMixin):
                 self.ensure_worker(turn.session_id).enqueue_user(
                     relay_body, collaboration_id=group.collaboration_id,
                 )
+                return
+            if gate["status"] == GateStatus.COMPLETE.value:
+                group.verdict = "accepted"
+                group.verdict_reason = "Reviewer A/B 均 PASS，确定性双审 Gate 完成"
+                self.repo.groups.update(group)
+                self.event_bus.emit(
+                    "group", None, status="review_passed", group_id=group.id,
+                    round_id=gate.get("round_id"), pass_count=gate.get("pass_count"),
+                )
+                self._finish_accepted(group)
                 return
 
         manual_routes = self.repo.groups.routes(group.id)
@@ -2335,8 +2370,12 @@ class GroupOpsMixin(GroupReadMixin):
         return self.repo.deliveries.exists_causation(collaboration_id, causation_id)
 
     def _next_speaker(self, group_id: str, current_session_id: str | None) -> str | None:
-        """确定性轮转：发言顺序中当前发言者的下一个非 user 成员；回绕；单发言者返回 None。"""
-        members = [m for m in self.repo.groups.members(group_id) if m.role != "user"]
+        """确定性轮转：当前 Worker 的下一个可执行成员；审核席不进入旧 Relay。"""
+        excluded_roles = {"user", REVIEWER_A, REVIEWER_B}
+        members = [
+            m for m in self.repo.groups.members(group_id)
+            if m.role not in excluded_roles
+        ]
         if not members:
             return None
         speakers = [m.session_id for m in members]
