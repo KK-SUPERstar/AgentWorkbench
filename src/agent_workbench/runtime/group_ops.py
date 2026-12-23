@@ -36,7 +36,17 @@ from agent_workbench.runtime.retry_context import (
     baton_retry_decision,
 )
 from agent_workbench.runtime.group_read import GroupReadMixin
-from agent_workbench.runtime.group_review import check_round_evidence, evidence_to_payload
+from agent_workbench.runtime.group_review import (
+    REVIEWER_A,
+    REVIEWER_B,
+    GateStatus,
+    ReviewResult,
+    ReviewVerdict,
+    check_round_evidence,
+    decide_reviews,
+    evidence_to_payload,
+)
+from agent_workbench.runtime.reviewer_runner import ReviewerTarget, call_reviewer
 from agent_workbench.runtime.round_evidence import RoundEvidenceCollector
 from agent_workbench.runtime.intent import (
     INTENT_PAUSING_SIGNALS,
@@ -134,6 +144,155 @@ class GroupOpsMixin(GroupReadMixin):
         )
         return evidence
 
+    def _reviewer_target(self, *, group_id: str, reviewer_slot: str) -> tuple[ReviewerTarget, str | None] | None:
+        """Locate the persisted Chat Reviewer member bound to an A/B slot."""
+        for member in self.repo.groups.members(group_id):
+            session = self.repo.sessions.get(member.session_id or "") if member.session_id else None
+            agent = self.repo.agents.get(member.agent_id or "") if member.agent_id else None
+            if agent is None:
+                continue
+            if agent.execution_mode != "chat_reviewer" or agent.reviewer_slot != reviewer_slot:
+                continue
+            if not agent.model_config_id:
+                return None, f"审核者 {reviewer_slot} 未绑定模型配置"
+            model_config = self.repo.models.get(agent.model_config_id)
+            if model_config is None:
+                return None, f"审核者 {reviewer_slot} 的模型配置不存在"
+            api_key = self.credentials.load(model_config.credential_ref) if model_config.credential_ref else None
+            return (
+                ReviewerTarget(
+                    session_id=member.session_id,
+                    agent_id=member.agent_id,
+                    system_prompt=agent.system_prompt or "",
+                    model_config=model_config,
+                    api_key=api_key,
+                ),
+                None,
+            )
+        return None, f"群组未绑定 {reviewer_slot} 纯 Chat 审核者"
+
+    def _build_rework_relay_body(self, group: AgentGroup, evidence: Any, gate: dict[str, Any]) -> str:
+        reasons = "\n".join(f"- {reason}" for reason in gate.get("reasons", ()))
+        findings = []
+        for item in gate.get("findings", ()):
+            loc = item.file or ""
+            if item.line:
+                loc = f"{loc}:{item.line}"
+            findings.append(
+                f"- [{item.severity}] {loc} {item.reason}"
+                + (f"；需要修复：{item.required_fix}" if item.required_fix else "")
+            )
+        return (
+            f"双审 Gate 裁决：REWORK。请根据以下驳回意见继续修改本任务，"
+            f"不要重新提交审核说明，只回到代码/测试证据本身。\n\n"
+            f"群组目标：{evidence.objective}\n"
+            f"本轮 Worker 回复：{evidence.worker_reply}\n\n"
+            f"驳回原因：\n{reasons}\n\n"
+            f"阻塞发现：\n" + ("\n".join(findings) if findings else "- 无结构化 finding，见驳回原因") + "\n"
+        )
+
+    async def _run_review_gate(self, group: AgentGroup, evidence: Any) -> dict[str, Any]:
+        """Run the two pure-Chat reviewers in parallel and persist their results."""
+        gaps = list(check_round_evidence(evidence))
+        if gaps:
+            return {
+                "status": GateStatus.BLOCKED.value, "reasons": tuple(gaps),
+                "findings": (), "blocked_by": tuple(gaps), "pass_count": 0,
+                "reports": [], "errors": {"evidence": "证据缺口，未启动审核模型"},
+            }
+
+        evidence_payload = evidence_to_payload(evidence)
+        round_row = self.repo.group_reviews.create_round(
+            group_id=group.id, task_id=evidence.task_id, round_no=evidence.round_no,
+            worker_session_id=evidence.worker_session_id, worker_turn_id=evidence.worker_turn_id,
+            evidence=evidence_payload,
+        )
+        round_id = round_row["id"]
+
+        targets: dict[str, tuple[ReviewerTarget, str | None]] = {}
+        errors: dict[str, str] = {}
+        for slot in (REVIEWER_A, REVIEWER_B):
+            target, missing = self._reviewer_target(group_id=group.id, reviewer_slot=slot)
+            if missing:
+                errors[slot] = missing
+            elif target is not None:
+                targets[slot] = target
+            else:
+                errors[slot] = f"审核者 {slot} 无法构造调用目标"
+
+        async def _one(slot: str, target: ReviewerTarget) -> tuple[str, ReviewResult | None, str | None]:
+            try:
+                result = await call_reviewer(
+                    target, evidence=evidence_payload, reviewer_id=slot, round_id=round_id,
+                )
+                return slot, result, None
+            except Exception as exc:  # noqa: BLE001 - gate records failure as blocker
+                return slot, None, str(exc)
+
+        coros = [_one(slot, target) for slot, target in targets.items()]
+        completed = await asyncio.gather(*coros) if coros else []
+        results: dict[str, ReviewResult] = {}
+        report_rows: list[dict[str, Any]] = []
+        for slot, result, err in completed:
+            if err is not None:
+                errors[slot] = err
+                self.repo.group_reviews.upsert_report(
+                    round_id=round_id, group_id=group.id, reviewer_slot=slot,
+                    reviewer_session_id=targets[slot].session_id, verdict="INVALID",
+                    findings=[], summary="", raw={}, status="failed", error=err,
+                )
+                report_rows.append({"reviewer_slot": slot, "status": "failed", "error": err})
+                continue
+            if result is None:
+                continue
+            results[slot] = result
+            self.repo.group_reviews.upsert_report(
+                round_id=round_id, group_id=group.id, reviewer_slot=slot,
+                reviewer_session_id=targets[slot].session_id, verdict=result.verdict.value,
+                findings=[
+                    {
+                        "severity": item.severity, "file": item.file, "line": item.line,
+                        "reason": item.reason, "required_fix": item.required_fix,
+                    }
+                    for item in result.findings
+                ],
+                summary=result.summary, raw=dict(result.raw), status="completed", error="",
+            )
+            report_rows.append({
+                "reviewer_slot": slot, "status": "completed",
+                "verdict": result.verdict.value, "findings_count": len(result.findings),
+            })
+
+        decision = decide_reviews(results.get(REVIEWER_A), results.get(REVIEWER_B), errors=errors)
+        decision_payload = {
+            "status": decision.status.value,
+            "reasons": list(decision.reasons),
+            "findings": [
+                {
+                    "severity": item.severity, "file": item.file, "line": item.line,
+                    "reason": item.reason, "required_fix": item.required_fix,
+                }
+                for item in decision.findings
+            ],
+            "blocked_by": list(decision.blocked_by),
+            "pass_count": decision.pass_count,
+        }
+        self.repo.group_reviews.complete_round(
+            round_id, decision=decision.status.value, decision_json=decision_payload,
+            status=decision.status.value, error="; ".join(errors.values()),
+        )
+        self.event_bus.emit(
+            "group.review_decision", None, group_id=group.id, round_id=round_id,
+            task_id=evidence.task_id, round_no=evidence.round_no,
+            decision=decision_payload, reports=report_rows, errors=errors,
+        )
+        return {
+            "status": decision.status.value, "reasons": tuple(decision.reasons),
+            "findings": tuple(decision.findings), "blocked_by": tuple(decision.blocked_by),
+            "pass_count": decision.pass_count, "reports": report_rows, "errors": errors,
+            "round_id": round_id,
+        }
+
     # ---- 创建 / 编辑 / 归档 / 删除 ----------------------------------------
     async def create_group(
         self,
@@ -203,7 +362,8 @@ class GroupOpsMixin(GroupReadMixin):
         role_map = dict(roles or {})
         for index, session_id in enumerate(members):
             role = role_map.get(session_id) or ("user" if self._is_user_role(session_id, role_map) else "speaker")
-            self.repo.groups.add_member(group.id, session_id, role, index)
+            session_agent_id = sessions[session_id].agent_id
+            self.repo.groups.add_member(group.id, session_id, role, index, agent_id=session_agent_id)
         # 建链：A→B→…（最后一棒由控制器按游标推进，不建回环边，避免自触发）。
         ordered = self.repo.groups.members(group.id)
         for index, member in enumerate(ordered):
@@ -1194,7 +1354,42 @@ class GroupOpsMixin(GroupReadMixin):
             return
         delivered.add(key)
 
-        self._collect_round_evidence(group, turn, output, member_role)
+        evidence = self._collect_round_evidence(group, turn, output, member_role)
+        has_chat_reviewers = False
+        for member in self.repo.groups.members(group.id):
+            agent = self.repo.agents.get(member.agent_id or "") if member.agent_id else None
+            if agent is not None and agent.execution_mode == "chat_reviewer":
+                has_chat_reviewers = True
+                break
+        gate: dict[str, Any] | None = None
+        if evidence is not None and has_chat_reviewers:
+            gate = await self._run_review_gate(group, evidence)
+            if gate["status"] == GateStatus.BLOCKED.value:
+                self.event_bus.emit(
+                    "group", None, status="review_blocked", group_id=group.id,
+                    reasons=list(gate["reasons"]), reports=gate["reports"],
+                    errors=gate["errors"],
+                )
+                return
+            if gate["status"] == GateStatus.REWORK.value:
+                self.event_bus.emit(
+                    "group", None, status="review_rework", group_id=group.id,
+                    reasons=list(gate["reasons"]), findings=gate["findings"],
+                    reports=gate["reports"],
+                )
+                # 第一道闭环：REWORK 直接把驳回意见送回当前 Worker，
+                # 不继续按旧轮转派给审核者；双审会话不启动旧 Agent Harness。
+                relay_body = self._build_rework_relay_body(group, evidence, gate)
+                self._conversations.append(
+                    "task:" + turn.session_id,
+                    sender_id="gate", sender_type="relay", content=relay_body,
+                    source_session_id=turn.session_id, source_turn_id=turn.id,
+                    status="created", metadata={"group_rework": group.id, "round_id": gate["round_id"]},
+                )
+                self.ensure_worker(turn.session_id).enqueue_user(
+                    relay_body, collaboration_id=group.collaboration_id,
+                )
+                return
 
         manual_routes = self.repo.groups.routes(group.id)
         active_route = (

@@ -1674,6 +1674,48 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE agents ADD COLUMN reviewer_slot TEXT NOT NULL DEFAULT '';
         COMMIT;
     """),
+    (
+        43,
+        """
+        BEGIN;
+        CREATE TABLE IF NOT EXISTS group_review_rounds (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            task_id TEXT NOT NULL DEFAULT '',
+            round_no INTEGER NOT NULL DEFAULT 0,
+            worker_session_id TEXT,
+            worker_turn_id TEXT,
+            evidence_hash TEXT NOT NULL DEFAULT '',
+            evidence_json TEXT NOT NULL DEFAULT '{}',
+            decision TEXT NOT NULL DEFAULT 'pending',
+            decision_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'pending',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_review_rounds_group
+            ON group_review_rounds(group_id, round_no, created_at);
+
+        CREATE TABLE IF NOT EXISTS group_review_reports (
+            id TEXT PRIMARY KEY,
+            round_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_a','reviewer_b')),
+            reviewer_session_id TEXT,
+            verdict TEXT NOT NULL DEFAULT 'INVALID',
+            findings_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL DEFAULT '',
+            raw_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            UNIQUE(round_id, reviewer_slot)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_review_reports_round
+            ON group_review_reports(round_id, reviewer_slot);
+        COMMIT;
+    """),
 ]
 
 

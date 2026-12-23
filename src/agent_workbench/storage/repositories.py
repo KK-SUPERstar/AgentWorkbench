@@ -3943,6 +3943,8 @@ class AgentGroupRepository:
 
     def delete(self, group_id: str) -> None:
         with self.db.transaction() as conn:
+            conn.execute("DELETE FROM group_review_reports WHERE group_id=?", (group_id,))
+            conn.execute("DELETE FROM group_review_rounds WHERE group_id=?", (group_id,))
             conn.execute("DELETE FROM group_members WHERE group_id=?", (group_id,))
             conn.execute("DELETE FROM agent_groups WHERE id=?", (group_id,))
 
@@ -4411,6 +4413,113 @@ class OutboxRepository:
         return int(row["n"]) if row else 0
 
 
+class GroupReviewRoundRepository:
+    """Durable dual-review round/report audit rows."""
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    def create_round(self, *, group_id: str, task_id: str, round_no: int,
+                     worker_session_id: str | None, worker_turn_id: str | None,
+                     evidence: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        round_id = new_id("grr")
+        self.db.execute(
+            """
+            INSERT INTO group_review_rounds(
+                id, group_id, task_id, round_no, worker_session_id, worker_turn_id,
+                evidence_hash, evidence_json, decision, decision_json, status,
+                error, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                round_id, group_id, task_id, int(round_no or 0), worker_session_id,
+                worker_turn_id, str(evidence.get("evidence_hash") or ""),
+                _dumps(evidence), "pending", "{}", "pending", "", now, now,
+            ),
+        )
+        return self.get_round(round_id)
+
+    def get_round(self, round_id: str) -> dict[str, Any] | None:
+        row = self.db.query_one("SELECT * FROM group_review_rounds WHERE id=?", (round_id,))
+        return self._round(row) if row else None
+
+    def latest_round(self, group_id: str, round_no: int) -> dict[str, Any] | None:
+        row = self.db.query_one(
+            """
+            SELECT * FROM group_review_rounds
+            WHERE group_id=? AND round_no=?
+            ORDER BY created_at DESC, rowid DESC LIMIT 1
+            """,
+            (group_id, int(round_no or 0)),
+        )
+        return self._round(row) if row else None
+
+    def complete_round(self, round_id: str, *, decision: str, decision_json: dict[str, Any],
+                       status: str, error: str = "") -> None:
+        now = utc_now()
+        self.db.execute(
+            """
+            UPDATE group_review_rounds
+            SET decision=?, decision_json=?, status=?, error=?, updated_at=?
+            WHERE id=?
+            """,
+            (decision, _dumps(decision_json), status, str(error or "")[:2000], now, round_id),
+        )
+
+    def upsert_report(self, *, round_id: str, group_id: str, reviewer_slot: str,
+                      reviewer_session_id: str | None, verdict: str,
+                      findings: list[dict[str, Any]], summary: str, raw: dict[str, Any],
+                      status: str, error: str = "") -> None:
+        now = utc_now()
+        report_id = new_id("grv")
+        self.db.execute(
+            """
+            INSERT INTO group_review_reports(
+                id, round_id, group_id, reviewer_slot, reviewer_session_id,
+                verdict, findings_json, summary, raw_json, error, status, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(round_id, reviewer_slot) DO UPDATE SET
+                reviewer_session_id=excluded.reviewer_session_id,
+                verdict=excluded.verdict, findings_json=excluded.findings_json,
+                summary=excluded.summary, raw_json=excluded.raw_json,
+                error=excluded.error, status=excluded.status
+            """,
+            (
+                report_id, round_id, group_id, reviewer_slot, reviewer_session_id,
+                verdict, _dumps(findings), str(summary or ""), _dumps(raw),
+                str(error or "")[:2000], status, now,
+            ),
+        )
+
+    def reports(self, round_id: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM group_review_reports WHERE round_id=? ORDER BY reviewer_slot ASC",
+            (round_id,),
+        )
+        return [self._report(row) for row in rows]
+
+    def _round(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"], "group_id": row["group_id"], "task_id": row["task_id"],
+            "round_no": int(row["round_no"]), "worker_session_id": row["worker_session_id"],
+            "worker_turn_id": row["worker_turn_id"], "evidence_hash": row["evidence_hash"],
+            "evidence": _loads(row["evidence_json"], {}), "decision": row["decision"],
+            "decision_json": _loads(row["decision_json"], {}),
+            "status": row["status"], "error": row["error"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        }
+
+    def _report(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"], "round_id": row["round_id"], "group_id": row["group_id"],
+            "reviewer_slot": row["reviewer_slot"], "reviewer_session_id": row["reviewer_session_id"],
+            "verdict": row["verdict"], "findings": _loads(row["findings_json"], []),
+            "summary": row["summary"], "raw": _loads(row["raw_json"], {}),
+            "error": row["error"], "status": row["status"], "created_at": row["created_at"],
+        }
+
+
 class Repository:
     """Facade used by application/runtime; sections mirror the schema."""
 
@@ -4428,6 +4537,7 @@ class Repository:
         self.collab_edges = CollaborationEdgeRepository(db)
         self.deliveries = DeliveryRepository(db)
         self.groups = AgentGroupRepository(db)
+        self.group_reviews = GroupReviewRoundRepository(db)
         self.outbox = OutboxRepository(db)
         self.tasks = TaskRepository(db)
         self.budget = BudgetRepository(db)

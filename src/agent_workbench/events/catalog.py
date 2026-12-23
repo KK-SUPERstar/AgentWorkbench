@@ -172,6 +172,8 @@ _SPECS: tuple[EventSpec, ...] = (
           summary="群组一轮接力跑完但未验收通过，轮次 +1 后回到首位"),
     _spec("group.round_evidence", "collaboration", owner="runtime/group_ops",
           summary="Worker 完成轮次后，程序从 durable 记录冻结双审证据"),
+    _spec("group.review_decision", "collaboration", critical=True, owner="runtime/group_ops",
+          recovery="source_of_truth", summary="双纯 Chat 审核者并行完成后的确定性 Gate 裁决"),
     _spec("group.task_completed", "collaboration", owner="runtime/group_ops",
           summary="群组任务终态（验收通过/停止/失败），整组不再派活"),
     # ---- 任务 / 订阅 ----
