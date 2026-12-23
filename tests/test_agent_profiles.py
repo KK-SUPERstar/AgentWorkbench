@@ -3,7 +3,14 @@ from __future__ import annotations
 import pytest
 
 from agent_workbench.application.service import AppService
-from agent_workbench.domain.entities import ModelConfig
+from agent_workbench.domain.entities import (
+    AGENT_MODE_AGENT,
+    AGENT_MODE_CHAT_REVIEWER,
+    CHAT_REVIEWER_PERMISSIONS,
+    ModelConfig,
+    REVIEWER_SLOT_A,
+    REVIEWER_SLOT_B,
+)
 from agent_workbench.runtime.conversation import ConversationManager
 from agent_workbench.runtime.events import EventBus
 from agent_workbench.runtime.manager import RuntimeManager
@@ -66,6 +73,110 @@ async def test_agent_profile_is_reusable_and_session_freezes_snapshot(stack):
         assert second.memory_scope == "agent"
         assert service.repo.agents.session_count(agent.id) == 2
         assert service.repo.agents.get(agent.id).system_prompt == "你是审查员。"
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_chat_reviewer_profile_is_read_only_and_slot_bound(stack):
+    service, runtime, model, _tmp_path = stack
+    try:
+        agent = service.create_agent(
+            name="审查 A",
+            model_config_id=model.id,
+            role="reviewer",
+            execution_mode=AGENT_MODE_CHAT_REVIEWER,
+            reviewer_slot=REVIEWER_SLOT_A,
+        )
+        persisted = service.repo.agents.get(agent.id)
+        assert persisted is not None
+        assert persisted.execution_mode == AGENT_MODE_CHAT_REVIEWER
+        assert persisted.reviewer_slot == REVIEWER_SLOT_A
+        assert persisted.permissions == CHAT_REVIEWER_PERMISSIONS
+        assert persisted.tool_policy == {}
+        assert persisted.default_workspace is None
+
+        session = service.create_session(name="审查会话", agent_id=agent.id)
+        assert session.workspace_path is None
+        assert session.permissions == CHAT_REVIEWER_PERMISSIONS
+        assert session.tool_policy == {}
+        assert session.agent_snapshot["execution_mode"] == AGENT_MODE_CHAT_REVIEWER
+        assert session.agent_snapshot["reviewer_slot"] == REVIEWER_SLOT_A
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_chat_reviewer_rejects_slot_and_permission_violations(stack):
+    service, runtime, model, _tmp_path = stack
+    try:
+        with pytest.raises(ValueError, match="reviewer_a 或 reviewer_b"):
+            service.create_agent(
+                name="缺槽位",
+                model_config_id=model.id,
+                execution_mode=AGENT_MODE_CHAT_REVIEWER,
+            )
+        with pytest.raises(ValueError, match="不能开启权限"):
+            service.create_agent(
+                name="越权审查",
+                model_config_id=model.id,
+                execution_mode=AGENT_MODE_CHAT_REVIEWER,
+                reviewer_slot=REVIEWER_SLOT_B,
+                permissions={"terminal": True},
+            )
+        with pytest.raises(ValueError, match="只能使用 API Agent"):
+            service.create_agent(
+                name="Native 审查",
+                model_config_id=model.id,
+                adapter_type="codex",
+                execution_mode=AGENT_MODE_CHAT_REVIEWER,
+                reviewer_slot=REVIEWER_SLOT_B,
+            )
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_agent_mode_drops_reviewer_slot(stack):
+    service, runtime, model, _tmp_path = stack
+    try:
+        agent = service.create_agent(
+            name="执行者",
+            model_config_id=model.id,
+            role="worker",
+            execution_mode=AGENT_MODE_AGENT,
+            reviewer_slot=REVIEWER_SLOT_A,
+        )
+        persisted = service.repo.agents.get(agent.id)
+        assert persisted is not None
+        assert persisted.execution_mode == AGENT_MODE_AGENT
+        assert persisted.reviewer_slot == ""
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_update_agent_to_chat_reviewer_forces_read_only_binding(stack):
+    service, runtime, model, tmp_path = stack
+    try:
+        agent = service.create_agent(
+            name="执行者转审核",
+            model_config_id=model.id,
+            role="worker",
+            permissions={"write": True, "terminal": True},
+            default_workspace=str(tmp_path),
+        )
+        agent.execution_mode = AGENT_MODE_CHAT_REVIEWER
+        agent.reviewer_slot = REVIEWER_SLOT_B
+        agent.permissions = {"read": True, "write": False, "terminal": False, "dangerous": False}
+        agent.tool_policy = {"terminal": ["shell"]}
+        agent.default_workspace = str(tmp_path)
+        updated = service.update_agent(agent)
+        assert updated.execution_mode == AGENT_MODE_CHAT_REVIEWER
+        assert updated.reviewer_slot == REVIEWER_SLOT_B
+        assert updated.permissions == CHAT_REVIEWER_PERMISSIONS
+        assert updated.tool_policy == {}
+        assert updated.default_workspace is None
     finally:
         await runtime.shutdown()
 

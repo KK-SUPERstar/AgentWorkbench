@@ -42,6 +42,8 @@ async def create_agent(payload: AgentPayload, service: AppService = Depends(get_
         default_workspace=payload.default_workspace,
         adapter_type=payload.adapter_type,
         memory_scope=payload.memory_scope,
+        execution_mode=payload.execution_mode,
+        reviewer_slot=payload.reviewer_slot,
     )
     log.write("audit", "agent_created", agent_id=agent.id, adapter_type=agent.adapter_type)
     return to_jsonable(agent)

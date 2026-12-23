@@ -112,6 +112,8 @@ def _agent(row: sqlite3.Row) -> AgentProfile:
         permissions=_loads(row["permissions_json"], {}),
         default_workspace=row["default_workspace"],
         memory_scope=row["memory_scope"],
+        execution_mode=row["execution_mode"] if "execution_mode" in row.keys() else "agent",
+        reviewer_slot=row["reviewer_slot"] if "reviewer_slot" in row.keys() else "",
         enabled=bool(row["enabled"]),
         archived=bool(row["archived"]),
         created_at=row["created_at"],
@@ -434,14 +436,15 @@ class AgentRepository:
                 INSERT INTO agents(
                     id, name, role, description, model_config_id, adapter_type,
                     system_prompt, tool_policy_json, permissions_json, default_workspace,
-                    memory_scope, enabled, archived, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    memory_scope, execution_mode, reviewer_slot, enabled, archived, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     agent.id, agent.name, agent.role, agent.description,
                     agent.model_config_id, agent.adapter_type, agent.system_prompt,
                     _dumps(agent.tool_policy), _dumps(agent.permissions),
                     agent.default_workspace, agent.memory_scope,
+                    agent.execution_mode, agent.reviewer_slot,
                     int(agent.enabled), int(agent.archived), now, now,
                 ),
             )
@@ -457,13 +460,15 @@ class AgentRepository:
                 UPDATE agents SET
                     name=?, role=?, description=?, model_config_id=?, adapter_type=?,
                     system_prompt=?, tool_policy_json=?, permissions_json=?,
-                    default_workspace=?, memory_scope=?, enabled=?, archived=?, updated_at=?
+                    default_workspace=?, memory_scope=?, execution_mode=?, reviewer_slot=?,
+                    enabled=?, archived=?, updated_at=?
                 WHERE id=?
                 """,
                 (
                     agent.name, agent.role, agent.description, agent.model_config_id,
                     agent.adapter_type, agent.system_prompt, _dumps(agent.tool_policy),
                     _dumps(agent.permissions), agent.default_workspace, agent.memory_scope,
+                    agent.execution_mode, agent.reviewer_slot,
                     int(agent.enabled), int(agent.archived), now, agent.id,
                 ),
             )

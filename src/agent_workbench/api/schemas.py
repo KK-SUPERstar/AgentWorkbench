@@ -46,6 +46,8 @@ class AgentPayload(BaseModel):
     default_workspace: str | None = None
     adapter_type: str = "pydantic_ai"
     memory_scope: str = "session"
+    execution_mode: str = "agent"
+    reviewer_slot: str = ""
 
 
 class AgentPatch(BaseModel):
@@ -59,6 +61,8 @@ class AgentPatch(BaseModel):
     default_workspace: str | None = None
     adapter_type: str | None = None
     memory_scope: str | None = None
+    execution_mode: str | None = None
+    reviewer_slot: str | None = None
     enabled: bool | None = None
 
 

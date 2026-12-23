@@ -12,7 +12,18 @@ from typing import Any
 
 from agent_workbench.application.service_base import ServiceBase, resolve_workspace
 from agent_workbench.application.workspace_service import ensure_default_workspace, validate_workspace
-from agent_workbench.domain.entities import AgentProfile, Session
+from agent_workbench.domain.entities import (
+    AGENT_MODE_AGENT,
+    AGENT_MODE_CHAT_REVIEWER,
+    AGENT_EXECUTION_MODES,
+    CHAT_REVIEWER_PERMISSIONS,
+    AgentProfile,
+    REVIEWER_SLOT_A,
+    REVIEWER_SLOT_B,
+    REVIEWER_SLOT_NONE,
+    REVIEWER_SLOTS,
+    Session,
+)
 from agent_workbench.domain.enums import DEFAULT_PERMISSIONS, SessionStatus
 from agent_workbench.utils.ids import new_id
 
@@ -20,6 +31,25 @@ from agent_workbench.utils.ids import new_id
 _BUSY_STATUSES = (SessionStatus.RUNNING.value, SessionStatus.QUEUED.value, SessionStatus.TOOL.value)
 #: Grants that only make sense with a workspace attached.
 _WORKSPACE_SCOPED_PERMISSIONS = ("write", "terminal")
+
+
+def _normalize_execution_mode(mode: str | None, reviewer_slot: str | None) -> tuple[str, str]:
+    execution_mode = str(mode or AGENT_MODE_AGENT).strip()
+    slot = str(reviewer_slot or "").strip()
+    if execution_mode not in AGENT_EXECUTION_MODES:
+        raise ValueError("执行模式必须是 agent 或 chat_reviewer")
+    if slot not in REVIEWER_SLOTS:
+        raise ValueError("审核者槽位必须为空、reviewer_a 或 reviewer_b")
+    if execution_mode == AGENT_MODE_AGENT:
+        return AGENT_MODE_AGENT, REVIEWER_SLOT_NONE
+    if slot not in (REVIEWER_SLOT_A, REVIEWER_SLOT_B):
+        raise ValueError("纯 Chat 审核者必须选择 reviewer_a 或 reviewer_b")
+    return execution_mode, slot
+
+
+def _chat_reviewer_request_violations(permissions: dict[str, bool] | None) -> list[str]:
+    requested = permissions or {}
+    return [key for key in ("write", "terminal", "dangerous") if bool(requested.get(key))]
 
 
 class SessionService(ServiceBase):
@@ -74,6 +104,17 @@ class SessionService(ServiceBase):
         if agent is not None and agent.archived:
             raise ValueError("归档 Agent 不能创建新会话")
 
+        is_chat_reviewer = bool(
+            agent is not None and agent.execution_mode == AGENT_MODE_CHAT_REVIEWER
+        )
+        if is_chat_reviewer:
+            if workspace_path:
+                raise ValueError("纯 Chat 审核者会话不能绑定工作目录")
+            if tool_policy:
+                raise ValueError("纯 Chat 审核者不能配置工具策略")
+            if _chat_reviewer_request_violations(permissions):
+                raise ValueError("纯 Chat 审核者不能提升写入、终端或危险权限")
+
         # A Session cannot silently change adapter type: that is a runtime
         # boundary owned by the Agent profile. Without an Agent, the explicit
         # legacy value is still honored.
@@ -107,7 +148,7 @@ class SessionService(ServiceBase):
                 raise ValueError("该模型行属于 Codex / Web 路线占位，不能用于 API Agent")
             model_config_id = model.id
 
-        workspace = resolve_workspace(
+        workspace = None if is_chat_reviewer else resolve_workspace(
             workspace_path if workspace_path is not None else (agent.default_workspace if agent else None)
         )
 
@@ -122,6 +163,8 @@ class SessionService(ServiceBase):
                     )
                 if enabled or bool(base_permissions.get(key, False)):
                     perms[key] = enabled
+        if is_chat_reviewer:
+            perms = dict(CHAT_REVIEWER_PERMISSIONS)
         if not workspace and (perms.get("write") or perms.get("terminal")):
             raise ValueError("开启写入或终端权限前必须选择工作目录")
 
@@ -132,18 +175,19 @@ class SessionService(ServiceBase):
             overrides.setdefault("model_config_id", model_config_id)
         if workspace_path:
             overrides.setdefault("workspace_path", workspace)
-        if permissions:
+        if permissions and not is_chat_reviewer:
             overrides.setdefault("permissions", dict(permissions))
-        if tool_policy:
+        if tool_policy and not is_chat_reviewer:
             overrides.setdefault("tool_policy", dict(tool_policy))
         if not workspace and resolved_adapter in ("codex", "web_playwright"):
             # 允许创建但显式降级：文件/命令任务在执行时明确失败，不静默落到进程 cwd。
             overrides.setdefault("workspace_required", True)
 
-        effective_tool_policy = dict(agent.tool_policy if agent else {})
-        if tool_policy:
+        effective_tool_policy = {} if is_chat_reviewer else dict(agent.tool_policy if agent else {})
+        if tool_policy and not is_chat_reviewer:
             effective_tool_policy.update(tool_policy)
-        effective_tool_policy.update(dict(overrides.get("tool_policy") or {}))
+        if not is_chat_reviewer:
+            effective_tool_policy.update(dict(overrides.get("tool_policy") or {}))
         effective_scope = memory_scope or (agent.memory_scope if agent else "session")
         if effective_scope not in ("session", "agent", "workspace", "collaboration"):
             raise ValueError("memory_scope 必须是 session/agent/workspace/collaboration")
@@ -351,9 +395,14 @@ class SessionService(ServiceBase):
         default_workspace: str | None = None,
         adapter_type: str = "pydantic_ai",
         memory_scope: str = "session",
+        execution_mode: str = AGENT_MODE_AGENT,
+        reviewer_slot: str = REVIEWER_SLOT_NONE,
     ) -> AgentProfile:
+        mode, slot = _normalize_execution_mode(execution_mode, reviewer_slot)
         if adapter_type not in ("pydantic_ai", "codex", "web_playwright"):
             raise ValueError("可用路线：API Agent、Native Agent（Codex）、Web Agent")
+        if mode == AGENT_MODE_CHAT_REVIEWER and adapter_type != "pydantic_ai":
+            raise ValueError("纯 Chat 审核者只能使用 API Agent 路线")
         if adapter_type == "codex":
             # Native route owns its model; the profile row must say so instead
             # of borrowing whatever API model happened to be selected in the UI.
@@ -366,21 +415,33 @@ class SessionService(ServiceBase):
                 raise KeyError("模型配置不存在")
             if self.models.is_route_placeholder(model):
                 raise ValueError("Codex / Web 路线占位模型不能绑定 API Agent，请选择 API 模型")
-        if default_workspace:
-            # G03：提供的默认工作区必须存在且可用。
-            workspace = validate_workspace(default_workspace)
-        else:
-            workspace = None
+
         agent_id = new_id("agent")
-        if workspace is None:
-            # G04：创建 Agent 同事务语义内自动分配独立默认工作区；目录失败则 Agent 不落库。
-            workspace = ensure_default_workspace(agent_id)
-            default_workspace = workspace
-        perms = dict(DEFAULT_PERMISSIONS)
-        if permissions:
-            perms.update({k: bool(v) for k, v in permissions.items()})
-        if not workspace and (perms.get("write") or perms.get("terminal")):
-            raise ValueError("开启写入或终端权限前必须选择工作目录")
+        if mode == AGENT_MODE_CHAT_REVIEWER:
+            violations = _chat_reviewer_request_violations(permissions)
+            if violations:
+                raise ValueError(f"纯 Chat 审核者不能开启权限：{', '.join(violations)}")
+            workspace = None
+            default_workspace = None
+            perms = dict(CHAT_REVIEWER_PERMISSIONS)
+            effective_tool_policy: dict[str, Any] = {}
+        else:
+            if default_workspace:
+                # G03：提供的默认工作区必须存在且可用。
+                workspace = validate_workspace(default_workspace)
+            else:
+                workspace = None
+            if workspace is None:
+                # G04：创建 Agent 同事务语义内自动分配独立默认工作区；目录失败则 Agent 不落库。
+                workspace = ensure_default_workspace(agent_id)
+                default_workspace = workspace
+            perms = dict(DEFAULT_PERMISSIONS)
+            if permissions:
+                perms.update({k: bool(v) for k, v in permissions.items()})
+            if not workspace and (perms.get("write") or perms.get("terminal")):
+                raise ValueError("开启写入或终端权限前必须选择工作目录")
+            effective_tool_policy = dict(tool_policy or {})
+
         if memory_scope not in ("session", "agent", "workspace", "collaboration"):
             raise ValueError("memory_scope 必须是 session/agent/workspace/collaboration")
         agent = AgentProfile(
@@ -391,10 +452,12 @@ class SessionService(ServiceBase):
             model_config_id=model.id,
             adapter_type=adapter_type,
             system_prompt=system_prompt,
-            tool_policy=dict(tool_policy or {}),
+            tool_policy=effective_tool_policy,
             permissions=perms,
-            default_workspace=str(workspace),
+            default_workspace=str(workspace) if workspace is not None else None,
             memory_scope=memory_scope,
+            execution_mode=mode,
+            reviewer_slot=slot,
         )
         self.repo.agents.create(agent)
         self.event_bus.emit("agent_created", None, agent=dataclasses.asdict(agent))
@@ -403,6 +466,18 @@ class SessionService(ServiceBase):
     def update_agent(self, agent: AgentProfile) -> AgentProfile:
         if self.repo.agents.get(agent.id) is None:
             raise KeyError("Agent 不存在")
+        mode, slot = _normalize_execution_mode(agent.execution_mode, agent.reviewer_slot)
+        agent.execution_mode = mode
+        agent.reviewer_slot = slot
+        if mode == AGENT_MODE_CHAT_REVIEWER:
+            if agent.adapter_type != "pydantic_ai":
+                raise ValueError("纯 Chat 审核者只能使用 API Agent 路线")
+            violations = _chat_reviewer_request_violations(agent.permissions)
+            if violations:
+                raise ValueError(f"纯 Chat 审核者不能开启权限：{', '.join(violations)}")
+            agent.permissions = dict(CHAT_REVIEWER_PERMISSIONS)
+            agent.tool_policy = {}
+            agent.default_workspace = None
         if agent.adapter_type == "codex":
             agent.model_config_id = self.models.ensure_codex_model().id
         elif agent.adapter_type == "web_playwright":

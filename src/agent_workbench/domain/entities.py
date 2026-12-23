@@ -6,6 +6,23 @@ from decimal import Decimal
 from typing import Any
 
 
+AGENT_MODE_AGENT = "agent"
+AGENT_MODE_CHAT_REVIEWER = "chat_reviewer"
+AGENT_EXECUTION_MODES = (AGENT_MODE_AGENT, AGENT_MODE_CHAT_REVIEWER)
+
+REVIEWER_SLOT_NONE = ""
+REVIEWER_SLOT_A = "reviewer_a"
+REVIEWER_SLOT_B = "reviewer_b"
+REVIEWER_SLOTS = (REVIEWER_SLOT_NONE, REVIEWER_SLOT_A, REVIEWER_SLOT_B)
+
+CHAT_REVIEWER_PERMISSIONS: dict[str, bool] = {
+    "read": True,
+    "write": False,
+    "terminal": False,
+    "dangerous": False,
+}
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -62,6 +79,8 @@ class AgentProfile:
     )
     default_workspace: str | None = None
     memory_scope: str = "session"
+    execution_mode: str = "agent"
+    reviewer_slot: str = ""
     enabled: bool = True
     archived: bool = False
     created_at: str = field(default_factory=utc_now)
@@ -80,6 +99,8 @@ class AgentProfile:
             "permissions": dict(self.permissions),
             "default_workspace": self.default_workspace,
             "memory_scope": self.memory_scope,
+            "execution_mode": self.execution_mode,
+            "reviewer_slot": self.reviewer_slot,
         }
 
     @classmethod
@@ -97,6 +118,8 @@ class AgentProfile:
             permissions=dict(data.get("permissions") or {}),
             default_workspace=data.get("default_workspace"),
             memory_scope=str(data.get("memory_scope") or "session"),
+            execution_mode=str(data.get("execution_mode") or "agent"),
+            reviewer_slot=str(data.get("reviewer_slot") or ""),
         )
 
 

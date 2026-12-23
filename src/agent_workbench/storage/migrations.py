@@ -1666,6 +1666,14 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON stage_events(assignment_id);
         COMMIT;
     """),
+    (
+        42,
+        """
+        BEGIN;
+        ALTER TABLE agents ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'agent';
+        ALTER TABLE agents ADD COLUMN reviewer_slot TEXT NOT NULL DEFAULT '';
+        COMMIT;
+    """),
 ]
 
 
