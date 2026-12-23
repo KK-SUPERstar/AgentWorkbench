@@ -99,6 +99,8 @@ export interface AgentProfile {
   default_workspace?: string | null
   adapter_type?: string
   memory_scope?: string
+  execution_mode?: 'agent' | 'chat_reviewer'
+  reviewer_slot?: '' | 'reviewer_a' | 'reviewer_b'
   archived?: boolean
   created_at?: string
   updated_at?: string

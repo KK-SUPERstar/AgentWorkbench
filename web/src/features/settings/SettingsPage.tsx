@@ -38,9 +38,11 @@ import {
 } from '../../components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import {
+  AGENT_MODE_PRESETS,
   AGENT_PERMISSION_KEYS,
   AGENT_ROLE_PRESETS,
   DEFAULT_AGENT_PERMISSIONS,
+  REVIEWER_SLOT_PRESETS,
   GUARD_INT_LIMITS,
   formatJson,
   parseGuardPositiveInt,
@@ -507,6 +509,15 @@ function AgentsTab() {
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <span className="truncate text-xs font-medium text-fg">{agent.name}</span>
+                {agent.execution_mode === 'chat_reviewer' ? (
+                  <Badge variant="neutral">
+                    {agent.reviewer_slot === 'reviewer_b'
+                      ? t('settings.reviewerSlot.reviewerB')
+                      : t('settings.reviewerSlot.reviewerA')}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline">{t('settings.agentMode.agent')}</Badge>
+                )}
                 {agent.archived ? (
                   <Badge variant="neutral">{t('settings.agents.archived')}</Badge>
                 ) : null}
@@ -576,6 +587,14 @@ function AgentDialog({
   const [name, setName] = useState(agent?.name ?? '')
   const [modelConfigId, setModelConfigId] = useState(agent?.model_config_id ?? '')
   const [role, setRole] = useState(agent?.role || 'worker')
+  const [executionMode, setExecutionMode] = useState<'agent' | 'chat_reviewer'>(
+    agent?.execution_mode === 'chat_reviewer' ? 'chat_reviewer' : 'agent',
+  )
+  const [reviewerSlot, setReviewerSlot] = useState<'' | 'reviewer_a' | 'reviewer_b'>(
+    agent?.reviewer_slot === 'reviewer_a' || agent?.reviewer_slot === 'reviewer_b'
+      ? agent.reviewer_slot
+      : '',
+  )
   const [description, setDescription] = useState(agent?.description ?? '')
   const [systemPrompt, setSystemPrompt] = useState(agent?.system_prompt ?? '')
   const [defaultWorkspace, setDefaultWorkspace] = useState(agent?.default_workspace ?? '')
@@ -588,10 +607,32 @@ function AgentDialog({
   const roleOptions = AGENT_ROLE_PRESETS.some((item) => item.value === role)
     ? AGENT_ROLE_PRESETS
     : [...AGENT_ROLE_PRESETS, { value: role, labelKey: null as string | null }]
+  const isChatReviewer = executionMode === 'chat_reviewer'
+
+  const onModeChange = (value: 'agent' | 'chat_reviewer') => {
+    setExecutionMode(value)
+    if (value === 'agent') {
+      setReviewerSlot('')
+    } else if (!reviewerSlot) {
+      setReviewerSlot('reviewer_a')
+    }
+  }
+
+  const onSlotChange = (value: string) => {
+    if (value === 'reviewer_a' || value === 'reviewer_b') {
+      setReviewerSlot(value)
+    } else {
+      setReviewerSlot('')
+    }
+  }
 
   const submit = async () => {
     if (!name.trim()) {
       setError(t('settings.agents.required'))
+      return
+    }
+    if (isChatReviewer && !reviewerSlot) {
+      setError(t('settings.agents.reviewerSlotRequired'))
       return
     }
     setBusy(true)
@@ -601,10 +642,16 @@ function AgentDialog({
         name: name.trim(),
         model_config_id: modelConfigId || undefined,
         role: role.trim() || 'worker',
+        execution_mode: executionMode,
+        reviewer_slot: isChatReviewer ? reviewerSlot : '',
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
-        default_workspace: defaultWorkspace.trim() || undefined,
-        permissions,
+        ...(isChatReviewer
+          ? {}
+          : {
+              default_workspace: defaultWorkspace.trim() || undefined,
+              permissions,
+            }),
       }
       if (isEdit && agent) await api.updateAgent(agent.id, body)
       else await api.createAgent({ ...body, adapter_type: 'pydantic_ai' })
@@ -649,9 +696,42 @@ function AgentDialog({
               </Select>
             </Field>
           </div>
-          <Field label={t('settings.agents.adapter')} hint={t('settings.agents.adapterHint')}>
-            <Badge variant="outline">{t('settings.agents.adapterApi')}</Badge>
-          </Field>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label={t('settings.agents.executionMode')}>
+              <Select value={executionMode} onValueChange={onModeChange}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {AGENT_MODE_PRESETS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {t(option.labelKey)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            {isChatReviewer ? (
+              <Field label={t('settings.agents.reviewerSlot')}>
+                <Select value={reviewerSlot} onValueChange={onSlotChange}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {REVIEWER_SLOT_PRESETS.filter((option) => option.value !== '').map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {t(option.labelKey)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            ) : (
+              <Field label={t('settings.agents.adapter')} hint={t('settings.agents.adapterHint')}>
+                <Badge variant="outline">{t('settings.agents.adapterApi')}</Badge>
+              </Field>
+            )}
+          </div>
           <Field label={t('settings.agents.model')}>
             <Select value={modelConfigId || undefined} onValueChange={setModelConfigId}>
               <SelectTrigger>
@@ -676,9 +756,17 @@ function AgentDialog({
               onChange={(e) => setSystemPrompt(e.target.value)}
             />
           </Field>
-          <Field label={t('settings.agents.defaultWorkspace')}>
-            <Input value={defaultWorkspace} onChange={(e) => setDefaultWorkspace(e.target.value)} />
-          </Field>
+          {isChatReviewer ? (
+            <Field hint={t('settings.agents.chatReviewerReadOnlyHint')}>
+              <p className="text-[11px] text-fg-subtle">
+                {t('settings.agents.chatReviewerReadOnlyHint')}
+              </p>
+            </Field>
+          ) : (
+            <Field label={t('settings.agents.defaultWorkspace')}>
+              <Input value={defaultWorkspace} onChange={(e) => setDefaultWorkspace(e.target.value)} />
+            </Field>
+          )}
           <Field label={t('settings.agents.permissions')}>
             <div className="grid grid-cols-2 gap-2">
               {AGENT_PERMISSION_KEYS.map((key) => (
@@ -689,6 +777,7 @@ function AgentDialog({
                   <span>{t(`settings.agents.permission.${key}`)}</span>
                   <Switch
                     checked={Boolean(permissions[key])}
+                    disabled={isChatReviewer}
                     onCheckedChange={(checked) =>
                       setPermissions((prev) => ({ ...prev, [key]: checked }))
                     }

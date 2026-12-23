@@ -46,6 +46,17 @@ export const AGENT_ROLE_PRESETS = [
   { value: 'coordinator', labelKey: 'settings.agentRole.coordinator' },
 ] as const
 
+export const AGENT_MODE_PRESETS = [
+  { value: 'agent', labelKey: 'settings.agentMode.agent' },
+  { value: 'chat_reviewer', labelKey: 'settings.agentMode.chatReviewer' },
+] as const
+
+export const REVIEWER_SLOT_PRESETS = [
+  { value: '', labelKey: 'settings.reviewerSlot.none' },
+  { value: 'reviewer_a', labelKey: 'settings.reviewerSlot.reviewerA' },
+  { value: 'reviewer_b', labelKey: 'settings.reviewerSlot.reviewerB' },
+] as const
+
 export const AGENT_PERMISSION_KEYS = ['read', 'write', 'terminal', 'dangerous'] as const
 
 export const DEFAULT_AGENT_PERMISSIONS: Record<string, boolean> = {
