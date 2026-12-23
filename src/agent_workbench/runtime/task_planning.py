@@ -358,6 +358,37 @@ class TaskPlanningService:
             raise PlanningError(f"阶段不存在：{stage_id}")
         return proj
 
+    def _check_bound_report_identity(
+        self,
+        *,
+        task_id: str,
+        stage_id: str,
+        revision: int,
+        actor_session_id: str | None,
+    ) -> None:
+        """Reject a late/stale gate report when the bound Runtime identity moved on."""
+        from agent_workbench.runtime.execution_identity import current_execution_identity
+
+        identity = current_execution_identity()
+        if identity is None:
+            return
+        if actor_session_id and identity.session_id != actor_session_id:
+            raise StageStateError(
+                f"报告会话 {actor_session_id} 与当前执行会话 {identity.session_id} 不一致"
+            )
+        if identity.task_id and identity.task_id != task_id:
+            raise StageStateError(
+                f"报告任务 {task_id} 与当前执行任务 {identity.task_id} 不一致"
+            )
+        if identity.stage_id and identity.stage_id != stage_id:
+            raise StageStateError(
+                f"报告阶段 {stage_id} 与当前执行阶段 {identity.stage_id} 不一致"
+            )
+        if identity.revision is not None and int(identity.revision) != int(revision):
+            raise RevisionLockError(
+                f"报告修订号过期：当前执行 revision={identity.revision}，收到 {revision}"
+            )
+
     def _proj_conn(self, conn: sqlite3.Connection, task_id: str, stage_id: str) -> dict[str, Any]:
         proj = self.repo.planning.get_projection_conn(conn, stage_id)
         if proj is None or proj["task_id"] != task_id:
@@ -3048,6 +3079,14 @@ class TaskPlanningService:
         proj = self.repo.planning.get_projection(stage_id)
         if proj is None or proj["task_id"] != task_id:
             raise PlanningError(f"阶段不存在：{stage_id}")
+        self._check_bound_report_identity(
+            task_id=task_id, stage_id=stage_id, revision=int(revision),
+            actor_session_id=actor_session_id,
+        )
+        if int(revision) != int(proj["current_revision"]):
+            raise RevisionLockError(
+                f"验证修订号过期：当前 revision={proj['current_revision']}，收到 {revision}",
+            )
         if str(proj.get("verifier_session_id") or "").strip():
             raise PlanningError("三角色阶段请使用 report_review（Reviewer A）或 report_completion_review（Verifier B）")
         producer = proj.get("producer_session_id")
@@ -3348,6 +3387,10 @@ class TaskPlanningService:
         proj = self.repo.planning.get_projection(stage_id)
         if proj is None or proj["task_id"] != task_id:
             raise PlanningError(f"阶段不存在：{stage_id}")
+        self._check_bound_report_identity(
+            task_id=task_id, stage_id=stage_id, revision=int(revision),
+            actor_session_id=actor_session_id,
+        )
         if not str(proj.get("verifier_session_id") or "").strip():
             raise PlanningError("该阶段未配置独立 verifier，属于旧两角色阶段，请使用 report_verification")
         if proj["status"] != "awaiting_review":
@@ -3496,6 +3539,10 @@ class TaskPlanningService:
         proj = self.repo.planning.get_projection(stage_id)
         if proj is None or proj["task_id"] != task_id:
             raise PlanningError(f"阶段不存在：{stage_id}")
+        self._check_bound_report_identity(
+            task_id=task_id, stage_id=stage_id, revision=int(revision),
+            actor_session_id=actor_session_id,
+        )
         verifier = str(proj.get("verifier_session_id") or "").strip() or None
         if not verifier:
             raise PlanningError("该阶段未配置独立 verifier，属于旧两角色阶段")

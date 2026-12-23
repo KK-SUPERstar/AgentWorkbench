@@ -14,7 +14,11 @@ from agent_workbench.runtime.execution_identity import (
     bind_execution_identity,
     reset_execution_identity,
 )
-from agent_workbench.runtime.task_planning import PlanningError, TaskPlanningService
+from agent_workbench.runtime.task_planning import (
+    PlanningError,
+    StageStateError,
+    TaskPlanningService,
+)
 from agent_workbench.runtime.verification import resolve_stage_gate
 from agent_workbench.storage.database import Database
 from agent_workbench.storage.migrations import apply_migrations
@@ -306,5 +310,43 @@ async def test_review_evidence_reference_audit_checks_durable_tool_call(tmp_path
             actor_session_id="s2",
         )
         assert foreign[0]["dimension"] == "ownership"
+    finally:
+        reset_execution_identity(token)
+
+
+@pytest.mark.asyncio
+async def test_bound_gate_identity_rejects_stale_reports(tmp_path: Path):
+    repo, svc, deliveries, ws = _setup(tmp_path)
+    await _artifacts_ready(svc, ws)
+
+    reviewer_identity = ExecutionIdentity(
+        agent_id="s2", session_id="s2", run_id="turn-old", task_id="t1",
+        stage_id="st2", assignment_id="assign-old", attempt_id="turn-old",
+        turn_id="turn-old", revision=1, policy_hash="policy-hash",
+    )
+    token = bind_execution_identity(reviewer_identity)
+    try:
+        with pytest.raises(StageStateError, match="当前执行阶段 st2"):
+            svc.report_review(
+                "t1", "st1", 1, requested_decision="pass", summary="stale reviewer",
+                checks=[{"name": "test", "cmd": "python -m pytest -q", "exit_code": 0}],
+                replay={"verification_binding": "commit"}, actor_session_id="s2",
+            )
+    finally:
+        reset_execution_identity(token)
+
+    completion_identity = ExecutionIdentity(
+        agent_id="s3", session_id="s3", run_id="turn-old", task_id="t2",
+        stage_id="st1", assignment_id="assign-old", attempt_id="turn-old",
+        turn_id="turn-old", revision=1, policy_hash="policy-hash",
+    )
+    token = bind_execution_identity(completion_identity)
+    try:
+        with pytest.raises(StageStateError, match="当前执行任务 t2"):
+            svc.report_completion_review(
+                "t1", "st1", 1, requested_decision="pass", summary="stale verifier",
+                causal_consistency={"responds_to_ask": {"ok": True, "detail": "ok"}},
+                actor_session_id="s3",
+            )
     finally:
         reset_execution_identity(token)

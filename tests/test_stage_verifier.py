@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 from pathlib import Path
@@ -10,7 +11,17 @@ from types import SimpleNamespace
 import pytest
 
 from agent_workbench.domain.entities import AgentGroup, ModelConfig, Session, Task
-from agent_workbench.runtime.task_planning import PlanningError, TaskPlanningService
+from agent_workbench.runtime.execution_identity import (
+    ExecutionIdentity,
+    bind_execution_identity,
+    reset_execution_identity,
+)
+from agent_workbench.runtime.task_planning import (
+    PlanningError,
+    RevisionLockError,
+    StageStateError,
+    TaskPlanningService,
+)
 from agent_workbench.runtime.verification import (
     baseline_integrity_check,
     build_causal_suggestions,
@@ -616,6 +627,46 @@ async def test_producer_cannot_be_verifier_and_config_rejected(tmp_path: Path):
             checks=[{"name": "test", "cmd": "python -m pytest -q", "exit_code": 0}],
             causal_consistency=_causal(True), actor_session_id="s1",
         )
+
+
+@pytest.mark.asyncio
+async def test_bound_verifier_report_rejects_stale_revision_and_identity(tmp_path: Path):
+    repo, svc, _, _, ws = _setup(tmp_path, with_workspace=True)
+    svc.set_baseline("t1", [{"id": "pi1", "title": "实现", "criteria": "单测通过"}])
+    await svc.plan_stages("t1", _stages())
+    await svc.submit_artifact_async(
+        "t1", "st1", ref="artifact://st1/v1", summary="done", actor_session_id="s1",
+        request_review=True, intent_ref=_trigger_ref(svc, "st1"),
+    )
+
+    with pytest.raises(RevisionLockError, match="验证修订号过期"):
+        svc.report_verification(
+            "t1", "st1", 2, requested_decision="pass", summary="stale revision",
+            checks=[], causal_consistency=_causal(True), actor_session_id="s2",
+        )
+
+    identity = ExecutionIdentity(
+        agent_id="s2", session_id="s2", run_id="turn-old", task_id="t1",
+        stage_id="st2", assignment_id="assign-old", attempt_id="turn-old",
+        turn_id="turn-old", revision=1, policy_hash="policy-hash",
+    )
+    token = bind_execution_identity(identity)
+    try:
+        with pytest.raises(StageStateError, match="当前执行阶段 st2"):
+            svc.report_verification(
+                "t1", "st1", 1, requested_decision="pass", summary="wrong stage",
+                checks=[], causal_consistency=_causal(True), actor_session_id="s2",
+            )
+
+        same_stage = dataclasses.replace(identity, stage_id="st1")
+        token = bind_execution_identity(same_stage)
+        with pytest.raises(StageStateError, match="当前执行会话 s2"):
+            svc.report_verification(
+                "t1", "st1", 1, requested_decision="pass", summary="wrong session",
+                checks=[], causal_consistency=_causal(True), actor_session_id="s1",
+            )
+    finally:
+        reset_execution_identity(token)
 
 
 @pytest.mark.asyncio
