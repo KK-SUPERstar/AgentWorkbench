@@ -9,6 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_workbench.domain.entities import ModelConfig, Session, Task
+from agent_workbench.runtime.execution_identity import (
+    ExecutionIdentity,
+    bind_execution_identity,
+    reset_execution_identity,
+)
 from agent_workbench.runtime.task_planning import PlanningError, TaskPlanningService
 from agent_workbench.runtime.verification import resolve_stage_gate
 from agent_workbench.storage.database import Database
@@ -238,3 +243,68 @@ def test_registry_three_role_toolsets_are_isolated(tmp_path: Path):
     )}
     assert "report_completion_review" in verifier_names
     assert not ({"run_verification", "report_review", "report_verification", "run_command", "write_file", "apply_patch"} & verifier_names)
+
+
+@pytest.mark.asyncio
+async def test_review_evidence_reference_audit_checks_durable_tool_call(tmp_path: Path):
+    repo, svc, _, _ = _setup(tmp_path)
+    repo.turns.create(turn_id="turn-1", session_id="s2", trigger="test", task_id="t1")
+    repo.tool_calls.start(
+        tool_call_id="tc-ok", session_id="s2", turn_id="turn-1", call_id="call-ok",
+        tool_name="run_verification", args={"kind": "test"}, task_id="t1",
+    )
+    repo.tool_calls.finish(
+        session_id="s2", call_id="call-ok", status="success", exit_code=0,
+    )
+    repo.tool_calls.start(
+        tool_call_id="tc-foreign", session_id="s1", turn_id="turn-1",
+        call_id="call-foreign", tool_name="run_verification", args={"kind": "test"},
+        task_id="t1",
+    )
+    repo.tool_calls.finish(
+        session_id="s1", call_id="call-foreign", status="success", exit_code=0,
+    )
+    identity = ExecutionIdentity(
+        agent_id="s2", session_id="s2", run_id="turn-1", task_id="t1",
+        stage_id="st1", assignment_id="assign-1", attempt_id="turn-1",
+        turn_id="turn-1", revision=1, policy_hash="policy-hash",
+    )
+    token = bind_execution_identity(identity)
+    try:
+        valid = svc._audit_evidence_references(
+            [{
+                "name": "test", "cmd": "python -m pytest -q", "exit_code": 0,
+                "summary": "passed", "tool_call_id": "call-ok",
+            }],
+            actor_session_id="s2",
+        )
+        assert valid == []
+
+        missing = svc._audit_evidence_references(
+            [{
+                "name": "test", "cmd": "python -m pytest -q", "exit_code": 0,
+                "summary": "passed", "tool_call_id": "call-missing",
+            }],
+            actor_session_id="s2",
+        )
+        assert missing[0]["dimension"] == "existence"
+
+        mismatched_exit = svc._audit_evidence_references(
+            [{
+                "name": "test", "cmd": "python -m pytest -q", "exit_code": 1,
+                "summary": "failed", "tool_call_id": "call-ok",
+            }],
+            actor_session_id="s2",
+        )
+        assert mismatched_exit[0]["dimension"] == "success"
+
+        foreign = svc._audit_evidence_references(
+            [{
+                "name": "test", "cmd": "python -m pytest -q", "exit_code": 0,
+                "summary": "passed", "tool_call_id": "call-foreign",
+            }],
+            actor_session_id="s2",
+        )
+        assert foreign[0]["dimension"] == "ownership"
+    finally:
+        reset_execution_identity(token)

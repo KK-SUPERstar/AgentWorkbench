@@ -3056,21 +3056,17 @@ class TaskPlanningService:
         reviewer = proj.get("reviewer_session_id")
         if reviewer and actor_session_id and actor_session_id != reviewer:
             raise StageStateError(f"仅指定 verifier（{reviewer}）可提交验证报告")
-        clean_checks: list[dict[str, Any]] = []
-        for raw in checks or []:
-            if not isinstance(raw, dict):
-                continue
-            clean_checks.append({
-                "name": str(raw.get("name") or raw.get("cmd") or "check")[:120],
-                "cmd": str(raw.get("cmd") or "")[:500],
-                "exit_code": int(raw.get("exit_code", 1)),
-                "summary": str(raw.get("summary") or "")[:1000],
-                "evidence": str(raw.get("evidence") or "")[:500],
-                **({"hash_source": str(raw.get("hash_source") or "")[:40]}
-                   if raw.get("hash_source") else {}),
-            })
+        clean_checks = self._clean_verification_checks(checks)
         if not clean_checks:
             raise PlanningError("verification_report 需要至少一条真实 check（先调用 run_verification）")
+        evidence_issues = self._audit_evidence_references(
+            clean_checks, actor_session_id=actor_session_id,
+        )
+        if evidence_issues:
+            raise PlanningError(
+                "验证证据引用未通过审计："
+                + "; ".join(f"{issue['dimension']}: {issue['reason']}" for issue in evidence_issues)
+            )
         clean_suggestions: list[dict[str, Any]] = []
         for raw in suggestions or []:
             if not isinstance(raw, dict):
@@ -3169,6 +3165,7 @@ class TaskPlanningService:
             "workspace_head_at_verify": workspace_head_at_verify,
             "dirty": dirty,
             "verification_binding": clean_replay.get("verification_binding"),
+            "evidence_issues": evidence_issues,
         }
         report = {
             "id": report_id, "task_id": task_id, **report_core,
@@ -3222,10 +3219,88 @@ class TaskPlanningService:
                 "exit_code": int(raw.get("exit_code", 1)),
                 "summary": str(raw.get("summary") or "")[:1000],
                 "evidence": str(raw.get("evidence") or "")[:500],
+                **({"tool_call_id": str(raw.get("tool_call_id") or "")[:80]}
+                   if raw.get("tool_call_id") else {}),
                 **({"hash_source": str(raw.get("hash_source") or "")[:40]}
                    if raw.get("hash_source") else {}),
             })
         return clean
+
+    def _audit_evidence_references(
+        self,
+        checks: list[dict[str, Any]],
+        *,
+        actor_session_id: str | None,
+    ) -> list[dict[str, str]]:
+        """Check verifier check references against durable tool-call audit records.
+
+        This is the first evidence-boundary layer: a referenced call must exist in
+        the current runtime turn, belong to the bound session/task, have a final
+        non-denied status, and report an exit code that matches the recorded one.
+        When no runtime identity is bound, this audit remains a legacy/test seam
+        and does not reject direct service calls.
+        """
+        from agent_workbench.runtime.execution_identity import current_execution_identity
+
+        identity = current_execution_identity()
+        issues: list[dict[str, str]] = []
+        if identity is None:
+            return issues
+        if actor_session_id and identity.session_id != actor_session_id:
+            issues.append({
+                "check_index": "*",
+                "dimension": "ownership",
+                "reason": f"报告会话 {actor_session_id} 与当前执行会话 {identity.session_id} 不一致",
+            })
+        calls: list[Any] = []
+        if identity.turn_id:
+            calls = self.repo.tool_calls.list_by_turn(identity.turn_id)
+        by_call_id = {str(call.call_id): call for call in calls}
+        for index, check in enumerate(checks):
+            call_id = str(check.get("tool_call_id") or "").strip()
+            if not call_id:
+                continue
+            call = by_call_id.get(call_id)
+            if call is None:
+                issues.append({
+                    "check_index": str(index),
+                    "dimension": "existence",
+                    "reason": f"tool_call_id={call_id} 不在当前 Turn 的工具调用记录中",
+                })
+                continue
+            if call.session_id != identity.session_id:
+                issues.append({
+                    "check_index": str(index),
+                    "dimension": "ownership",
+                    "reason": f"工具调用 {call_id} 属于会话 {call.session_id}，不是当前会话 {identity.session_id}",
+                })
+            if identity.task_id and call.task_id and call.task_id != identity.task_id:
+                issues.append({
+                    "check_index": str(index),
+                    "dimension": "ownership",
+                    "reason": f"工具调用 {call_id} 属于任务 {call.task_id}，不是当前任务 {identity.task_id}",
+                })
+            if call.status != "success":
+                issues.append({
+                    "check_index": str(index),
+                    "dimension": "success",
+                    "reason": f"工具调用 {call_id} 状态为 {call.status}，不能作为成功证据",
+                })
+            recorded_exit = int(call.exit_code) if isinstance(call.exit_code, int) else 1
+            reported_exit = int(check.get("exit_code", 1))
+            if recorded_exit != reported_exit:
+                issues.append({
+                    "check_index": str(index),
+                    "dimension": "success",
+                    "reason": f"工具调用 {call_id} 记录 exit_code={recorded_exit}，报告填写 {reported_exit}",
+                })
+            if call.tool_name not in {"run_verification", "run_command"}:
+                issues.append({
+                    "check_index": str(index),
+                    "dimension": "relevance",
+                    "reason": f"工具调用 {call_id} 的工具为 {call.tool_name}，不是验证命令",
+                })
+        return issues
 
     @staticmethod
     def _clean_verification_suggestions(
@@ -3292,6 +3367,14 @@ class TaskPlanningService:
         clean_checks = self._clean_verification_checks(checks)
         if not clean_checks:
             raise PlanningError("review 报告需要至少一条真实 check（先调用 run_verification）")
+        evidence_issues = self._audit_evidence_references(
+            clean_checks, actor_session_id=actor_session_id,
+        )
+        if evidence_issues:
+            raise PlanningError(
+                "评审证据引用未通过审计："
+                + "; ".join(f"{issue['dimension']}: {issue['reason']}" for issue in evidence_issues)
+            )
         clean_suggestions = self._clean_verification_suggestions(suggestions)
         requested = str(requested_decision or "")
         if requested not in ("pass", "rework", "reject"):
@@ -3348,6 +3431,7 @@ class TaskPlanningService:
             "workspace_head_at_verify": clean_replay.get("workspace_head_at_verify"),
             "dirty": clean_replay.get("dirty"),
             "verification_binding": clean_replay.get("verification_binding"),
+            "evidence_issues": evidence_issues,
         }
         report = {
             "id": report_id, "task_id": task_id, **report_core,

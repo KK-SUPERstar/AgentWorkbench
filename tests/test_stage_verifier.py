@@ -227,10 +227,13 @@ async def test_registry_verifier_toolset_is_read_only_and_whitelisted(tmp_path: 
     )
     fake = _FakeWorkspace(exit_code=0, stdout="3 passed")
     out = json.loads(await run_verification(
-        SimpleNamespace(deps=deps, workspace=fake), kind="lint", command="python -m ruff check .",
+        SimpleNamespace(deps=deps, workspace=fake, tool_call_id="call-42"),
+        kind="lint", command="python -m ruff check .",
     ))
     assert out["passed"] is True and fake.commands == ["python -m ruff check ."]
+    assert out["tool_call_id"] == "call-42"
     assert deps.verifier_checks and deps.verifier_checks[-1]["exit_code"] == 0
+    assert deps.verifier_checks[-1]["tool_call_id"] == "call-42"
     denied = json.loads(await run_verification(
         SimpleNamespace(deps=deps, workspace=fake), kind="test", command="npm test",
     ))

@@ -334,6 +334,9 @@ async def run_verification(
     result["cwd"] = cwd
     result["detected_by"] = detected_by
     result["passed"] = result.get("exit_code") == 0
+    tool_call_id = getattr(ctx, "tool_call_id", None)
+    if tool_call_id is not None:
+        result["tool_call_id"] = str(tool_call_id)
     if binding_mode:
         result["verified_commit"] = expected_commit
         result["workspace_head_at_verify"] = workspace_state.get("head")
@@ -350,6 +353,7 @@ async def run_verification(
                 "exit_code": int(exit_code) if isinstance(exit_code, int) else (0 if result.get("passed") else 1),
                 "summary": ("passed" if result.get("passed") else f"exit={exit_code}") + (f" | {tail[:200]}" if tail else ""),
                 "evidence": str(result.get("attachment_path") or ""),
+                "tool_call_id": str(tool_call_id) if tool_call_id is not None else None,
             })
     return _json(result)
 
