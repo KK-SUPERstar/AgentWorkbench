@@ -6,6 +6,7 @@ import {
   canSpeak,
   canStop,
   DEFAULT_GROUP_HANDOFF,
+  dispatchableMembers,
   dividerTone,
   groupStatusTone,
   groupMemberActivities,
@@ -88,6 +89,14 @@ describe('group member ordering', () => {
     expect(speakerMembers(g).map((m) => m.name)).toEqual(['A', 'B'])
     expect(userMember(g)?.session_id).toBe('u')
     expect(orderedMembers(null)).toEqual([])
+  })
+
+  it('keeps pure Chat reviewers out of manually dispatchable speakers', () => {
+    const reviewer = { ...member('a', 'speaker', 1, 'Reviewer A'), execution_mode: 'chat_reviewer' as const, reviewer_slot: 'reviewer_a' as const }
+    const worker = { ...member('b', 'speaker', 2, 'Worker') }
+    const reviewerGroup = group('active', [reviewer, worker])
+    expect(speakerMembers(reviewerGroup).map((m) => m.session_id)).toEqual(['a', 'b'])
+    expect(dispatchableMembers(reviewerGroup).map((m) => m.session_id)).toEqual(['b'])
   })
 
   it('resolves author names with explicit fallbacks', () => {

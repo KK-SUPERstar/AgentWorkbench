@@ -224,6 +224,51 @@ export interface GroupMember {
   workspace_path?: string | null
   /** 26 + 结构化意图：legacy 字符串或 {role, goal, scope, done_criteria, handoff_rule} */
   member_intent?: string | MemberIntent
+  agent_id?: string | null
+  execution_mode?: 'agent' | 'chat_reviewer'
+  reviewer_slot?: '' | 'reviewer_a' | 'reviewer_b'
+  [key: string]: unknown
+}
+
+export interface ReviewFinding {
+  severity?: string
+  file?: string
+  line?: number | string
+  reason?: string
+  required_fix?: string
+  [key: string]: unknown
+}
+
+export interface ReviewReport {
+  id: string
+  round_id: string
+  reviewer_slot: 'reviewer_a' | 'reviewer_b' | string
+  reviewer_session_id?: string | null
+  verdict: 'PASS' | 'REWORK' | 'INVALID' | string
+  findings: ReviewFinding[]
+  summary?: string
+  error?: string
+  status: string
+  created_at?: string | null
+  [key: string]: unknown
+}
+
+export interface ReviewRound {
+  id: string
+  group_id: string
+  task_id?: string
+  round_no: number
+  worker_session_id?: string | null
+  worker_turn_id?: string | null
+  evidence_hash?: string
+  evidence?: Record<string, unknown>
+  decision: 'COMPLETE' | 'REWORK' | 'BLOCKED' | string
+  decision_json?: Record<string, unknown>
+  status: string
+  error?: string
+  reports: ReviewReport[]
+  created_at?: string | null
+  updated_at?: string | null
   [key: string]: unknown
 }
 
@@ -310,6 +355,7 @@ export interface Group {
   intent_signals?: IntentSignal[]
   /** D-1：本轮各成员完成判据自报（末位验收聚合依据） */
   done_criteria_reports?: Json[]
+  review_rounds?: ReviewRound[]
   created_at?: string
   updated_at?: string
   [key: string]: unknown

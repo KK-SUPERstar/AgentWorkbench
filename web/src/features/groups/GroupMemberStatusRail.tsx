@@ -83,6 +83,11 @@ export function GroupMemberStatusRail({
                         · {member.model_display_name}
                       </span>
                     ) : null}
+                    {member.execution_mode === 'chat_reviewer' ? (
+                      <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                        {member.reviewer_slot === 'reviewer_a' ? 'A' : member.reviewer_slot === 'reviewer_b' ? 'B' : 'Reviewer'}
+                      </Badge>
+                    ) : null}
                     {memberThinkingEnabled(member) ? (
                       <Badge
                         variant={member.model_supports_thinking === false ? 'warning' : 'accent'}

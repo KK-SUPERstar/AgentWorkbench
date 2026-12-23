@@ -124,9 +124,15 @@ export function groupStatusTone(status?: string | null): Tone {
 }
 
 export function verdictTone(verdict?: string | null): 'success' | 'danger' | 'outline' {
-  if (verdict === 'accepted') return 'success'
-  if (verdict === 'rejected') return 'danger'
+  if (verdict === 'accepted' || verdict === 'PASS' || verdict === 'COMPLETE') return 'success'
+  if (verdict === 'rejected' || verdict === 'REWORK' || verdict === 'BLOCKED' || verdict === 'INVALID') return 'danger'
   return 'outline'
+}
+
+export function reviewSlotLabel(slot?: string | null): string {
+  if (slot === 'reviewer_a') return 'A'
+  if (slot === 'reviewer_b') return 'B'
+  return slot ?? ''
 }
 
 export function orderedMembers(group?: Group | null): GroupMember[] {
@@ -135,6 +141,11 @@ export function orderedMembers(group?: Group | null): GroupMember[] {
 
 export function speakerMembers(group?: Group | null): GroupMember[] {
   return orderedMembers(group).filter((member) => member.role !== 'user')
+}
+
+/** 可由人工消息直接 @ 或派发的执行成员；纯 Chat Reviewer 只消费程序注入证据。 */
+export function dispatchableMembers(group?: Group | null): GroupMember[] {
+  return speakerMembers(group).filter((member) => member.execution_mode !== 'chat_reviewer')
 }
 
 export function groupMemberActivities(

@@ -4499,6 +4499,24 @@ class GroupReviewRoundRepository:
         )
         return [self._report(row) for row in rows]
 
+    def list_rounds(self, group_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        limit = max(1, min(100, int(limit or 20)))
+        rows = self.db.query(
+            """
+            SELECT * FROM group_review_rounds
+            WHERE group_id=?
+            ORDER BY created_at DESC, rowid DESC LIMIT ?
+            """,
+            (group_id, limit),
+        )
+        rounds = [self._round(row) for row in rows]
+        for item in rounds:
+            item["reports"] = self.reports(item["id"])
+        return rounds
+
+    def latest_rounds(self, group_id: str) -> dict[int, dict[str, Any]]:
+        return {int(item["round_no"]): item for item in self.list_rounds(group_id, limit=100)}
+
     def _round(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": row["id"], "group_id": row["group_id"], "task_id": row["task_id"],

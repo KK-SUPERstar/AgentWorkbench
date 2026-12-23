@@ -9,7 +9,7 @@ import { cn } from '../../lib/utils'
 import { useAppStore } from '../../stores/app'
 import { Button } from '../../components/ui/button'
 import { Textarea } from '../../components/ui/input'
-import { speakerMembers, userMember } from './group-utils'
+import { dispatchableMembers, userMember } from './group-utils'
 
 type SendMode = 'safe' | 'interrupt'
 
@@ -29,7 +29,7 @@ export function GroupComposer({
   const [sending, setSending] = useState(false)
 
   const sender = userMember(group)?.session_id ?? `user:${group.id}`
-  const speakers: GroupMember[] = speakerMembers(group)
+  const speakers: GroupMember[] = dispatchableMembers(group)
   const active = group.status === 'active'
 
   const toggleMention = (sessionId: string) => {

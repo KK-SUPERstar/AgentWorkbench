@@ -51,6 +51,7 @@ import {
   openIntentSignals,
   orderedMembers,
   progressOf,
+  reviewSlotLabel,
   verdictTone,
 } from './group-utils'
 
@@ -436,6 +437,36 @@ export function GroupDetail({
             memberSessionIds={memberSessionIds}
             sessionNameById={sessionNameMap}
           />
+        ) : null}
+        {(group.review_rounds ?? []).length > 0 ? (
+          <div className="flex shrink-0 flex-col gap-1.5 border-b border-border px-4 py-2">
+            {group.review_rounds!.map((round) => (
+              <div key={round.id} className="rounded-md border border-border bg-surface-1 px-2.5 py-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="font-medium">{t('group.review.round', { round: round.round_no })}</span>
+                  <Badge variant={verdictTone(round.decision)}>{round.decision}</Badge>
+                  <span className="text-fg-subtle">{round.status}</span>
+                  {round.error ? <span className="text-danger">{round.error}</span> : null}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {round.reports.map((report) => (
+                    <Badge key={report.id} variant={verdictTone(report.verdict)} title={report.summary || report.error || ''}>
+                      {reviewSlotLabel(report.reviewer_slot)} · {report.verdict}
+                      {report.findings.length > 0 ? ` · ${report.findings.length}` : ''}
+                    </Badge>
+                  ))}
+                </div>
+                {round.reports.flatMap((report) => report.findings).map((finding, index) => (
+                  <div key={`${round.id}-${index}`} className="mt-1 text-[10px] text-fg-muted">
+                    {finding.severity ? `[${finding.severity}] ` : ''}
+                    {finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ''} — ` : ''}
+                    {finding.reason ?? ''}
+                    {finding.required_fix ? ` → ${finding.required_fix}` : ''}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
         ) : null}
         <div className="min-h-0 flex-1">
           <GroupTimeline

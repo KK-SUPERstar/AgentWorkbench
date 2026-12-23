@@ -146,6 +146,17 @@ async def test_gate_records_errors_and_blocks(tmp_path, monkeypatch: pytest.Monk
     body = manager._build_rework_relay_body(group, evidence, {"status": "REWORK", "reasons": ("发现问题",), "findings": ()})
     assert "REWORK" in body
     assert "阻塞发现" in body
+
+    detail = manager.group_detail(group.id)
+    assert detail["review_rounds"][0]["id"] == result["round_id"]
+    assert detail["review_rounds"][0]["decision"] == "BLOCKED"
+    by_slot = {item["reviewer_slot"]: item for item in detail["review_rounds"][0]["reports"]}
+    assert by_slot["reviewer_a"]["verdict"] == "PASS"
+    assert by_slot["reviewer_b"]["error"]
+    reviewer_members = {item["agent_id"]: item for item in detail["members"]}
+    assert reviewer_members[a.id]["execution_mode"] == "chat_reviewer"
+    assert reviewer_members[a.id]["reviewer_slot"] == "reviewer_a"
+    assert reviewer_members[b.id]["reviewer_slot"] == "reviewer_b"
     await manager.shutdown()
 
 

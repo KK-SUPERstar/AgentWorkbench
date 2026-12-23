@@ -63,6 +63,7 @@ class GroupReadMixin:
             models = getattr(self.repo, "models", None)
             if session is not None and models is not None:
                 model_config = models.get(getattr(session, "model_config_id", "") or "")
+            agent = self.repo.agents.get(member.agent_id or "") if member.agent_id else None
             members.append({
                 "session_id": member.session_id,
                 "agent_id": member.agent_id,
@@ -82,6 +83,8 @@ class GroupReadMixin:
                 # 人工定义的成员分工 + 群组范围内可用的工具执行能力。
                 "member_intent": member_intents.get(member.session_id, ""),
                 "tool_policy": self.repo.groups.get_member_policy(group_id, member.session_id),
+                "execution_mode": agent.execution_mode if agent else "agent",
+                "reviewer_slot": agent.reviewer_slot if agent else "",
             })
         group_sessions = [
             {
@@ -105,6 +108,7 @@ class GroupReadMixin:
             "done_criteria_reports": self.repo.groups.latest_done_criteria_reports(
                 group_id, round_no=int(group.round_no or 0),
             ),
+            "review_rounds": self.repo.group_reviews.list_rounds(group_id),
         }
 
     def group_progress(self, group_id: str) -> dict[str, Any]:
