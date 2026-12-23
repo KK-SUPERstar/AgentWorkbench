@@ -144,6 +144,24 @@ class GroupOpsMixin(GroupReadMixin):
         )
         return evidence
 
+    def _has_manual_review_bindings(self, group_id: str) -> bool:
+        """Gate only activates for manually selected Chat Reviewer slots.
+
+        The runtime never infers a Worker/Reviewer A/Reviewer B binding from
+        role labels or adds a reviewer automatically. A group enters the dual
+        gate only when its members were explicitly configured as
+        ``chat_reviewer`` with a persisted ``reviewer_a`` / ``reviewer_b`` slot.
+        """
+        for member in self.repo.groups.members(group_id):
+            agent = self.repo.agents.get(member.agent_id or "") if member.agent_id else None
+            if agent is None:
+                continue
+            if agent.execution_mode == "chat_reviewer" and agent.reviewer_slot in (
+                "reviewer_a", "reviewer_b",
+            ):
+                return True
+        return False
+
     def _reviewer_target(self, *, group_id: str, reviewer_slot: str) -> tuple[ReviewerTarget, str | None] | None:
         """Locate the persisted Chat Reviewer member bound to an A/B slot."""
         for member in self.repo.groups.members(group_id):
@@ -1355,14 +1373,8 @@ class GroupOpsMixin(GroupReadMixin):
         delivered.add(key)
 
         evidence = self._collect_round_evidence(group, turn, output, member_role)
-        has_chat_reviewers = False
-        for member in self.repo.groups.members(group.id):
-            agent = self.repo.agents.get(member.agent_id or "") if member.agent_id else None
-            if agent is not None and agent.execution_mode == "chat_reviewer":
-                has_chat_reviewers = True
-                break
         gate: dict[str, Any] | None = None
-        if evidence is not None and has_chat_reviewers:
+        if evidence is not None and self._has_manual_review_bindings(group.id):
             gate = await self._run_review_gate(group, evidence)
             if gate["status"] == GateStatus.BLOCKED.value:
                 self.event_bus.emit(
